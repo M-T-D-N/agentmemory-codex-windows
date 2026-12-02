@@ -16,6 +16,10 @@ import {
 } from "../src/functions/graph.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
 import { parseGraphXml } from "../src/functions/graph-derivation.js";
+import { bindExplicitLocalQwenGraph } from "../src/functions/local-qwen-graph-registration.js";
+import { LocalQwenDeferred } from "../src/providers/local-qwen-outcome.js";
+import { registerSemanticGraphBacklogFunction } from "../src/functions/semantic-graph-backlog.js";
+import { logger } from "../src/logger.js";
 import type {
   CompressedObservation,
   GraphNode,
@@ -823,6 +827,91 @@ describe("Graph Functions", () => {
     expect(prompt).not.toContain("transient UI secret");
     expect(await kv.get<Record<string, unknown>>("mem:sessions", "ses_1"))
       .toMatchObject({ semanticGraphThroughObservationId: "obs_1" });
+  });
+
+  it.each([
+    ["missing roots", "sensitive_model_text", 1],
+    ["foreign citation", '<entities><entity key="n" type="concept" name="n" source_observation_ids="sensitive_model_text"/></entities><relationships></relationships>', 1],
+    ["duplicate attributes", '<entities><entity type="concept" type="error" name="sensitive_model_text"/></entities><relationships></relationships>', 1],
+    ["entity limit", '<entities>' + Array.from({ length: 25 }, (_, i) => '<entity key="n' + i + '" type="concept" name="n' + i + '" source_observation_ids="obs_1"/>').join('') + '</entities><relationships></relationships>', 1],
+    ["transport", null, 2],
+    ["transport mimics parser", null, 2],
+    ["transport mimics diagnostic", null, 2],
+    ["transport undefined", null, 2],
+    ["transport null", null, 2],
+    ["repair transport", null, 2],
+    ["aggregate transport", null, 2],
+    ["foreground defer", null, 2],
+    ["cancelled", null, 2],
+    ["valid", null, 2],
+    ["repaired valid", null, 2],
+  ] as const)("keeps graph-only parse provenance private and retries the actual backlog: %s", async (kind, malformed, expectedNextSize) => {
+    vi.stubEnv("GRAPH_EXTRACTION_BATCH_SIZE", "2");
+    const localSdk = mockSdk(), localKv = mockKV();
+    const valid = "<entities></entities><relationships></relationships>";
+    const transport = { compress: vi.fn().mockResolvedValue(valid) };
+    const provider = { name: "local-qwen", compress: vi.fn(), summarize: vi.fn(),
+      getRuntimeInfo: () => ({ fingerprint: "synthetic-local-qwen", maxInputTokens: 72089 }) };
+    const input = Array.from({ length: 4 }, (_, index) => ({ ...testObs, id: "obs_" + (index + 1),
+      timestamp: "2026-02-01T10:00:0" + index + "Z", facts: [] }));
+    const batches: string[][] = [];
+    const trigger = localSdk.trigger;
+    localSdk.trigger = async (request, data) => {
+      const id = typeof request === "string" ? request : request.function_id;
+      const payload = (typeof request === "string" ? data : request.payload) as { observations?: CompressedObservation[] };
+      if (id === "mem::graph-extract") batches.push(payload.observations!.map(row => row.id));
+      return trigger(request, data);
+    };
+    try {
+      await localKv.set("mem:sessions", "ses_1", { id: "ses_1", project: "/project-a", cwd: "/project-a",
+        startedAt: testObs.timestamp, status: "completed", observationCount: input.length, semanticGraphCompletionVersion: 1 });
+      for (const row of input) await localKv.set("mem:obs:ses_1", row.id, row);
+      const writes = vi.spyOn(localKv, "set");
+      if (malformed) transport.compress.mockResolvedValueOnce(malformed).mockResolvedValueOnce(malformed);
+      else if (kind === "repair transport") transport.compress.mockResolvedValueOnce("sensitive_model_text")
+        .mockRejectedValueOnce(new Error("entity sensitive_model_text contains malformed XML"));
+      else if (kind === "aggregate transport") transport.compress.mockRejectedValueOnce(new AggregateError([
+        new LocalQwenDeferred("cancelled"), new Error("sensitive_model_text")], "sensitive_model_text"));
+      else if (kind === "foreground defer" || kind === "cancelled") transport.compress.mockRejectedValueOnce(
+        new LocalQwenDeferred(kind === "cancelled" ? "cancelled" : "foreground_deferred"));
+      else if (kind === "transport undefined" || kind === "transport null") transport.compress.mockRejectedValueOnce(kind === "transport undefined" ? undefined : null);
+      else if (kind.startsWith("transport")) transport.compress.mockRejectedValueOnce(new Error(
+        kind === "transport mimics parser" ? "entity sensitive_model_text contains malformed XML"
+          : kind === "transport mimics diagnostic" ? "local_qwen_graph_xml_invalid" : "sensitive_model_text"));
+      else if (kind === "repaired valid") transport.compress.mockResolvedValueOnce("sensitive_model_text");
+      registerGraphFunction(localSdk as never, localKv as never, provider as never,
+        bindExplicitLocalQwenGraph({ provider: "local-qwen", capabilities: ["graph"] }, transport));
+      registerSemanticGraphBacklogFunction(localSdk as never, localKv as never, provider as never);
+      const first = await localSdk.trigger("mem::graph-backlog-step", {});
+      expect(batches).toEqual([["obs_1", "obs_2"]]);
+      const successful = kind === "valid" || kind === "repaired valid";
+      if (successful) {
+        expect(first.result).toMatchObject({ processingCompleted: true, semanticCompleted: true, semanticStatus: "completed" });
+        expect(await localKv.get("mem:sessions", "ses_1")).toMatchObject({ semanticGraphLastError: "", semanticGraphThroughObservationId: "obs_2" });
+      } else {
+        const status = kind === "foreground defer" ? "foreground_deferred" : kind === "cancelled" ? "cancelled" : "unknown";
+        const error = malformed ? "local_qwen_graph_xml_invalid" : status;
+        expect(first.result).toMatchObject({ success: false, processingCompleted: false, semanticCompleted: false,
+          semanticStatus: status, semanticError: error });
+        const current = await localKv.get<Record<string, unknown>>("mem:sessions", "ses_1");
+        expect(current).toMatchObject({ semanticGraphStatus: "deferred", semanticGraphLastError: error });
+        expect(current?.semanticGraphThroughObservationId).toBeUndefined();
+        expect(await localKv.list("mem:graph:results:ses_1")).toEqual([]);
+      }
+      expect(JSON.stringify([first, await localKv.get("mem:sessions", "ses_1"), writes.mock.calls,
+        vi.mocked(logger.error).mock.calls, vi.mocked(logger.warn).mock.calls])).not.toContain("sensitive_model_text");
+      expect(provider.compress).not.toHaveBeenCalled();
+      expect(transport.compress).toHaveBeenCalledTimes(kind !== "foreign citation" && (malformed || kind === "repair transport" || kind === "repaired valid") ? 2 : 1);
+      transport.compress.mockReset().mockResolvedValue(valid);
+      const second = await localSdk.trigger("mem::graph-backlog-step", {});
+      expect(batches[1]).toEqual(successful ? ["obs_3", "obs_4"] : input.slice(0, expectedNextSize).map(row => row.id));
+      expect(second.result).toMatchObject({ processingCompleted: true, semanticCompleted: true });
+      expect(await localKv.get("mem:sessions", "ses_1")).toMatchObject({ semanticGraphLastError: "" });
+      if (malformed) {
+        await localSdk.trigger("mem::graph-backlog-step", {});
+        expect(batches[2]).toEqual(["obs_2", "obs_3"]);
+      }
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("repairs one malformed local-Qwen XML response and advances only after valid provenance", async () => {

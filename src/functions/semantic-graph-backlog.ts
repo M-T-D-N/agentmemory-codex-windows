@@ -524,7 +524,8 @@ export function registerSemanticGraphBacklogFunction(
         // Retry malformed local output with one original observation. Success
         // clears the existing error and restores the configured batch size.
         const retrySingle = provider?.name === "local-qwen"
-          && /(?:local_qwen_empty_response|missing the required XML roots|entity |relationship |duplicate entity key:|unknown entity key|source_observation_ids|outside the input batch|exceeds the bounded|local_qwen_timeout)/.test(session.semanticGraphLastError ?? "");
+          && (session.semanticGraphLastError === "local_qwen_graph_xml_invalid"
+            || /(?:local_qwen_empty_response|missing the required XML roots|entity |relationship |duplicate entity key:|unknown entity key|source_observation_ids|outside the input batch|exceeds the bounded|local_qwen_timeout)/.test(session.semanticGraphLastError ?? ""));
         const batch = selectSemanticGraphBatch(
           session,
           observations,

@@ -3561,13 +3561,18 @@ export function registerGraphFunction(
       let semanticCompleted = false;
       let semanticChunkCompleted = false;
       let semanticRepairAttempted = false;
+      let graphParseError: unknown;
+      const parseResponse: typeof parseGraphXml = (...args) => {
+        try { return parseGraphXml(...args); }
+        catch (error) { graphParseError = error; throw error; }
+      };
       if (llmEnabled && !onlyExcludedObservations) {
         const prompt = bounded.prompt;
         try {
           const response = await runModel(prompt);
           let parsed: ReturnType<typeof parseGraphXml>;
           try {
-            parsed = parseGraphXml(response, obsIds);
+            parsed = parseResponse(response, obsIds);
           } catch (parseError) {
             const regenerateFromSource = singleSourceCitationRegeneration(parseError, obsIds);
             if ((!graphRoute && provider.name !== "local-qwen") || (!regenerateFromSource && !repairableGraphXmlError(parseError))) {
@@ -3579,7 +3584,7 @@ export function registerGraphFunction(
             if (inputBudget && graphPromptInputTokens(repairPrompt) > inputBudget) throw parseError;
             semanticRepairAttempted = true;
             const repaired = await runModel(repairPrompt);
-            parsed = parseGraphXml(repaired, obsIds, true,
+            parsed = parseResponse(repaired, obsIds, true,
               regenerateFromSource ? SINGLE_SOURCE_CITATION_ALIAS : undefined);
           }
           nodes = nodes.concat(parsed.nodes.map((node) => ({
@@ -3607,7 +3612,9 @@ export function registerGraphFunction(
           if (graphRoute) {
             try { semanticStatus = graphRoute.classifyFailure(err); } catch { /* unclassified transport failure */ }
           }
-          llmError = graphRoute ? semanticStatus : err instanceof Error ? err.message : String(err);
+          llmError = graphRoute
+            ? graphParseError !== undefined && err === graphParseError ? "local_qwen_graph_xml_invalid" : semanticStatus
+            : err instanceof Error ? err.message : String(err);
           if (semanticStatus === "foreground_deferred" || llmError.startsWith("local_qwen_deferred:")) logger.info("Semantic graph extraction deferred", { reason: llmError });
           else logger.error("LLM graph extraction failed", { error: llmError });
         }

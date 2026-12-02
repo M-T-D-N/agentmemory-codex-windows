@@ -19,6 +19,8 @@ export const codexDiscoveryCursorReasons = Object.freeze({
 });
 const discoveryReasons = new Set<string>(["unsupported_source", "unsupported_thread_source", "invalid_thread_metadata", "invalid_thread_path",
     "existing_source_requires_reconciliation", "relocated_source_identity_changed", "returned_source_identity_changed", "returned_source_requires_reconciliation", "source_identity_changed", "native_source_missing",
+    "indexed_source_identity_changed", "project_directory_unavailable", "existing_project_does_not_match_source",
+    "prior_source_lifecycle_exists", "message_without_turn_context",
     "native_source_read_failed", "source_not_created", "native_source_read_budget_exceeded", "native_source_inventory_incomplete",
     "native_source_correspondence_unverified", "native_source_metadata_outcome_unknown", "native_source_hold_changed", "native_source_scope_mismatch", "native_source_discovery_failed", ...Object.values(codexDiscoveryCursorReasons)]);
 export const isCodexDiscoveryReason = (value: unknown): value is string => typeof value === "string" && discoveryReasons.has(value);
@@ -26,7 +28,7 @@ export const isCodexDiscoveryReason = (value: unknown): value is string => typeo
 const reasons = new Set(["native_source_missing", "native_source_read_failed", "native_source_read_budget_exceeded", "native_capture_correspondence_changed", "native_observation_too_large", "native_source_cursor_invalid", "native_source_correspondence_changed",
   "observation_too_large", "record_exceeds_supported_size", "invalid_jsonl_record", "unsupported_response_type", "unsupported_record_type", "invalid_additional_tools_payload",
   "conflicting_progress_tool_call_identity", "conflicting_final_message_identity", "conflicting_final_item_identity", "completion_without_matching_final_message",
-  "previous_turn_has_unmatched_message_mirrors", "completion_has_unmatched_message_mirrors",
+  "message_without_turn_context", "previous_turn_has_unmatched_message_mirrors", "completion_has_unmatched_message_mirrors",
   "fork_record_precedes_or_lacks_own_history_timestamp", "native_capture_rpc_failed", "returned_source_requires_reconciliation", "returned_source_identity_changed"]);
 const exact = (value: unknown): value is string => typeof value === "string" && value.length > 0 &&
   value.length <= 512 && value === value.trim() && value !== "*";

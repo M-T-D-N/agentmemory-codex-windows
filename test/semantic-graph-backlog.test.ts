@@ -555,6 +555,10 @@ describe("semantic graph backlog", () => {
   it.each([
     ["local-qwen", "entity n1 cites an observation outside the input batch: malformed", 1],
     ["local-qwen", "local_qwen_empty_response", 1],
+    ["local-qwen", "local_qwen_graph_xml_invalid", 1],
+    ["local-qwen", "unknown", 2],
+    ["local-qwen", "local_qwen_graph_xml_invalid:untrusted_suffix", 2],
+    ["test", "local_qwen_graph_xml_invalid", 2],
     ["local-qwen", "graph response is missing the required XML roots", 1],
     ["local-qwen", "local_qwen_deferred:foreground_requested", 2],
     ["test", "entity contains an invalid key, type, or name", 2],

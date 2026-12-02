@@ -42,7 +42,9 @@ describe("read-only native capture reporting", () => {
     const kv = mockKV(), before = structuredClone(kv.store);
     const base = await readCodexSourceStatus(kv as never, "mine");
     const keys = ["version", "hold_mode", "file_identity", "source_identity", "byte_offset", "ordinal", "anchor", "parser"];
-    const safe = [...keys.map(reason => `native_source_cursor_invalid_${reason}`), "native_source_missing"];
+    const safe = [...keys.map(reason => `native_source_cursor_invalid_${reason}`), "native_source_missing",
+      "indexed_source_identity_changed", "project_directory_unavailable", "existing_project_does_not_match_source",
+      "prior_source_lifecycle_exists", "message_without_turn_context"];
     const project = (reasons: unknown[]) => attachCodexCaptureBatch(base, { pipeline: {
       scope: "server_discovery_and_graph", discoveryIssues: reasons.length, schedulerFailures: 0, graphFailures: 0,
       observedAt: "2026-01-01T00:00:00Z", discoveryCycleCompletedAt: "2026-01-01T00:00:00Z",
@@ -58,6 +60,17 @@ describe("read-only native capture reporting", () => {
     expect(rejected.pipeline!.discoveryDetailsComplete).toBe(false);
     expect(project(["native_source_discovery_failed"]).pipeline!.discoveryDetailsComplete).toBe(false);
     expect(JSON.stringify([allowed, rejected])).not.toMatch(/private|secret|original|__proto__|constructor/);
+    expect(kv.store).toEqual(before);
+  });
+  it("retains an unbound user message as an unresolved capture without exposing its text", async () => {
+    const kv = mockKV(), row = session("unbound-user");
+    Object.assign(row.codexNativeCapture!, { status: "unknown", issue: "message_without_turn_context" });
+    await kv.set(KV.sessions, row.id, row);
+    const before = structuredClone(kv.store);
+    const report = await readCodexSourceStatus(kv as never, "mine");
+    expect(report.status).toBe("attention");
+    expect(report.issues).toContainEqual(expect.objectContaining({ sessionId: row.id,
+      category: "capture_unknown", reason: "message_without_turn_context" }));
     expect(kv.store).toEqual(before);
   });
   it("reports exact numeric read budgets without private values or guessing a legacy reason", async () => {
