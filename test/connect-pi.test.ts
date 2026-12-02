@@ -132,9 +132,10 @@ describe("Pi package archive", () => {
       }
       const [npm, ...args] = localNpmCommand();
       const output = execFileSync(npm, [...args, "pack", "--ignore-scripts", "--offline", "--json", "--pack-destination", dir], {
-        cwd: staged, encoding: "utf8", env: { ...process.env, npm_config_cache: join(dir, "cache") },
+        cwd: staged, encoding: "utf8", timeout: 20_000, env: { ...process.env, npm_config_cache: join(dir, "cache") },
       });
-      const [packed] = JSON.parse(output); execFileSync("tar", ["-xzf", join(dir, packed.filename), "-C", dir]);
+      const [packed] = JSON.parse(output);
+      execFileSync("tar", ["-xzf", join(dir, packed.filename), "-C", dir], { timeout: 20_000 });
       const root = join(dir, "package"); const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
       expect(packed.name).toBe("@agentmemory/pi"); expect(pkg.publishConfig.access).toBe("public"); expect(pkg.keywords).toContain("pi-package");
       expect(pkg.pi).toEqual({ extensions: ["./dist/index.mjs"], skills: ["./skills"] });
@@ -145,5 +146,5 @@ describe("Pi package archive", () => {
       expect(readFileSync(join(root, "LICENSE"), "utf8")).toBe(readFileSync("LICENSE", "utf8"));
       expect(JSON.parse(readFileSync("package.json", "utf8")).files).toContain("integrations/pi/");
     } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+  }, 60_000);
 });

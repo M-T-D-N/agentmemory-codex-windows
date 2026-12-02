@@ -92,17 +92,23 @@ describe("capture spool", () => {
   });
 
   it("stops at the byte limit and reports the overflow", () => {
-    let spooled = 0;
-    let dropped = 0;
-    for (let i = 0; i < 400; i++) {
-      const r = appendSpool(URL, `evc_${String(i).padStart(12, "0")}`, body(`m${i}`), "unreachable", { dir, policy });
-      if (r.spooled) spooled++;
-      else dropped++;
+    const accepted: string[] = [];
+    const attempts = 12;
+    for (let i = 0; i < attempts; i++) {
+      const eventId = `evc_${String(i).padStart(12, "0")}`;
+      const record = body(`m${i}:${"x".repeat(4096)}`);
+      const result = appendSpool(URL, eventId, record, "unreachable", { dir, policy });
+      if (result.spooled) accepted.push(eventId);
+      else expect(result.dropped).toBe("full");
     }
+    const dropped = attempts - accepted.length;
     const summary = spoolSummary(URL, { dir, policy });
-    expect(summary.bytes).toBeLessThanOrEqual(policy.maxBytes);
-    expect(summary.records).toBe(spooled);
+    expect(accepted.length).toBeGreaterThan(1);
     expect(dropped).toBeGreaterThan(0);
+    expect(summary.bytes).toBeGreaterThan(policy.maxBytes - policy.maxRecordBytes);
+    expect(summary.bytes).toBeLessThanOrEqual(policy.maxBytes);
+    expect(summary.records).toBe(accepted.length);
+    expect(lines(spoolPaths(URL, dir).file).map(row => row.eventId)).toEqual(accepted);
     expect(summary.stats.dropped).toBe(dropped);
     expect(summary.stats.lastDropReason).toBe("full");
   });
