@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtemp, mkdir, writeFile, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { canonicalCodexCwd, codexSourceRelativePath, parseCodexSourceIdentity, readCodexSourceIdentity } from "../src/functions/codex-source-identity.js";
+import { canonicalCodexCwd, codexSourceIdentityDigest, codexSourceRelativePath, parseCodexSourceIdentity, readCodexSourceIdentity } from "../src/functions/codex-source-identity.js";
 import { codexSessionForTransfer } from "../src/replay/codex-capture-state.js";
 import type { Session } from "../src/types.js";
 
@@ -20,6 +20,18 @@ async function fixture(content: string) {
 }
 
 describe("read-only native Codex ownership evidence", () => {
+  it("matches stored checkpoints when persistence reorders fork or continuation fields", () => {
+    const source = parseCodexSourceIdentity(header, "session-a", "sessions/rollout-session-a.jsonl");
+    const continuation = { endByteOffset: 160, endOrdinalExclusive: 8, sourcePath: "sessions/rollout-source.jsonl" };
+    const fork = { endByteOffset: 160, endOrdinalExclusive: 8, parentSessionId: "session-parent" };
+    // Digests produced by the native file reader before the checkpoint was stored.
+    const previousContinuation = "4a9f38c8d24d31e5937c8d909df7f0aa2f8522a79b7993b40dff2d01b2c47ced";
+    const previousFork = "5322d6d8b7183564e1388d9cf5db41a79a8fe41f1ee69a20feaecc2ec4abe22b";
+    expect(codexSourceIdentityDigest({ ...source, continuation })).toBe(previousContinuation);
+    expect(codexSourceIdentityDigest({ ...source, fork })).toBe(previousFork);
+    expect(codexSourceIdentityDigest({ ...source, continuation: { ...continuation, sourcePath: "sessions/rollout-other.jsonl" } })).not.toBe(previousContinuation);
+    expect(codexSourceIdentityDigest({ ...source, fork: { ...fork, endByteOffset: 161 } })).not.toBe(previousFork);
+  });
   it("normalizes fully qualified Windows paths while preserving POSIX case", () => {
     expect(canonicalCodexCwd("C:/Work/A/" )).toBe("c:\\work\\a");
     expect(canonicalCodexCwd("C:/")).toBe("c:\\");

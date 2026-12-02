@@ -7,7 +7,9 @@ import { createHash } from "node:crypto";
 
 export const codexSourceIdentityDigest = (source: CodexSourceIdentity) => createHash("sha256").update(JSON.stringify([
   source.sessionId, source.cwd, source.createdAt, source.source,
-  ...(source.fork ? [source.fork] : []), ...(source.continuation ? [source.continuation] : []),
+  // Keep the original reader's field order after deserialization by the state store.
+  ...(source.fork ? [validateCodexFork(source.fork, source.sessionId)] : []),
+  ...(source.continuation ? [validateCodexContinuation(source.continuation)] : []),
 ])).digest("hex");
 
 /** Only reuses a committed EOF snapshot, with the same physical identity used by
