@@ -38,6 +38,10 @@ it.each([false, true])("replays the final timed-out hook while its worker stays 
   const event = example("last-hook");
   const posts: unknown[] = [];
   let authenticated = false;
+  const requestReceived = Promise.withResolvers<void>();
+  const resumeSweep = Promise.withResolvers<void>();
+  let delivery: Promise<string> | undefined;
+  const responseTimeout = new AbortController();
   let worker: Awaited<ReturnType<typeof start>> | undefined;
   const server = createServer(async (req, res) => {
     if (req.url !== "/agentmemory/observe" || req.method !== "POST") {res.writeHead(404).end(); return;}
@@ -47,6 +51,7 @@ it.each([false, true])("replays the final timed-out hook while its worker stays 
     authenticated = req.headers.authorization === "Bearer synthetic-loopback-only";
     if (alreadyObserved) await worker!.sdk.trigger("mem::capture", {payload:body,eventId:body.eventId});
     posts.push(body);
+    requestReceived.resolve();
     // Deliberately leave the HTTP response unanswered until the hook's own deadline.
   });
   await listenForFetch(server);
@@ -54,13 +59,44 @@ it.each([false, true])("replays the final timed-out hook while its worker stays 
   const url = `http://127.0.0.1:${port}`;
   try {
     worker = await start(port, 400, kv);
+    // Hold one real periodic sweep until we inspect the queue left by the lost response.
+    // Restore list before waiting so that HTTP ingress can still persist the first observation.
+    let sweepStarted = false;
+    const list = kv.list;
+    kv.list = async scope => {
+      if (scope === KV.captureInbox) {
+        kv.list = list;
+        sweepStarted = true;
+        await resumeSweep.promise;
+      }
+      return list(scope);
+    };
+    await vi.waitFor(() => expect(sweepStarted).toBe(true), {timeout:5000});
     const { captureObservation } = await import("../src/hooks/_capture.js");
     const { spoolSummary } = await import("../src/capture/spool.js");
-    expect(await captureObservation(event, 160)).toBe("spooled");
+    // Exercise loss of an accepted request, independently of the time needed to open the socket.
+    const responseBudgetMs = 160;
+    const watchdog = AbortSignal.timeout(10_000);
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(
+      AbortSignal.any([watchdog, responseTimeout.signal]),
+    );
+    delivery = captureObservation(event, responseBudgetMs);
+    try {
+      expect(timeout).toHaveBeenCalledWith(responseBudgetMs);
+    } finally { timeout.mockRestore(); }
+    await Promise.race([requestReceived.promise, delivery.then(() => { throw new Error("Hook finished before the server received the request"); })]);
     expect(authenticated).toBe(true);
     expect(posts).toEqual([event]);
+    expect(kv.store.get(KV.observations(event.sessionId))?.size ?? 0).toBe(alreadyObserved ? 1 : 0);
+    const deadline = AbortSignal.timeout(responseBudgetMs);
+    deadline.addEventListener("abort", () => responseTimeout.abort(deadline.reason), {once:true});
+    expect(await delivery).toBe("spooled");
+    expect(deadline.aborted).toBe(true);
+    expect(watchdog.aborted).toBe(false);
     expect(spoolSummary(url,{dir:worker.dir})).toMatchObject({records:1, retained:0});
-    await vi.waitFor(() => expect(spoolSummary(url,{dir:worker!.dir}).records).toBe(0), {timeout:1800, interval:30});
+    resumeSweep.resolve();
+    // This unbound store retains the accepted row until it can prove durable storage.
+    await vi.waitFor(() => expect(spoolSummary(url,{dir:worker!.dir})).toMatchObject({records:0, retained:1}), {timeout:5000, interval:30});
     const observations = [...(kv.store.get(KV.observations(event.sessionId))?.values() ?? [])];
     expect(observations).toHaveLength(1);
     expect(observations[0]).toMatchObject({sessionId:event.sessionId, timestamp:event.timestamp});
@@ -71,11 +107,14 @@ it.each([false, true])("replays the final timed-out hook while its worker stays 
       observationId: (observations[0] as {id:string}).id});
     expect(posts).toHaveLength(1);
   } finally {
+    responseTimeout.abort();
+    resumeSweep.resolve();
+    await delivery?.catch(() => {});
     await worker?.controller.stop();
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
-});
+}, 20_000);
 
 it("backs off an unavailable regular queue while checking due .sent proof, and stops with the worker", async () => {
   vi.useFakeTimers();
