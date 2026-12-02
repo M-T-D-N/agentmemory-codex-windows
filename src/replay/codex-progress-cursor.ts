@@ -6,7 +6,7 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
 
 // Lines strictly before a persisted, newline-aligned cursor. Never seek using a
 // second handle or outside the caller's lookback; an incomplete first line is discarded.
-async function* previousRows(file: CodexSourceFile, end: number, maxBytes: number) {
+export async function* previousRows(file: CodexSourceFile, end: number, maxBytes: number) {
   const first = Math.max(0, end - maxBytes);
   const decode = new TextDecoder("utf-8", { fatal: true });
   let parts: Buffer[] = [];

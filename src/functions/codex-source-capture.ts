@@ -21,7 +21,7 @@ import { codexInventoryWindowBound, readCodexInventory } from "../replay/codex-i
 import { CodexCursorValidationError, readCodexWindow, readCodexWindowFromFile, validCodexCursorParser } from "../replay/codex-window.js";
 import { CodexReadBudget, CodexReadBudgetError } from "../replay/codex-read-budget.js";
 import { readCodexRetainedSources } from "./codex-retained-source.js";
-import { initialCodexParseState } from "../replay/codex-record.js";
+import { initialCodexParseState, type CodexNativeMessage } from "../replay/codex-record.js";
 import { codexLegacyFinalDisplayDigest, codexLegacyPromptDigests, codexLegacySyntheticDigest, codexMessageReference, codexTextDigest, matchCodexMessages, unmatchedCodexCaptures, type CodexMessageReference } from "../replay/codex-match.js";
 
 type ManagedSource = { sourceRoot: string; agentId: string; maxInventoryWindows?: number; readBudget?: CodexReadBudget; signal?: AbortSignal };
@@ -34,6 +34,18 @@ const sourceMetadata = (message: CodexMessageReference, duplicateOfObservationId
   ...(message.retainedSourcePath ? { retainedSourcePath: message.retainedSourcePath } : {}),
   ...(duplicateOfObservationId ? { duplicateOfObservationId } : {}),
 });
+function selectedSourceAudit(messages: CodexMessageReference[] | CodexNativeMessage[],
+  decisions: ReturnType<typeof matchCodexMessages>) {
+  const selected = messages.filter(message => message.phaseSelection);
+  if (!selected.length) return {};
+  const accepted = new Set(decisions.filter(row => row.action === "insert" || row.action === "present" || row.action === "adopt")
+    .map(row => row.sourceKey));
+  const phaseSelections = selected.filter(message => accepted.has(message.key)).map(message => ({
+    selectedKey: message.key, selectedNativeId: message.nativeMessageId, selectedOrdinal: message.ordinal,
+    selectedByteOffset: message.byteOffset, turnId: message.turnId, ...message.phaseSelection,
+  }));
+  return phaseSelections.length ? { phaseSelections } : {};
+}
 const RAW_OBSERVATION_KEYS = new Set([
   "id", "sessionId", "timestamp", "hookType", "toolName", "toolInput", "toolOutput", "userPrompt",
   "raw", "modality", "imageData", "agentId", "origin", "project",
@@ -249,7 +261,7 @@ async function initializeCodexSourceCaptureWithReader(kv: StateKV,
     const duplicateCaptures = decisions.filter(row => row.duplicateOfObservationId && (row.action === "adopt" || row.action === "present"))
       .map(row => ({ observationId: row.observationId!, duplicateOfObservationId: row.duplicateOfObservationId!, sourceKey: row.sourceKey }));
     const repairApprovalPreview = !capturedAfter && firstSourcePrompt && isCodexApprovalReviewText(session.firstPrompt);
-    const counts = { ...(repairApprovalPreview ? { restoredFirstPromptSourceKey: firstSourcePrompt!.key, previousFirstPromptDigest: codexTextDigest(session.firstPrompt!) } : {}), ...(reconcileSourceCwd ? { previousCwd: session.cwd, reconciledSourceCwd: currentSourceCwd } : {}), sourceHoldCount: sourceHolds.length, sourceHolds, unresolvedCaptureCount: unresolvedCaptures.length, unresolvedCaptures: unresolvedCaptures.map(row => ({ observationId: row.observationId })), linkDuplicateCaptures: decisions.filter(row => row.action === "adopt" && row.duplicateOfObservationId).length, duplicateCaptures, adopt: decisions.filter(row => row.action === "adopt").length,
+    const counts = { ...selectedSourceAudit(messages, decisions), ...(repairApprovalPreview ? { restoredFirstPromptSourceKey: firstSourcePrompt!.key, previousFirstPromptDigest: codexTextDigest(session.firstPrompt!) } : {}), ...(reconcileSourceCwd ? { previousCwd: session.cwd, reconciledSourceCwd: currentSourceCwd } : {}), sourceHoldCount: sourceHolds.length, sourceHolds, unresolvedCaptureCount: unresolvedCaptures.length, unresolvedCaptures: unresolvedCaptures.map(row => ({ observationId: row.observationId })), linkDuplicateCaptures: decisions.filter(row => row.action === "adopt" && row.duplicateOfObservationId).length, duplicateCaptures, adopt: decisions.filter(row => row.action === "adopt").length,
       ...(captureCwd ? { verifiedCurrentCwd: captureCwd } : {}),
       missing: decisions.filter(row => row.action === "insert").length, excluded: decisions.filter(row => row.action === "excluded").length,
       historicalPrivacyPreserved: decisions.filter(row => row.historicalPrivacyPreserved).map(row => ({
@@ -392,8 +404,10 @@ export async function captureCodexSourceWindow(kv: StateKV, input: Scope, manage
     }
     throwIfNativeSourceStopping(managed.signal);
     const inserts = rows.filter(row => !existing.has(row.id));
-    if (inserts.length) await recordAudit(kv, "observe", "mem::codex-source-capture", inserts.map(row => row.id), {
-      phase: "capture-window", project: session.project, sessionId: session.id,
+    const selectionAudit = selectedSourceAudit(window.messages, decisions);
+    if (inserts.length || selectionAudit.phaseSelections?.length) await recordAudit(kv, "observe", "mem::codex-source-capture",
+      inserts.length ? inserts.map(row => row.id) : [session.id], {
+      phase: "capture-window", project: session.project, sessionId: session.id, ...selectionAudit,
     });
     if (inserts.length) await kv.set(KV.sessions, session.id, { ...session,
       codexNativeCapture: { ...state, status: "pending", checkedAt: capturedAt, snapshotBytes: window.snapshotBytes },

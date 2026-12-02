@@ -150,4 +150,45 @@ describe("exact indexed source inspection", () => {
     const before = structuredClone(kv.store); expect(await call({ action: "locate-source" })).toMatchObject({ status_code: 200, body: { contentIdentityVerified: false, evidence: "index_and_file_metadata_only" } });
     expect(await call()).toMatchObject({ status_code: 200 }); expect(kv.store).toEqual(before);
   });
+  it.each([false, true])("inspects persisted continuation field order through REST without accepting changed offsets (changed=%s)", async changed => {
+    const priorPath = `sessions/rollout-${scope.sessionId}-original.jsonl`;
+    const currentPath = `sessions/rollout-${scope.sessionId}-current.jsonl`;
+    await fs.copyFile(join(root, sourcePath + ".zst"), join(root, priorPath + ".zst"));
+    const continuation = Buffer.from([
+      { type: "session_meta", payload: { id: scope.sessionId, session_id: scope.sessionId, source: "vscode", cwd: root,
+        timestamp: "2026-09-13T02:00:00.000Z", history_mode: "paginated",
+        history_base: { thread_id: scope.sessionId, end_ordinal_exclusive: 4, end_byte_offset: raw.length } } },
+      message(2),
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    await fs.writeFile(join(root, currentPath + ".zst"), zstdCompressSync(continuation));
+    const plan = await initializeCodexSourceCapture(kv as never, { ...scope, sourcePath: currentPath, dryRun: true }, managed());
+    await initializeCodexSourceCapture(kv as never, { ...scope, sourcePath: currentPath, dryRun: false,
+      expectedVersion: plan.expectedVersion, reason: "synthetic continuation fixture setup" }, managed());
+    await captureCodexSourceWindow(kv as never, scope, managed());
+    index({ rollout_path: join(root, currentPath + ".zst") });
+    const session = (await kv.get<Session>(KV.sessions, scope.sessionId))!;
+    const capture = session.codexNativeCapture!, reference = capture.source.continuation!;
+    expect(reference.sourcePath).toBe(priorPath);
+    const reordered = { sourcePath: reference.sourcePath, endByteOffset: reference.endByteOffset + Number(changed),
+      endOrdinalExclusive: reference.endOrdinalExclusive };
+    expect(Object.keys(reordered)).not.toEqual(Object.keys(reference));
+    if (!changed) expect(reordered).toEqual(reference);
+    // Model the State JSON round trip without changing native files or the production reader.
+    await kv.set(KV.sessions, scope.sessionId, JSON.parse(JSON.stringify({ ...session,
+      codexNativeCapture: { ...capture, source: { ...capture.source, continuation: reordered } } })));
+    const before = structuredClone(kv.store);
+    const originals = await Promise.all([sourcePath, priorPath, currentPath].map(path => fs.readFile(join(root, path + ".zst"))));
+    const writes = [vi.spyOn(kv, "set"), vi.spyOn(kv, "update"), vi.spyOn(kv, "delete")];
+    const trigger = vi.spyOn(sdk, "trigger");
+    const response = await call();
+    expect(trigger.mock.calls.map(([arg]) => typeof arg === "string" ? arg : arg.function_id))
+      .toEqual(["api::session::start", "mem::codex-source-inspect"]);
+    if (changed) expect(response).toEqual({ status_code: 409,
+      body: { success: false, error: "Indexed source inspection unavailable, changed or scope denied" } });
+    else expect(response).toMatchObject({ status_code: 200, body: { readOnly: true, indexedSource: true, status: "ready",
+      completeNativeInventory: true, observationCount: 3, nativeMessageCount: 3, counts: { present: 3 }, unmatchedCaptureCount: 0 } });
+    for (const write of writes) expect(write).not.toHaveBeenCalled();
+    expect(kv.store).toEqual(before);
+    expect(await Promise.all([sourcePath, priorPath, currentPath].map(path => fs.readFile(join(root, path + ".zst"))))).toEqual(originals);
+  });
 });

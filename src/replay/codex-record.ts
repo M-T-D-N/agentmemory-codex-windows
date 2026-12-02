@@ -35,6 +35,13 @@ export interface CodexNativeMessage {
   legacyImageWrappedDigest?: string;
   legacyRecovery?: { observationId: string; textDigest: string };
   legacyExcludedReason?: "assistant_without_normal_user";
+  // Reproducible from the original source on audit. The unselected response
+  // is a source locator only and never becomes an observation or legacy final.
+  phaseSelection?: {
+    unselected: { nativeMessageId: string; key: string; textDigest: string; timestamp: string; ordinal: number; byteOffset: number;
+      displayOrdinal: number; displayByteOffset: number };
+    completionOrdinal: number; completionByteOffset: number;
+  };
 }
 
 export type CodexRecordResult =
@@ -47,6 +54,7 @@ const ignoredResponseTypes = new Set(["reasoning", "function_call", "function_ca
 const ignoredEvents = new Set(["token_count", "agent_reasoning", "context_compacted", "entered_review_mode", "exited_review_mode", "warning", "error", "session_configured", "thread_settings_applied", "thread_goal_updated"]);
 const ignoredItems = new Set(["FunctionCallOutput", "CommandExecution", "Reasoning", "Extension", "McpToolCall", "DynamicToolCall", "ContextCompaction", "SubAgentActivity", "CollabAgentToolCall", "ImageView", "FileChange", "WebSearch", "HookPrompt"]);
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+export { digest as codexTextDigest };
 const asRecord = (value: unknown): Record<string, unknown> | null =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const identity = (value: unknown): value is string => typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 512;

@@ -348,3 +348,318 @@ describe("progress displays across a cursor checkpoint", () => {
     expect((await readCodexWindow({...input,cursor:resumed.cursor})).messages).toEqual([]);
   });
 });
+
+describe("legacy assistant phase proved by the same turn completion", () => {
+  const id = "msg_" + "a".repeat(32), other = "msg_" + "b".repeat(32), text = "합성 검사 결과 🟡";
+  const shown = (s = text, i = id) => ({ type: "event_msg", payload: { type: "item_completed", turn_id: "turn-a",
+    item: { type: "AgentMessage", id: i, content: [{ type: "Text", text: s }] } } });
+  const written = (s = text, i = id) => ({ type: "response_item", timestamp: "2026-09-13T00:00:02Z",
+    payload: { type: "message", role: "assistant", id: i, status: "completed", content: [{ type: "output_text", text: s, annotations: [], logprobs: [] }],
+      internal_chat_message_metadata_passthrough: { turn_id: "turn-a", content_item_kinds: ["unknown"] } },
+    metadata: { retained_source: { id: { role: "assistant", turn_id: "turn-a", message_id: i } } } });
+  const end = (s = text, turn = "turn-a") => ({ type: "event_msg", payload: { type: "task_complete", turn_id: turn, last_agent_message: s } });
+  const usage = { type: "token_usage_record", payload: {} }, count = { type: "event_msg", payload: { type: "token_count" } };
+  const prefix = jsonl([header, start, user("u1")]), rows = [shown(), written(), usage, count, end()];
+  it("emits the original canonical row once from a prior checkpoint and commits through its completed proof", async () => {
+    const { path, input } = await fixture(prefix);
+    const prior = await readCodexWindow(input);
+    await appendFile(path, jsonl(rows));
+    const result = await readCodexWindow({ ...input, cursor: JSON.parse(JSON.stringify(prior.cursor)), maxBytes: 1, maxMessages: 1 });
+    expect(result.issue).toBeNull(); expect(result.caughtUp).toBe(true);
+    expect(result.messages).toHaveLength(1);
+    expect(result.messages[0]).toMatchObject({ nativeMessageId: id, turnId: "turn-a", kind: "assistant_final",
+      text, ordinal: 5, byteOffset: Buffer.byteLength(prefix + jsonl([rows[0]])) });
+    expect(result.excluded).toEqual({ final_item_mirror: 1, host_telemetry: 1, non_conversation_event: 1, completion_duplicate: 1 });
+    expect((await readCodexWindow({ ...input, cursor: result.cursor })).messages).toEqual([]);
+  });
+  it("retains the original boundary across a partial last record, append and restart", async () => {
+    const partial = Buffer.from(JSON.stringify(end()));
+    const { path, input } = await fixture(prefix + jsonl(rows.slice(0, -1)));
+    await appendFile(path, partial.subarray(0, -4));
+    const first = await readCodexWindow(input);
+    expect(first.messages.map(m => m.kind)).toEqual(["user"]);
+    expect(first.cursor.byteOffset).toBe(Buffer.byteLength(prefix)); expect(first.incompleteTail).toBe(true);
+    expect(first.issue?.reason).toBe("unclassified_assistant_item_phase");
+    await appendFile(path, Buffer.concat([partial.subarray(-4), Buffer.from("\n")]));
+    const second = await readCodexWindow({ ...input, cursor: first.cursor });
+    expect(second.messages.map(m => m.nativeMessageId)).toEqual([id]); expect(second.caughtUp).toBe(true);
+  });
+  it("holds intermediate output even when a later answer is confirmed for the turn", async () => {
+    const intermediate = "별도의 합성 진행 보고";
+    const tool = { type: "response_item", payload: { type: "function_call", name: "fake", call_id: "call_fixture" } };
+    const { input } = await fixture(prefix + jsonl([shown(intermediate, other), written(intermediate, other), tool, ...rows]));
+    const result = await readCodexWindow(input);
+    expect(result.cursor.byteOffset).toBe(Buffer.byteLength(prefix)); expect(result.messages.map(m => m.kind)).toEqual(["user"]);
+  });
+  it.each([
+    ["missing canonical", [shown(), count, end()]], ["missing completion", [shown(), written(), count]],
+    ["plain primary only", [written(), end()]], ["different id", [shown(), written(text, other), end()]],
+    ["different raw text with identical redaction", [shown("fixture <private>a</private>"), written("fixture <private>b</private>"), end("fixture <private>a</private>")]],
+    ["different raw completion with identical redaction", [shown("fixture <private>a</private>"), written("fixture <private>a</private>"), end("fixture <private>b</private>")]],
+    ["retained role mismatch", [shown(), {...written(),metadata:{retained_source:{id:{...written().metadata.retained_source.id,role:"user"}}}},end()]],
+    ["reversed telemetry", [shown(),written(),count,usage,end()]],
+    ["duplicate telemetry", [shown(),written(),count,count,end()]],
+    ["unsupported display part", [{...shown(),payload:{...shown().payload,item:{...shown().payload.item,content:[{type:"image",text}]}}},written(),end()]],
+    ["different text", [shown(), written(text + " "), end()]], ["different final", [shown(), written(), end(text + "!")]],
+    ["different completion turn", [shown(), written(), end(text, "turn-b")]],
+    ["unknown row", [shown(), written(), { type: "event_msg", payload: { type: "new_future_kind" } }, end()]],
+    ["abort before complete", [shown(), written(), {type: "event_msg", payload: {type: "turn_aborted", turn_id:"turn-a"}}, end()]],
+    ["new turn", [shown(), written(), {type: "event_msg", payload: {type: "task_started", turn_id:"turn-b"}}, end()]],
+    ["explicit null phase", [{...shown(), payload: {...shown().payload, item: {...shown().payload.item, phase:null}}},written(),end()]],
+    ["unknown primary phase", [shown(),{...written(),payload:{...written().payload,phase:"future"}},end()]],
+    ["routed message", [shown(),{...written(),payload:{...written().payload,recipient:"tools.fixture"}},end()]],
+    ["internal kind mismatch", [shown(),{...written(),payload:{...written().payload,internal_chat_message_metadata_passthrough:{turn_id:"turn-a",content_item_kinds:["new_kind"]}}},end()]],
+    ["different role", [shown(),{...written(),payload:{...written().payload,role:"user"}},end()]],
+    ["retained message mismatch", [shown(), {...written(),metadata:written(text,other).metadata},end()]],
+    ["wrong stable id shape", [shown(text, "item-1"),written(text, "item-1"),end()]],
+    ["nonempty annotations", [shown(), {...written(), payload: {...written().payload, content: [{type:"output_text", text, annotations:[{type:"fixture"}]}]}}, end()]],
+    ["nonempty logprobs", [shown(), {...written(), payload: {...written().payload, content: [{type:"output_text", text, logprobs:[{}]}]}}, end()]],
+    ["extra content", [shown(),{...written(),payload:{...written().payload,content:[...written().payload.content,{type:"output_text",text:""}]}},end()]],
+    ["ambiguous generation", [shown(),written(),shown(text,other),written(text,other),end()]],
+  ] as Array<[string,unknown[]]>)("keeps the pre-display boundary for %s", async (_, records) => {
+    const { input } = await fixture(prefix + jsonl(records)); const result = await readCodexWindow(input);
+    expect(result.cursor.byteOffset).toBe(Buffer.byteLength(prefix));
+    expect(result.messages.map(m => m.kind)).toEqual(["user"]); expect(result.issue).toBeTruthy();
+    expect((await readCodexWindow({...input,cursor:result.cursor})).cursor).toEqual(result.cursor);
+  });
+  it("refuses a group after an abort at a serialized legacy cursor", async () => {
+    const { path, input } = await fixture(prefix + jsonl([{type:"event_msg",payload:{type:"turn_aborted",turn_id:"turn-a"}}]));
+    const prior=await readCodexWindow(input); await appendFile(path,jsonl(rows));
+    const result=await readCodexWindow({...input,cursor:JSON.parse(JSON.stringify(prior.cursor))});
+    expect(result.cursor).toEqual(prior.cursor); expect(result.messages).toEqual([]);
+  });
+  it("uses the same proof for a compressed official inventory and preserves the preceding role", async () => {
+    const body = prefix + jsonl(rows);
+    const { input, path } = await fixture("");
+    await rename(path, path + ".fixture");
+    const compressed = input.sourcePath + ".zst";
+    await writeFile(join(input.sourceRoot, compressed), zstdCompressSync(Buffer.from(body)));
+    const result = await readCodexInventory({ ...input, includeExcludedMessages: true });
+    expect(result.last.caughtUp).toBe(true);
+    expect(result.messages.map(m => m.kind)).toEqual(["user", "assistant_final"]);
+    expect(result.messages.at(-1)?.nativeMessageId).toBe(id);
+    expect(result.legacyMessages).toEqual([]);
+  });
+  it("caps a pending proof and returns no partial cursor or primary", async () => {
+    const large = "x".repeat(600_000);
+    const { input } = await fixture(prefix + jsonl([shown(large), written(large), end(large)]));
+    const result = await readCodexWindow(input);
+    expect(result.issue?.reason).toBe("unclassified_assistant_item_phase");
+    expect(result.cursor.byteOffset).toBe(Buffer.byteLength(prefix));
+    expect(result.messages.map(m => m.kind)).toEqual(["user"]);
+  });
+  describe("completed selection across one verified MCP round", () => {
+    const earlier = "중간 합성 응답", toolId = "call_testProtocol123", tool = "synthetic";
+    const internal = { turn_id: "turn-a" };
+    const texts = ["synthetic 도구 🌱", "synthetic second", "PRIVATE_FIXTURE_TOOL_OUTPUT"];
+    const call = { type: "response_item", payload: { type: "function_call", name: tool, namespace: "mcp__fixture",
+      status: "completed", arguments: '{"a":[1],"b":2}', id: "fc_" + "f".repeat(32), call_id: toolId,
+      internal_chat_message_metadata_passthrough: internal } };
+    const display = { type: "event_msg", payload: { type: "item_completed", turn_id: "turn-a", thread_id: "session-a",
+      started_at_ms: 12340, completed_at_ms: 12341, item: { type: "McpToolCall", id: toolId, tool, server: "fixture",
+        arguments: { a: [1], b: 2 }, duration: { secs: 0, nanos: 1000000 }, status: "completed",
+        result: { _meta: { fixture: "synthetic" }, content: texts.map(text => ({ type: "text", text })), isError: false } } } };
+    const output = { type: "response_item", payload: { type: "function_call_output", call_id: toolId, id: "output_fixture",
+      internal_chat_message_metadata_passthrough: { ...internal, create_time: 12.341 },
+      output: ["Wall time: 0.0020 seconds\nOutput:", ...texts].map(text => ({ type: "input_text", text })) } };
+    const bridge = [call, usage, display, output, count];
+    const first = [shown(earlier,other), written(earlier,other)];
+    const all = [...first,...bridge,...rows];
+    it("selects the final once and retains the earlier canonical source reference in both inventory modes", async () => {
+      const { input, path } = await fixture(prefix + jsonl([...first,...bridge,...rows.slice(0,-1)]));
+      const paused = await readCodexWindow(input);
+      expect(paused.issue?.reason).toBe("unclassified_assistant_item_phase"); expect(paused.cursor.byteOffset).toBe(Buffer.byteLength(prefix));
+      await appendFile(path, jsonl([end()]));
+      const proof = await readCodexWindow({ ...input, cursor: JSON.parse(JSON.stringify(paused.cursor)), maxMessages: 1, maxBytes: 1 });
+      expect(proof.caughtUp).toBe(true); expect(proof.messages.map(m => m.text)).toEqual([text]);
+      const message = proof.messages[0]!;
+      expect(message).toMatchObject({ nativeMessageId: id, ordinal: 12, phaseSelection: {
+        unselected: { nativeMessageId: other, ordinal: 5, byteOffset: Buffer.byteLength(prefix+jsonl([first[0]])), displayOrdinal: 4,
+          displayByteOffset: Buffer.byteLength(prefix) }, completionOrdinal: 15, completionByteOffset: Buffer.byteLength(prefix+jsonl(all.slice(0,-1))) } });
+      expect(JSON.stringify(message.phaseSelection)).not.toContain(earlier);
+      expect(JSON.stringify(message.phaseSelection)).not.toContain("PRIVATE_FIXTURE_TOOL_OUTPUT");
+      expect(message.phaseSelection!.unselected.textDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(proof.excluded).toMatchObject({ unselected_assistant_display: 1, unselected_assistant_primary: 1, non_conversation_response: 2,
+        non_conversation_item: 1, host_telemetry: 2, non_conversation_event: 2, final_item_mirror: 1, completion_duplicate: 1 });
+      expect((await readCodexWindow({...input,cursor:proof.cursor})).messages).toEqual([]);
+      for (const includeExcludedMessages of [false,true]) {
+        const result=await readCodexInventory({...input,includeExcludedMessages});
+        expect(result.last.caughtUp).toBe(true); expect(result.messages.map(row=>row.kind)).toEqual(["user","assistant_final"]);
+        expect(result.legacyMessages).toEqual([]); expect(result.messages.at(-1)?.phaseSelection).toEqual(message.phaseSelection);
+      }
+    });
+    it.each([false,true])("preserves native bytes, captures one selected answer and audits its source (append=%s)", async late => {
+      const {input,path} = await fixture(prefix + (late ? "" : jsonl(all)));
+      const {mockKV} = await import("./helpers/mocks.js");
+      const {KV} = await import("../src/state/schema.js");
+      const {initializeCodexSourceCapture,captureCodexSourceWindow} = await import("../src/functions/codex-source-capture.js");
+      const {queryAudit} = await import("../src/functions/audit.js");
+      const kv = mockKV();
+      const scope = {sessionId:input.sessionId,project:"a"}, managed={sourceRoot:input.sourceRoot,agentId:"codex-global"};
+      await kv.set(KV.sessions,scope.sessionId,{id:scope.sessionId,project:scope.project,cwd:"C:/work/a",agentId:managed.agentId,
+        startedAt:header.payload.timestamp,observationCount:0,status:"active"});
+      const init = {...scope,sourcePath:input.sourcePath};
+      const preview=await initializeCodexSourceCapture(kv as never,{...init,dryRun:true},managed);
+      if (!late) expect(preview).toMatchObject({phaseSelections:[{selectedNativeId:id,unselected:{nativeMessageId:other}}]});
+      await initializeCodexSourceCapture(kv as never,{...init,dryRun:false,expectedVersion:preview.expectedVersion,reason:"synthetic fixture"},managed);
+      if (late) {
+        await captureCodexSourceWindow(kv as never,scope,managed);
+        await appendFile(path,jsonl(all));
+      }
+      const result=await captureCodexSourceWindow(kv as never,scope,managed);
+      expect(result.status).toBe("caught_up");
+      const observations=await kv.list<{narrative:string;codexSource:{nativeMessageId:string}}>(KV.observations(scope.sessionId));
+      expect(observations.map(m=>m.narrative).sort()).toEqual(["진행",text].sort());
+      expect(observations.map(m=>m.codexSource.nativeMessageId)).not.toContain(other);
+      const audit=JSON.stringify((await queryAudit(kv as never)).entries);
+      expect(audit).toContain('"selectedNativeId":"' + id + '"');
+      expect(audit).toContain('"nativeMessageId":"' + other + '"');
+      expect(audit).not.toContain(earlier); expect(audit).not.toContain("PRIVATE_FIXTURE_TOOL_OUTPUT");
+      expect((await captureCodexSourceWindow(kv as never,scope,managed)).inserted).toBe(0);
+      expect(await (await import("node:fs/promises")).readFile(path,"utf8")).toBe(prefix + jsonl(all));
+    });
+    it("holds an old same-turn preview that both responses could produce", async () => {
+      const prefixText="synthetic shared prefix ".repeat(25);
+      const old=prefixText+" A", last=prefixText+" B";
+      const {input}=await fixture(prefix+jsonl([shown(old,other),written(old,other),...bridge,shown(last),written(last),end(last)]));
+      const selected=(await readCodexInventory(input)).messages.at(-1)!;
+      const {matchCodexMessages}=await import("../src/replay/codex-match.js");
+      const timestamp=selected.timestamp;
+      const row={id:"old-preview",sessionId:input.sessionId,project:"a",agentId:"codex-global",type:"other" as const,
+        title:"assistant_response",subtitle:JSON.stringify({turn_id:"turn-a"}),confidence:0.3,
+        origin:{channel:"agent" as const,detail:"assistant_response",capturedAt:timestamp},timestamp,
+        narrative:(JSON.stringify({turn_id:"turn-a"})+" | "+old).slice(0,399)+"…",files:[],facts:[],concepts:[],importance:5};
+      const decision=matchCodexMessages([selected],[row],{sessionId:input.sessionId,project:"a",agentId:"codex-global",completeNativeInventory:true});
+      expect(decision[0]).toMatchObject({action:"blocked",observationId:row.id,reason:"existing_capture_of_unselected_assistant_source"});
+    });
+    it.each([true,false])("blocks conflicting old evidence of the earlier assistant without mutation (native=%s)", async native => {
+      const {input}=await fixture(prefix+jsonl(all));
+      const inv=await readCodexInventory(input), selected=inv.messages.at(-1)!;
+      const earlierRef=selected.phaseSelection!.unselected;
+      const {matchCodexMessages}=await import("../src/replay/codex-match.js");
+      const row={id:native ? "obs_codex_"+earlierRef.key : "old-assistant",sessionId:input.sessionId,project:"a",agentId:"codex-global",
+        title:"assistant_response",type:"other" as const,subtitle:JSON.stringify({turn_id:"turn-a"}),narrative:earlier,
+        timestamp:earlierRef.timestamp,files:[],facts:[],concepts:[],importance:5,confidence:0.3,
+        ...(native?{codexSource:{version:1 as const,key:earlierRef.key,kind:"assistant_final" as const,nativeMessageId:other,
+          timestamp:earlierRef.timestamp,byteOffset:earlierRef.byteOffset,ordinal:earlierRef.ordinal,textDigest:earlierRef.textDigest}}:{})};
+      const before=structuredClone(row);
+      const decisions=matchCodexMessages([selected],[row],{sessionId:input.sessionId,project:"a",agentId:"codex-global",completeNativeInventory:true});
+      expect(decisions).toContainEqual(expect.objectContaining({action:"blocked",reason:native ? "existing_capture_of_unselected_assistant_source" : "legacy_or_canonical_content_mismatch",observationId:row.id}));
+      expect(row).toEqual(before);
+    });
+    const changedCall = (fields: Record<string, unknown>) => ({ ...call, payload: { ...call.payload, ...fields } });
+    const changedDisplay = (fields: Record<string, unknown>) => ({ ...display, payload: { ...display.payload, ...fields } });
+    const changedItem = (fields: Record<string, unknown>) => changedDisplay({ item: { ...display.payload.item, ...fields } });
+    const changedOutput = (fields: Record<string, unknown>) => ({ ...output, payload: { ...output.payload, ...fields } });
+    const retained = { retained_source: { id: { role: "assistant", turn_id: "other-turn", message_id: id } } };
+    it.each([
+      ["unbound call id", changedCall({ id: " " }), display, output],
+      ["empty namespace", changedCall({ namespace: " " }), display, output],
+      ["extra call internal fields", changedCall({ internal_chat_message_metadata_passthrough: { ...internal, text: "fixture" } }), display, output],
+      ["invalid call arguments", changedCall({ arguments: "{" }), display, output],
+      ["call argument mismatch", changedCall({ arguments: '{"a":[1],"b":1}' }), display, output],
+      ["foreign call reference", { ...call, metadata: retained }, display, output],
+      ["foreign display reference", call, { ...display, metadata: retained }, output],
+      ["foreign output reference", call, display, { ...output, metadata: retained }],
+      ["duplicate argument key", changedCall({ arguments: '{"a":[1],"a":[1],"b":2}' }), display, output],
+      ["unrecognized array prefix", call, display, changedOutput({ output: [{type:"input_text",text:"preface"},...output.payload.output] })],
+      ["wrong thread", call, changedDisplay({ thread_id: "session-b" }), output],
+      ["extra display field", call, changedDisplay({ recipient: "other" }), output],
+      ["empty server", call, changedItem({ server: "  " }), output],
+      ["unsupported duration", call, changedItem({ duration: 1 }), output],
+      ["failed tool", call, changedItem({ result: { ...display.payload.item.result, isError: true } }), output],
+      ["unknown metadata", call, changedItem({ result: { ...display.payload.item.result, _meta: { nested: { text: "fixture" } } } }), output],
+      ["unsupported result content", call, changedItem({ result: { ...display.payload.item.result, content: [{type:"image",data:"fixture"}] } }), output],
+      ["reused call row identity", call, display, changedOutput({ id: call.payload.id })],
+      ["empty output identity", call, display, changedOutput({ id: "" })],
+      ["wrong output create time", call, display, changedOutput({ internal_chat_message_metadata_passthrough: { ...internal, create_time: "now" } })],
+      ["unknown internal output metadata", call, display, changedOutput({ internal_chat_message_metadata_passthrough: { ...output.payload.internal_chat_message_metadata_passthrough, extra: 1 } })],
+      ["opaque output", call, display, changedOutput({ output: "PRIVATE_FIXTURE_TOOL_OUTPUT" })],
+      ["unsupported output type", call, display, changedOutput({ output: [...output.payload.output.slice(0,-1), { type:"image",text:texts[2] }] })],
+      ["hidden output field", call, display, changedOutput({ output: output.payload.output.map(part => ({ ...part, extra: true })) })],
+      ["changed result text", call, display, changedOutput({ output: [...output.payload.output.slice(0,-1), { type:"input_text",text:"different" }] })],
+      ["reordered output tail", call, display, changedOutput({ output: [output.payload.output[0], ...output.payload.output.slice(1).reverse()] })],
+      ["unknown leading text", call, display, changedOutput({ output: [{type:"input_text",text:"not the renderer"}, ...output.payload.output.slice(1)] })],
+      ["trailing header newline", call, display, changedOutput({ output: [{type:"input_text",text:output.payload.output[0]!.text+"\n"}, ...output.payload.output.slice(1)] })],
+    ] as Array<[string,unknown,unknown,unknown]>)("preserves the cursor on %s", async (_,c,d,o) => {
+      const {input} = await fixture(prefix+jsonl([...first,c,usage,d,o,count,...rows]));
+      const result = await readCodexWindow(input);
+      expect(result.messages.map(m=>m.kind)).toEqual(["user"]); expect(result.cursor.byteOffset).toBe(Buffer.byteLength(prefix));
+      expect(result.issue?.reason).toBe("unclassified_assistant_item_phase");
+    });
+    it("resumes from a byte split in an MCP result and emits only the selected answer", async () => {
+      const bytes = Buffer.from(jsonl(all));
+      const split = bytes.indexOf(Buffer.from("🌱")) + 2;
+      const {input,path} = await fixture(prefix);
+      await appendFile(path,bytes.subarray(0,split));
+      const held = await readCodexWindow(input);
+      expect(held.cursor.byteOffset).toBe(Buffer.byteLength(prefix)); expect(held.messages.map(m=>m.kind)).toEqual(["user"]);
+      await appendFile(path,bytes.subarray(split));
+      const result = await readCodexWindow({...input,cursor:JSON.parse(JSON.stringify(held.cursor))});
+      expect(result.caughtUp).toBe(true); expect(result.messages.map(m=>m.nativeMessageId)).toEqual([id]);
+      expect((await readCodexWindow({...input,cursor:result.cursor})).messages).toEqual([]);
+    });
+    it("holds two different responses with the same privacy-normalized body", async () => {
+      const a="visible <private>synthetic A</private>", b="visible <private>synthetic B</private>";
+      const {input}=await fixture(prefix+jsonl([shown(a,other),written(a,other),...bridge,shown(b,id),written(b,id),end(b)]));
+      const result=await readCodexWindow(input);
+      expect(result.cursor.byteOffset).toBe(Buffer.byteLength(prefix)); expect(result.messages.map(m=>m.kind)).toEqual(["user"]);
+    });
+    it.each([
+      ["different call output", [call,usage,display,{...output,payload:{...output.payload,call_id:"call_other"}},count]],
+      ["future conversation field", [call,usage,display,{...output,payload:{...output.payload,content:[{type:"input_text",text:"new user data"}]}},count]],
+      ["different MCP display", [call,usage,{...display,payload:{...display.payload,item:{...display.payload.item,id:"call_other"}}},output,count]],
+      ["different tool", [call,usage,{...display,payload:{...display.payload,item:{...display.payload.item, tool:"different"}}},output,count]],
+      ["another display turn", [call,usage,{...display,payload:{...display.payload,turn_id:"turn-b"}},output,count]],
+      ["another output turn", [call,usage,display,{...output,payload:{...output.payload,internal_chat_message_metadata_passthrough:{turn_id:"turn-b"}}},count]],
+      ["incomplete tool", [call,usage,{...display,payload:{...display.payload,item:{...display.payload.item,status:"failed"}}},output,count]],
+      ["unknown event", [call,usage,display,{type:"event_msg",payload:{type:"new_future_event"}},output,count]],
+      ["user interaction", [call,usage,display,output,count,user("u2")]],
+      ["missing output", [call,usage,display,count]],
+      ["repeated output", [call,usage,display,output,output,count]],
+      ["abort", [call,usage,display,output,count,{type:"event_msg",payload:{type:"turn_aborted",turn_id:"turn-a"}}]],
+    ] as Array<[string,unknown[]]>)("holds a bridge with %s",async(_,bad)=>{
+      const {input}=await fixture(prefix+jsonl([...first,...bad,...rows]));const result=await readCodexWindow(input);
+      expect(result.messages.map(m=>m.kind)).toEqual(["user"]);expect(result.cursor.byteOffset).toBe(Buffer.byteLength(prefix));
+      expect(result.issue?.reason).toBe("unclassified_assistant_item_phase");
+    });
+    it.each([
+      ["foreign selected display thread", [{...shown(),payload:{...shown().payload,thread_id:"other-session"}},written(),end()]],
+      ["nonlast completion",[shown(),written(),end(earlier)]],
+      ["same raw body", [shown(earlier,id),written(earlier,id),end(earlier)]],
+      ["reused native id", [shown(text,other),written(text,other),end()]],
+      ["missing later primary",[shown(),end()]],
+      ["second tool round",[shown(),written(),...bridge,shown("third",id),written("third",id),end("third")]],
+    ] as Array<[string,unknown[]]>)("holds %s",async(_,next)=>{
+      const {input}=await fixture(prefix+jsonl([...first,...bridge,...next]));const result=await readCodexWindow(input);
+      expect(result.messages.map(m=>m.kind)).toEqual(["user"]);expect(result.cursor.byteOffset).toBe(Buffer.byteLength(prefix));
+    });
+  });
+  it("charges the authenticated handle for reverse reads and rejects conflicting internal turn identity",async() => {
+    const {hasOpenUserTurn}=await import("../src/replay/codex-phaseless-final.js");
+    const {input}=await fixture(prefix);
+    const bytes=Buffer.byteLength(prefix);
+    const budget=new CodexReadBudget({maxPhysicalBytes:bytes*2-1});
+    let entered=false;
+    await expect(withReadOnlyCodexSource(input.sourceRoot,input.sourcePath,input.sessionId,async(_,file)=>{
+      entered=true;
+      expect(budget.usage().physicalBytes).toBe(bytes);
+      await hasOpenUserTurn(file,bytes,"turn-a");
+    },budget)).rejects.toMatchObject({name:"CodexReadBudgetError",reason:"physical_bytes"});
+    expect(entered).toBe(true);
+    for (const conflict of [
+      { ...user("u1"),payload:{...user("u1").payload,internal_chat_message_metadata_passthrough:{turn_id:"turn-b"}} },
+      { ...user("u1"),metadata:{retained_source:{id:{turn_id:"turn-b"}}} },
+    ]) {
+      const data=jsonl([header,start,conflict]);
+      const {input:other}=await fixture(data);
+      const open=await withReadOnlyCodexSource(other.sourceRoot,other.sourcePath,other.sessionId,
+        (_,file)=>hasOpenUserTurn(file,Buffer.byteLength(data),"turn-a"));
+      expect(open).toBe(false);
+    }
+  });
+  it("rejects a turn that has no eligible user",async()=>{
+    const {input}=await fixture(jsonl([header,start,...rows]));const result=await readCodexWindow(input);
+    expect(result.messages).toEqual([]);expect(result.issue?.ordinal).toBe(3);
+  });
+});

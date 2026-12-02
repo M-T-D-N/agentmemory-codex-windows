@@ -155,8 +155,9 @@ async function reconcileCodexSourceMetadata(
       const oldState = state!;
       const oldCursor = previous!;
       const cwd = canonicalCodexCwd(initial.cwd);
-      if (canonicalCodexCwd(oldState.source.cwd) !== cwd ||
-          (oldState.captureCwd !== undefined && canonicalCodexCwd(oldState.captureCwd) !== cwd)) reject();
+      if ((oldState.captureCwd !== undefined && typeof oldState.captureCwd !== "string") ||
+          canonicalCodexCwd(oldState.captureCwd ?? oldState.source.cwd) !== cwd ||
+          canonicalCodexCwd(oldCursor.parser.cwd ?? oldState.source.cwd) !== cwd) reject();
       const observations = structuredClone(await kv.list<CompressedObservation>(KV.observations(initial.id), { includeDeleted: true }));
       if (observations.some(row => row.emptyDeletion === undefined && (Object.hasOwn(row, "raw") || Object.hasOwn(row, "hookType")))) reject();
       const exclusions = structuredClone((await kv.list<CodexCaptureExclusion>(KV.codexCaptureExclusions)).filter(row => row.sessionId === initial.id));
@@ -188,7 +189,7 @@ async function reconcileCodexSourceMetadata(
         const last = full.last;
         if (!last.caughtUp || last.issue || last.incompleteTail || last.waitingForPrimary || full.sourceHolds.length ||
             last.source.sessionId !== initial.id || last.source.relativePath !== input.sourcePath ||
-            canonicalCodexCwd(last.source.cwd) !== cwd || canonicalCodexCwd(last.cursor.parser.cwd ?? last.source.cwd) !== cwd ||
+            canonicalCodexCwd(last.cursor.parser.cwd ?? last.source.cwd) !== cwd ||
             !isDeepStrictEqual({ ...oldState.source, relativePath: last.source.relativePath }, last.source) ||
             last.cursor.sourceIdentity !== oldCursor.sourceIdentity || last.cursor.version !== 1 ||
             last.cursor.byteOffset !== last.snapshotBytes || !Number.isSafeInteger(last.snapshotBytes) ||

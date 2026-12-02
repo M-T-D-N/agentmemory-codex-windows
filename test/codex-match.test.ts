@@ -270,6 +270,54 @@ describe("canonical native-to-legacy observation correspondence", () => {
     const decisions = matchCodexMessages(messages, [...rows, orphan], scope);
     expect(unmatchedCodexCaptures([...rows, orphan], decisions)).toMatchObject([{ observationId: "orphan" }]);
   });
+  describe("phase selection and existing data", () => {
+    const prior = { nativeMessageId: "mid", key: codexTextDigest("mid"), timestamp: "2026-09-13T00:00:00Z",
+      ordinal: 4, byteOffset: 250, displayOrdinal: 3, displayByteOffset: 200, textDigest: codexTextDigest("earlier\n") };
+    const selected = { ...message("final", undefined, "selected"), kind: "assistant_final" as const, ordinal: 12,
+      byteOffset: 790, phaseSelection: { unselected: prior, completionOrdinal: 15, completionByteOffset: 1200 } };
+    const finalRow = { ...observation("selected-observation",selected.timestamp,selected.text), project: scope.project,
+      type: "other" as const, title: "assistant_response", codexSource: { version: 1 as const, key: selected.key,
+        nativeMessageId: selected.nativeMessageId, kind: selected.kind, timestamp: selected.timestamp,
+        ordinal: selected.ordinal, byteOffset: selected.byteOffset, textDigest: codexTextDigest(selected.text) } };
+    const earlier = { ...observation("legacy-no-subtitle",prior.timestamp,"earlier"), type:"other" as const, title:"assistant_response" };
+    it.each([["inside LF fallback",5000,"earlier",true],["inside exact fallback",-5000,"earlier\n",true],
+      ["past the window",5001,"earlier",false],["different bytes",0,"other",false]] as const)(
+      "uses the no-subtitle timestamp and digest only on exact correspondence: %s",(_,ms,text,blocked) => {
+        const row={...earlier,timestamp:new Date(Date.parse(prior.timestamp)+ms).toISOString(),narrative:text};
+        const data=[finalRow,row], before=structuredClone(data);
+        const [result]=matchCodexMessages([selected],data,scope);
+        expect(result).toEqual(blocked ? { action:"blocked",sourceKey:selected.key,observationId:row.id,
+          reason:"existing_capture_of_unselected_assistant_source" } : {action:"present",sourceKey:selected.key,observationId:finalRow.id});
+        expect(data).toEqual(before);
+      });
+    it("preserves a substantive original block, with no repair or historical flags added",() => {
+      const bad={...finalRow,codexSource:{...finalRow.codexSource,nativeMessageId:"wrong"}};
+      expect(matchCodexMessages([selected],[bad,earlier],scope)).toEqual([{sourceKey:selected.key,action:"blocked",
+        observationId:bad.id,reason:"canonical_source_provenance_mismatch"}]);
+    });
+    it("keeps historical privacy correspondence; separately conflicting earlier evidence holds all writes",async() => {
+      const {HISTORICAL_PRIVACY_VERSION:version,HISTORICAL_PRIVACY_RULES_DIGEST:rulesDigest}=await import("../src/replay/codex-historical-privacy.js");
+      const historicalPrivacy={version,rulesDigest,textDigest:codexTextDigest("synthetic historical representation"),currentTextDigest:finalRow.codexSource.textDigest};
+      const source={...selected,historicalPrivacy};
+      const historical={...finalRow,narrative:"synthetic historical representation",codexSource:{...finalRow.codexSource,textDigest:historicalPrivacy.textDigest}};
+      const before=structuredClone(historical);
+      expect(matchCodexMessages([source],[historical],scope)).toEqual([{sourceKey:source.key,observationId:historical.id,
+        action:"present",historicalPrivacyPreserved:historicalPrivacy}]);
+      expect(()=>matchCodexMessages([source],[historical,earlier],scope)).toThrow("existing_capture_of_unselected_assistant_source");
+      expect(historical).toEqual(before);
+    });
+    it("preserves an existing forget decision and holds a separate conflicting earlier capture",async() => {
+      const {codexExclusionId}=await import("../src/functions/codex-capture-exclusion.js");
+      const exclusion={version:1 as const,id:codexExclusionId(scope.sessionId,"forgotten-selected"),project:scope.project,
+        sessionId:scope.sessionId,observationId:"forgotten-selected",forgottenAt:selected.timestamp,
+        match:{kind:"source" as const,sourceKey:selected.key}};
+      const withForget={...scope,exclusions:[exclusion]};
+      expect(matchCodexMessages([selected],[],withForget)).toEqual([{sourceKey:selected.key, action:"excluded",
+        reason:"intentionally_forgotten_capture",observationId:exclusion.observationId}]);
+      const knownEarlier={...earlier,codexSource:{...finalRow.codexSource,key:prior.key,nativeMessageId:prior.nativeMessageId,textDigest:prior.textDigest}};
+      expect(()=>matchCodexMessages([selected],[knownEarlier],withForget)).toThrow("existing_capture_of_unselected_assistant_source");
+    });
+  });
   it("proposes only a proven single final LF restoration and leaves stored content untouched", () => {
     const row = observation("legacy", undefined, "exact body");
     const before = structuredClone(row);

@@ -1,8 +1,7 @@
-import { createHash } from "node:crypto";
 import { validateUnresolvedCodexCaptures } from "./codex-unresolved-capture.js";
 import { matchCodexDuplicateCaptures } from "./codex-duplicate-match.js";
 import type { CodexCaptureExclusion, CompressedObservation, Session } from "../types.js";
-import { codexAssistantDisplayDigest, type CodexNativeMessage } from "./codex-record.js";
+import { codexAssistantDisplayDigest, codexTextDigest, type CodexNativeMessage } from "./codex-record.js";
 import { validateCodexExclusion } from "../functions/codex-capture-exclusion.js";
 import { isCodexApprovalReviewText, isCodexInternalAmbientText } from "../functions/observation-visibility.js";
 import { observationContentFields } from "../functions/forget-preview.js";
@@ -22,7 +21,7 @@ export interface CodexMatchDecision {
   historicalPrivacyPreserved?: HistoricalPrivacyDigest;
 }
 
-export const codexTextDigest = (text: string) => createHash("sha256").update(text).digest("hex");
+export { codexTextDigest };
 export type CodexMessageReference = Omit<CodexNativeMessage, "text"> & {
   textDigest: string; legacySyntheticDigest?: string; legacyUserItemId?: string; legacyFinalDisplayDigest?: string;
   legacyPromptDigests?: { textDigest: string; syntheticDigest?: string };
@@ -164,6 +163,7 @@ export function codexSourceMessages<T extends CodexNativeMessage | CodexMessageR
     const prior = sources.get(message.key);
     if (prior && (messageDigest(prior) !== messageDigest(message) || prior.kind !== message.kind ||
         JSON.stringify(prior.historicalPrivacy) !== JSON.stringify(message.historicalPrivacy) ||
+        JSON.stringify(prior.phaseSelection) !== JSON.stringify(message.phaseSelection) ||
         finalDisplayDigest(prior) !== finalDisplayDigest(message) ||
         prior.nativeMessageId !== message.nativeMessageId || prior.turnId !== message.turnId || syntheticDigest(prior) !== syntheticDigest(message) ||
         prior.legacyExcludedReason !== message.legacyExcludedReason || retainedPath(prior) !== retainedPath(message) ||
@@ -220,9 +220,34 @@ export function matchCodexMessages(messages: Array<CodexNativeMessage | CodexMes
     }
   }
   const unresolved = validateUnresolvedCodexCaptures(scope.unresolvedCaptures, observations, scope);
-  return matchCodexDuplicateCaptures(messages, observations.filter(row => !unresolved.has(row.id)),
+  const decisions = matchCodexDuplicateCaptures(messages, observations.filter(row => !unresolved.has(row.id)),
     { ...scope, unresolvedCaptures: undefined },
     (messages, observations, scope) => matchSingleCodexMessages(messages, observations, scope, delayedHooks), unmatchedCodexCaptures);
+  // The terminal selection does not supersede an existing capture of the earlier
+  // source. Preserve it and require reconciliation, including reviewed unresolved rows.
+  for (const message of messages) {
+    const prior = message.phaseSelection?.unselected;
+    if (!prior) continue;
+    for (const [index, decision] of decisions.entries()) {
+      if (decision.sourceKey !== message.key || decision.action === "blocked") continue;
+      const conflict = observations.find(row => row.id === "obs_codex_" + prior.key || row.codexSource?.key === prior.key ||
+        row.codexSource?.nativeMessageId === prior.nativeMessageId || (!row.codexSource && capturedKind(row) === "assistant_final" &&
+          ((row.subtitle === JSON.stringify({ turn_id: message.turnId }) &&
+           (row.id !== decision.observationId || typeof row.narrative !== "string" || codexTextDigest(row.narrative) !== messageDigest(message))) ||
+          (Math.abs(Date.parse(row.timestamp) - Date.parse(prior.timestamp)) <= 5000 && typeof row.narrative === "string" &&
+          (codexTextDigest(row.narrative) === prior.textDigest || codexTextDigest(row.narrative + "\n") === prior.textDigest)))));
+      if (conflict) {
+        if (decision.action === "excluded" || decision.historicalPrivacyPreserved) {
+          // Keep the protected decision intact. A separate earlier capture still
+          // prevents cursor advancement; never attach write/repair flags to a block.
+          throw Error("existing_capture_of_unselected_assistant_source");
+        }
+        decisions[index] = { sourceKey: message.key, observationId: conflict.id, action: "blocked",
+          reason: "existing_capture_of_unselected_assistant_source" };
+      }
+    }
+  }
+  return decisions;
 }
 
 function matchSingleCodexMessages(

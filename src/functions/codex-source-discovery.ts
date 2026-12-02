@@ -1,7 +1,7 @@
 import { throwIfNativeSourceStopping } from "../shutdown.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { lstat } from "node:fs/promises";
 import type { CodexCaptureExclusion, Session } from "../types.js";
 import type { StateKV } from "../state/kv.js";
@@ -131,20 +131,24 @@ export async function discoverCodexSession(kv: StateKV, candidate: CodexThreadCa
         }) : null;
       const continuation = existing.codexNativeCapture.source.continuation;
       const basePath = continuation ? validateCodexContinuation(continuation).sourcePath : undefined;
-      if (status === "relocate" && candidate.archived && candidate.sourcePath.startsWith("archived_sessions/") &&
+      const archiveReturn = candidate.archived === false && candidate.sourcePath.startsWith("sessions/") &&
+        posix.dirname(existing.codexNativeCapture.source.relativePath) === "archived_sessions" &&
+        posix.basename(candidate.sourcePath) === posix.basename(existing.codexNativeCapture.source.relativePath);
+      if (status === "relocate" && (candidate.archived && candidate.sourcePath.startsWith("archived_sessions/") || archiveReturn) &&
           previousCompressed && !basePath && !plain && compressed?.isFile() && !compressed.isSymbolicLink()) {
         const scope = { sessionId: candidate.sessionId, project: existing.project, sourcePath: candidate.sourcePath, metadataOnly: true as const };
-        const readArchivedIndex: typeof readCodexThreadIndex = async (...args) => {
+        const expectedArchived = candidate.archived;
+        const readTransitionIndex: typeof readCodexThreadIndex = async (...args) => {
           const page = await readCodexThreadIndex(...args);
-          if (page.entries.length !== 1 || page.entries[0]?.status !== "candidate" || page.entries[0].archived !== true) {
-            throw Error("Indexed compressed relocation is no longer archived");
+          if (page.entries.length !== 1 || page.entries[0]?.status !== "candidate" || page.entries[0].archived !== expectedArchived) {
+            throw Error("Indexed compressed relocation archive status changed");
           }
           return page;
         };
-        const preview = await initializeCodexSourceCapture(kv, { ...scope, dryRun: true }, managed, undefined, readArchivedIndex);
+        const preview = await initializeCodexSourceCapture(kv, { ...scope, dryRun: true }, managed, undefined, readTransitionIndex);
         if (!("expectedVersion" in preview)) throw Error("Archived compressed relocation did not produce a correspondence preview");
         await initializeCodexSourceCapture(kv, { ...scope, dryRun: false, expectedVersion: preview.expectedVersion,
-          reason: "Archived compressed source relocation after strict full correspondence verification" }, managed, undefined, readArchivedIndex);
+          reason: "Compressed source archive transition after strict full correspondence verification" }, managed, undefined, readTransitionIndex);
         return { status: "relocated" as const, project: existing.project };
       }
       let compressedBase = false;

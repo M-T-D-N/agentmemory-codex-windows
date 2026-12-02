@@ -1,3 +1,4 @@
+import { advancePhaselessFinal, beginPhaselessFinal, hasOpenUserTurn, phaseProofByteLimit } from "./codex-phaseless-final.js";
 import { proveLegacyProgressDisplay } from "./codex-progress-cursor.js";
 import { CodexReadBudget } from "./codex-read-budget.js";
 import { createHash } from "node:crypto";
@@ -132,6 +133,7 @@ export async function readCodexWindowFromFile(input: Parameters<typeof readCodex
     const excluded: Record<string, number> = {};
     let issue: { reason: string; ordinal: number; byteOffset: number; recordType?: string; payloadType?: string; itemType?: string } | null = null;
     let incompleteTail = false;
+    let phaseProof: ReturnType<typeof beginPhaselessFinal>;
     scan: while (readOffset < snapshot.size) {
       const chunk = Buffer.alloc(Math.min(64 * 1024, snapshot.size - readOffset));
       const { bytesRead } = await file.read(chunk, 0, chunk.length, readOffset);
@@ -160,50 +162,78 @@ export async function readCodexWindowFromFile(input: Parameters<typeof readCodex
             ? { parentId: source.fork.parentSessionId, wireOrdinal: source.fork.endOrdinalExclusive + ordinal } : undefined,
           includeExcludedMessages: input.includeExcludedMessages };
         const options = { sourceHolds: approvedHolds, discoverSourceHolds: input.discoverSourceHolds };
-        let parsed = parseCodexRecordWithHolds(value, context, parser, options);
-        if (parsed.result.status === "unknown" &&
-            (parsed.result.reason === "completion_has_unmatched_message_mirrors" ||
-              parsed.result.reason === "previous_turn_has_unmatched_message_mirrors") &&
-            previous?.version === 1 && !holdMode && previous.byteOffset === offset && !snapshot.identity && !source.continuation && !source.fork) {
-          const repaired = await proveLegacyProgressDisplay(file, offset, ordinal, parser, value, maximumRecordBytes, source.sessionId);
-          if (repaired) {
-            const current = await file.stat();
-            if (current.size === snapshot.size && current.mtimeMs === snapshot.mtimeMs)
-              parsed = parseCodexRecordWithHolds(value, context, repaired, options);
+        if (phaseProof) {
+          if (offset + lineBytes + 1 - phaseProof.start.byteOffset > phaseProofByteLimit) break scan;
+          const step = advancePhaselessFinal(phaseProof, value, context, options);
+          if (!step) break scan;
+          if (step.done) {
+            if (!await hasOpenUserTurn(file, phaseProof.start.byteOffset, phaseProof.turnId)) break scan;
+            parser = step.state;
+            messages.push(step.message);
+            for (const reason of phaseProof.excluded) excluded[reason] = (excluded[reason] ?? 0) + 1;
+            sourceHolds.push(...step.holds);
+            validateCodexSourceHolds(sourceHolds, input.sessionId);
+            phaseProof = undefined;
           }
-        }
-        const result = parsed.result;
-        sourceHolds.push(...parsed.holds);
-        validateCodexSourceHolds(sourceHolds, input.sessionId);
-        if (result.status === "unknown") {
-          const diagnosticType = (value: unknown) => typeof value === "string" && /^[A-Za-z_]{1,64}$/.test(value) ? value : undefined;
-          const row = value as { type?: unknown; payload?: { type?: unknown; item?: { type?: unknown } } } | null;
-          issue = { reason: result.reason, ordinal: ordinal + 1, byteOffset: offset,
-            recordType: diagnosticType(row?.type), payloadType: diagnosticType(row?.payload?.type), itemType: diagnosticType(row?.payload?.item?.type) };
-          break scan;
-        }
-        parser = result.state;
-        if (result.status === "message") messages.push(result.message);
-        else {
-          excluded[result.reason] = (excluded[result.reason] ?? 0) + 1;
-          if (result.legacyMessage) legacyMessages.push(result.legacyMessage);
-          if (result.legacyUserItem) legacyUserItems.push(result.legacyUserItem);
+        } else {
+          let parsed = parseCodexRecordWithHolds(value, context, parser, options);
+          if (parsed.result.status === "unknown" &&
+              (parsed.result.reason === "completion_has_unmatched_message_mirrors" ||
+                parsed.result.reason === "previous_turn_has_unmatched_message_mirrors") &&
+              previous?.version === 1 && !holdMode && previous.byteOffset === offset && !snapshot.identity && !source.continuation && !source.fork) {
+            const repaired = await proveLegacyProgressDisplay(file, offset, ordinal, parser, value, maximumRecordBytes, source.sessionId);
+            if (repaired) {
+              const current = await file.stat();
+              if (current.size === snapshot.size && current.mtimeMs === snapshot.mtimeMs)
+                parsed = parseCodexRecordWithHolds(value, context, repaired, options);
+            }
+          }
+          const result = parsed.result;
+          sourceHolds.push(...parsed.holds);
+          validateCodexSourceHolds(sourceHolds, input.sessionId);
+          if (result.status === "unknown") {
+            if (result.reason === "unclassified_assistant_item_phase" && lineBytes < phaseProofByteLimit) {
+              phaseProof = beginPhaselessFinal(value, context, parser);
+            }
+            if (!phaseProof) {
+              const diagnosticType = (value: unknown) => typeof value === "string" && /^[A-Za-z_]{1,64}$/.test(value) ? value : undefined;
+              const row = value as { type?: unknown; payload?: { type?: unknown; item?: { type?: unknown } } } | null;
+              issue = { reason: result.reason, ordinal: ordinal + 1, byteOffset: offset,
+                recordType: diagnosticType(row?.type), payloadType: diagnosticType(row?.payload?.type), itemType: diagnosticType(row?.payload?.item?.type) };
+              break scan;
+            }
+          } else {
+            parser = result.state;
+            if (result.status === "message") messages.push(result.message);
+            else {
+              excluded[result.reason] = (excluded[result.reason] ?? 0) + 1;
+              if (result.legacyMessage) legacyMessages.push(result.legacyMessage);
+              if (result.legacyUserItem) legacyUserItems.push(result.legacyUserItem);
+            }
+          }
         }
         offset += lineBytes + 1;
         ordinal++;
         pending = [];
         pendingBytes = 0;
         lineStart = end + 1;
-        if (offset - start >= maxBytes || messages.length + legacyMessages.length >= maxMessages) break scan;
+        if (!phaseProof && (offset - start >= maxBytes || messages.length + legacyMessages.length >= maxMessages)) break scan;
       }
       if (lineStart < bytes.length) {
         pending.push(bytes.subarray(lineStart));
         pendingBytes += bytes.length - lineStart;
       }
+      if (phaseProof && offset + pendingBytes - phaseProof.start.byteOffset > phaseProofByteLimit) break;
       if (pendingBytes > maximumRecordBytes) {
         issue = { reason: "record_exceeds_supported_size", ordinal: ordinal + 1, byteOffset: offset }; break;
       }
       if (readOffset === snapshot.size && pendingBytes) incompleteTail = true;
+    }
+    if (phaseProof) {
+      offset = phaseProof.start.byteOffset;
+      ordinal = phaseProof.start.ordinal - 1;
+      issue = { reason: "unclassified_assistant_item_phase", ordinal: ordinal + 1, byteOffset: offset,
+        recordType: "event_msg", payloadType: "item_completed", itemType: "AgentMessage" };
     }
     const cursor: CodexSourceCursor = { version: holdMode ? 2 : 1, fileIdentity, sourceIdentity, byteOffset: offset,
       ordinal, anchor: await anchorAt(offset), parser };
