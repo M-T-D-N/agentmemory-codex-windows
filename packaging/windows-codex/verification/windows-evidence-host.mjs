@@ -266,13 +266,20 @@ function create(options,effects,synthetic) {
       preservationRefs.set(ref.path,{installationId,sha256:ref.sha256});return ref;
     },
     async snapshot({installationId,runtime=true,launcherPreservation}) {
-      requireExecute();const t=target(installationId);assert(t.install_nonce,'Fresh nonce enrollment required');const manifestRef=await raw(await effects.read(win32.join(t.root,'config/install-manifest.json')));
+      requireExecute();const t=target(installationId);assert(t.install_nonce,'Fresh nonce enrollment required');const installed=await effects.read(win32.join(t.root,'config/install-manifest.json'));
+      const manifestRef=await raw(installed);
+      let predecessorManifest;
+      if(t.predecessor_release_root && json(installed).release_manifest_sha256?.toLowerCase()===t.predecessor_manifest_sha256){
+        const bytes=await effects.read(win32.join(t.predecessor_release_root,'release-manifest.json'));
+        assert.equal(hash(bytes),t.predecessor_manifest_sha256,'Fixed predecessor changed before snapshot');
+        predecessorManifest=await raw(bytes);
+      }
       const state=runtime?await raw(await effects.read(win32.join(t.root,'data/runtime-state.json'))):null;
       if(launcherPreservation) {
         const known=preservationRefs.get(launcherPreservation.path);
         assert(known?.installationId===installationId && known.sha256===launcherPreservation.sha256,'Foreign launcher preservation proof');
       }
-      return object({...bind(installationId),observed_at_utc:effects.now(),manifest:manifestRef,...(state?{runtime:state}:{}),...(launcherPreservation?{launcher_preservation:launcherPreservation}:{})});
+      return object({...bind(installationId),observed_at_utc:effects.now(),manifest:manifestRef,...(predecessorManifest?{predecessor_manifest:predecessorManifest}:{}),...(state?{runtime:state}:{}),...(launcherPreservation?{launcher_preservation:launcherPreservation}:{})});
     },
     async memory({installationId,kind,body,id,authorization}) {
       requireExecute();const t=target(installationId);assert(['created','search','detail'].includes(kind),'Unsupported memory operation');

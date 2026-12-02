@@ -56,7 +56,7 @@ it("recovers through one registered writer, reports failure, and retries only af
 });
 
 describe("CPU capacity in managed health checks", () => {
-  it.each([true, false])("reports the actual sample and preserves the portable contract (managed=%s)", async managed => {
+  it.each([true, false])("reports machine-relative CPU and preserves managed single-core diagnostics (managed=%s)", async managed => {
     vi.spyOn(Date, "now").mockReturnValueOnce(0).mockReturnValue(1000);
     vi.spyOn(process, "cpuUsage").mockReturnValueOnce({ user: 0, system: 0 }).mockReturnValue({ user: 1_300_000, system: 0 });
     vi.spyOn(process, "memoryUsage").mockReturnValue({ heapUsed: 10, heapTotal: 100, rss: 100, external: 0, arrayBuffers: 0 });
@@ -66,16 +66,19 @@ describe("CPU capacity in managed health checks", () => {
       if (key === "latest") resolve(value as HealthSnapshot);
       return value;
     } };
-    const sdk = { trigger: async () => ({ workers: [] }) };
+    const sdk = { getConnectionState: () => "connected", trigger: async () => ({ workers: [] }) };
     const monitor = registerHealthMonitor(sdk as never, kv as never);
     try {
       const snapshot = await collected;
-      expect(snapshot.cpu.percent).toBe(managed ? 32.5 : 130);
+      expect(snapshot.cpu.percent).toBe(32.5);
+      expect(snapshot.cpu.cores).toBe(4);
+      expect(snapshot.connectionState).toBe("connected");
+      expect(snapshot.liveEvents).toHaveProperty("subscribers");
       expect(snapshot.memory.heapSizeLimit).toBe(4096);
       expect(snapshot.memory.heapLimit).toBe(4096);
       expect(snapshot.cpu.corePercent).toBe(managed ? 130 : undefined);
       expect(snapshot.cpu.availableParallelism).toBe(managed ? 4 : undefined);
-      expect(snapshot.alerts.some(alert => alert.startsWith("cpu_critical_"))).toBe(!managed);
+      expect(snapshot.alerts.some(alert => alert.startsWith("cpu_critical_"))).toBe(false);
       if (managed) {
         expect(evaluateHealth({ ...snapshot, eventLoopLagMs: 600 }).status).toBe("critical");
         expect(evaluateHealth({ ...snapshot, connectionState: "disconnected" }).status).toBe("critical");

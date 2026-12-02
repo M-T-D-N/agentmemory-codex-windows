@@ -1,17 +1,31 @@
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, cpSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, cpSync, copyFileSync, chmodSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { readChildIdentity, stopOwnedChild, type ChildIdentity } from "./helpers/owned-child.js";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { rewriteBundledConfig } from "../src/cli/engine-launch.js";
 import { III_PINNED_VERSION } from "../src/version.js";
+import { getAllTools } from "../src/mcp/tools-registry.js";
 
 const root = resolve(__dirname, "..");
-const engineBin = process.env.AGENTMEMORY_TEST_III;
+const engineBin = [
+  process.env.AGENTMEMORY_TEST_III,
+  ...(process.env.PATH ?? "").split(delimiter).map((directory) => join(directory, process.platform === "win32" ? "iii.exe" : "iii")),
+].filter((candidate): candidate is string => Boolean(candidate)).map((candidate) => resolve(candidate)).find((candidate) => {
+  try {
+    return execFileSync(candidate, ["--version"], { encoding: "utf8", timeout: 3000 }).trim() === III_PINNED_VERSION;
+  } catch {
+    return false;
+  }
+});
+if (process.env.AGENTMEMORY_REQUIRE_LIVE_TESTS === "1" && !engineBin) {
+  throw new Error(`Live plugin tests require iii ${III_PINNED_VERSION}; set AGENTMEMORY_TEST_III to the pinned engine binary.`);
+}
+const cliPath = join(root, "dist/cli.mjs");
+let activeRuntime: { port: number; env: NodeJS.ProcessEnv; cli: ChildProcess } | undefined;
 const children = new Set<ChildProcess>();
 const owners = new Map<ChildProcess, ChildIdentity>();
 const processEvents: object[] = [];
@@ -25,12 +39,33 @@ async function stop(child: ChildProcess) {
   owners.delete(child);
 }
 
+async function cleanupRuntime(): Promise<void> {
+  const runtime = activeRuntime;
+  if (!runtime) return;
+  const runtimeDir = runtime.env.AGENTMEMORY_RUNTIME_DIR;
+  if (!runtimeDir || runtimeDir !== join(sandbox, "home", ".agentmemory")) {
+    throw new Error("Fixture runtime metadata is outside its recorded home");
+  }
+  if (existsSync(join(runtimeDir, "engine-state.json"))) {
+    // The CLI verifies the recorded daemon, port and Compose file before signalling.
+    execFileSync(process.execPath, [cliPath, "stop", "--port", String(runtime.port)], {
+      cwd: sandbox, env: runtime.env, stdio: "pipe", timeout: 100_000,
+    });
+    if (existsSync(join(runtimeDir, "engine-state.json"))) {
+      throw new Error("Fixture daemon metadata survived CLI stop");
+    }
+  }
+  if (children.has(runtime.cli)) await stop(runtime.cli);
+  activeRuntime = undefined;
+}
+
 afterAll(() => {
   if (process.env.AGENTMEMORY_LIVE_PROCESS_REPORT) writeFileSync(process.env.AGENTMEMORY_LIVE_PROCESS_REPORT,
     JSON.stringify({ events: processEvents, remainingChildren: children.size }, null, 2));
 });
 
 afterEach(async () => {
+  await cleanupRuntime();
   await Promise.all([...children].map(stop));
   if (sandbox) rmSync(sandbox, { recursive: true, force: true });
 });
@@ -56,7 +91,9 @@ function launch(command: string, args: string[], cwd: string, env: NodeJS.Proces
   owners.set(child, owner);
   processEvents.push({ phase: "start", identity: owner });
   let diagnostic = "";
-  child.stderr.on("data", (data) => { diagnostic = (diagnostic + data).slice(-6000); });
+  const record = (data: Buffer) => { diagnostic = (diagnostic + data.toString()).slice(-6000); };
+  child.stdout.on("data", record);
+  child.stderr.on("data", record);
   return { child, diagnostic: () => diagnostic };
 }
 
@@ -94,38 +131,57 @@ describe.skipIf(!engineBin).each(["codex", "copilot", "antigravity"] as const)("
   it("authenticates locally, captures and recovers hooks, shares memory, and persists across restart", async () => {
     // vitest.config.ts isolates user configuration for the entire test process.
     expect(homedir()).toContain("agentmemory-test-home-");
-    expect(execFileSync(engineBin!, ["--version"], { encoding: "utf8" }).trim()).toBe(III_PINNED_VERSION);
+    if (!engineBin) throw new Error("Pinned iii engine binary is required");
+    expect(execFileSync(engineBin, ["--version"], { encoding: "utf8" }).trim()).toBe(III_PINNED_VERSION);
     sandbox = mkdtempSync(join(tmpdir(), "agentmemory-live-plugin-"));
-    const [restPort, streamPort, viewerPort, enginePort] = await unusedPorts();
+    const home = join(sandbox, "home");
+    const binDir = join(home, ".agentmemory", "bin");
+    mkdirSync(binDir, { recursive: true });
+    const isolatedEngine = join(binDir, process.platform === "win32" ? "iii.exe" : "iii");
+    copyFileSync(engineBin, isolatedEngine);
+    chmodSync(isolatedEngine, 0o755);
+    const [restPort, viewerPort, enginePort, metricsPort] = await unusedPorts();
     const base = `http://127.0.0.1:${restPort}`;
-    const secretPath = join(homedir(), ".agentmemory", "secret");
-    const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TMPDIR", "TEMP", "LANG"].includes(key)));
-    const env = { ...inherited, AGENTMEMORY_URL: base, AGENTMEMORY_DATA_DIR: join(sandbox, "state"),
-      III_ENGINE_URL: `ws://127.0.0.1:${enginePort}`, III_REST_PORT: String(restPort), III_STREAM_PORT: String(streamPort),
-      III_VIEWER_PORT: String(viewerPort), III_TELEMETRY_ENABLED: "false", AGENTMEMORY_RUNTIME_DIR: join(sandbox, "runtime"),
-      AGENTMEMORY_AUTO_COMPRESS: "false", AGENTMEMORY_INJECT_CONTEXT: "false", AGENTMEMORY_TOOLS: "all" };
-    const config = rewriteBundledConfig(readFileSync(join(root, "iii-config.yaml"), "utf8"), homedir(), process.execPath, join(root, "dist/index.mjs"), {
-      dataDir: join(sandbox, "state"), saveIntervalMs: 250, ports: { restPort, streamPort, viewerPort, enginePort },
-    });
-    writeFileSync(join(sandbox, "iii.yaml"), config);
+    const stateDir = join(sandbox, "state");
+    const secretPath = join(home, ".agentmemory", "secret");
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => ["PATH", "SYSTEMROOT", "LANG"].includes(key)));
+    const path = `${binDir}${delimiter}${inherited.PATH ?? ""}`;
+    const env: NodeJS.ProcessEnv = { ...inherited, PATH: path, HOME: home, USERPROFILE: home, TMPDIR: tmpdir(), TEMP: tmpdir(),
+      AGENTMEMORY_URL: base, AGENTMEMORY_DATA_DIR: stateDir,
+      III_ENGINE_URL: `ws://127.0.0.1:${enginePort}`, III_REST_PORT: String(restPort),
+      III_VIEWER_PORT: String(viewerPort), AGENTMEMORY_METRICS_PORT: String(metricsPort), III_TELEMETRY_ENABLED: "false",
+      AGENTMEMORY_RUNTIME_DIR: join(home, ".agentmemory"), AGENTMEMORY_AUTO_COMPRESS: "false",
+      AGENTMEMORY_INJECT_CONTEXT: "false", AGENTMEMORY_TOOLS: "all", AGENTMEMORY_DISABLE_COMPOSE_RESTART: "1",
+      EMBEDDING_PROVIDER: "none", LLM_PROVIDER: "none", CI: "1", AGENTMEMORY_FINALIZE_IDLE_MS: "0",
+      AGENTMEMORY_ENGINE_READY_TIMEOUT_MS: "300000", AGENTMEMORY_READY_TIMEOUT_MS: "300000" };
     const daemon = async () => {
-      const engine = launch(engineBin!, ["-c", join(sandbox, "iii.yaml"), "--no-update-check"], sandbox, env);
-      engine.child.stdout.resume();
-      const worker = launch(process.execPath, [join(root, "dist/index.mjs")], sandbox, env);
-      worker.child.stdout.resume();
-      const deadline = Date.now() + 30_000;
+      const cli = launch(process.execPath, [cliPath, "--port", String(restPort)], sandbox, env);
+      activeRuntime = { port: restPort, env, cli: cli.child };
+      const deadline = Date.now() + 300_000;
       while (Date.now() < deadline) {
         try {
-          const secret = readFileSync(secretPath, "utf8").trim();
-          const res = await fetch(`${base}/agentmemory/mcp/tools`, { headers: { authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(1000) });
-          if (res.ok) return { engine: engine.child, worker: worker.child };
+          const res = await fetch(`${base}/agentmemory/livez`, { signal: AbortSignal.timeout(1000) });
+          if (res.ok) {
+            await res.body?.cancel();
+            if (readFileSync(secretPath, "utf8").trim()) return { cli: cli.child };
+          }
+          await res.body?.cancel();
         } catch {}
-        if (engine.child.exitCode !== null || worker.child.exitCode !== null) break;
+        if (cli.child.exitCode !== null) break;
         await delay(250);
       }
-      throw new Error(`Daemon failed to become ready:\n${engine.diagnostic()}\n${worker.diagnostic()}`);
+      let composeLog = "";
+      try { composeLog = readFileSync(join(home, ".agentmemory", `compose-${restPort}.log`), "utf8"); } catch {}
+      throw new Error(`Compose daemon failed to become ready:\n${cli.diagnostic()}\n${composeLog.slice(-6000)}`);
     };
-    const packaged = host === "codex" ? join(root, "dist/plugins/agentmemory-codex-local") : join(sandbox, `${host} plugin`);
+    const outputDir = join(sandbox, "packages");
+    if (host === "codex") {
+      const packageScript = join(root, "scripts/plugins/package-codex.mjs");
+      if (!existsSync(packageScript)) throw new Error("Missing Codex packaging entry point: " + packageScript);
+      execFileSync(process.execPath, [packageScript], { cwd: root, timeout: 30_000, stdio: "pipe",
+        env: { ...env, AGENTMEMORY_PLUGIN_OUT_DIR: outputDir } });
+    }
+    const packaged = host === "codex" ? join(outputDir, "agentmemory-codex-local") : join(sandbox, `${host} plugin`);
     if (host !== "codex") cpSync(join(root, "plugin"), packaged, { recursive: true });
     const configPath = join(packaged, ".mcp.json");
     const mcpConfig = JSON.parse(readFileSync(configPath, "utf8")).mcpServers.agentmemory;
@@ -133,13 +189,13 @@ describe.skipIf(!engineBin).each(["codex", "copilot", "antigravity"] as const)("
     const codex = mcp(bridge, packaged, env);
     await codex.request("initialize", { protocolVersion: "2025-11-25" });
     expect((await codex.request("tools/list")).error).toBeDefined();
-    let running = await daemon();
+    await daemon();
     const anonymous = await fetch(`${base}/agentmemory/mcp/tools`);
     expect(anonymous.status).toBe(401);
     await anonymous.body?.cancel();
     const claude = mcp(join(root, "dist/standalone.mjs"), sandbox, env);
     await claude.request("initialize", { protocolVersion: "2025-11-25" });
-    expect((await codex.request("tools/list")).result.tools).toHaveLength(58);
+    expect((await codex.request("tools/list")).result.tools).toHaveLength(getAllTools().filter((t) => !t.name.startsWith("memory_slot_")).length);
     expect((await codex.request("resources/list")).result.resources).toHaveLength(3);
     expect((await codex.request("resources/templates/list")).result.resourceTemplates).toHaveLength(3);
     expect((await codex.request("prompts/list")).result.prompts).toHaveLength(3);
@@ -153,10 +209,10 @@ describe.skipIf(!engineBin).each(["codex", "copilot", "antigravity"] as const)("
     const sessionId = `ses_${token}`;
     let step = 0;
     const hook = async (name: string, input: Record<string, unknown>) => {
-      const event = { "session-start": "PreInvocation", "post-tool-use": "PostToolUse", stop: "Stop" }[name];
+      const event = { "session-start": "PreInvocation", "post-tool-use": "PostToolUse", stop: host === "antigravity" ? "Stop" : host === "codex" ? "Stop" : "SessionEnd" }[name];
       const args = host === "antigravity"
         ? [join(packaged, "scripts/antigravity-bridge.mjs"), event!]
-        : [join(packaged, `scripts/${name}.mjs`)];
+        : [join(packaged, `scripts/${host === "copilot" && name === "stop" ? "session-end" : name}.mjs`)];
       const { child, diagnostic } = launch(process.execPath, args, cwd, env);
       child.stdout.resume();
       const exit = new Promise<number | null>((done) => child.once("exit", done));
@@ -170,6 +226,8 @@ describe.skipIf(!engineBin).each(["codex", "copilot", "antigravity"] as const)("
           delete payload.tool_response;
         }
       }
+      if (host === "codex" && name === "stop") payload.session_id = sessionId;
+      if (host === "copilot" && name === "stop") { payload.sessionId = sessionId; delete payload.session_id; }
       if (host === "antigravity") {
         payload.conversationId = sessionId;
         payload.workspacePaths = [cwd];
@@ -204,8 +262,7 @@ describe.skipIf(!engineBin).each(["codex", "copilot", "antigravity"] as const)("
     const prompt = await codex.request("prompts/get", { name: "recall_context", arguments: { task_description: token } });
     expect(prompt.result.messages.length).toBeGreaterThan(0);
     await delay(1000);
-    await stop(running.worker);
-    await stop(running.engine);
+    await cleanupRuntime();
     const failed = await codex.request("tools/call", { name: "memory_save", arguments: { content: "must not fallback" } });
     expect(failed.result.isError).toBe(true);
     const offlineMarker = `offlinecapture${Date.now()}`;
@@ -215,7 +272,7 @@ describe.skipIf(!engineBin).each(["codex", "copilot", "antigravity"] as const)("
       [join(root, "dist/cli.mjs"), "capture", "--port", String(restPort), "--json", ...(drain ? ["--drain"] : [])],
       { cwd: sandbox, env, encoding: "utf8", timeout: 20_000 }));
     expect(capture().spool.records).toBe(1);
-    running = await daemon();
+    await daemon();
     await expect.poll(() => capture(true).spool.records, { timeout: 15_000 }).toBe(0);
     const recovered = capture();
     expect(recovered.spool.stats.delivered).toBe(1);
@@ -233,7 +290,6 @@ describe.skipIf(!engineBin).each(["codex", "copilot", "antigravity"] as const)("
     for (const id of ids) expect(remaining).not.toContain(id);
     await stop(codex.child);
     await stop(claude.child);
-    await stop(running.worker);
-    await stop(running.engine);
-  }, 90_000);
+    await cleanupRuntime();
+  }, 600_000);
 });

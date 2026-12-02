@@ -1,3 +1,4 @@
+import { onLiveEvent } from "../src/viewer/live-events.js";
 import { beforeEach, afterEach, it, expect, vi } from "vitest";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 import { KV } from "../src/state/schema.js";
@@ -26,14 +27,21 @@ async function fixture(mode:string){
   return set(scope,key,value);
  });
  vi.spyOn(kv,"update").mockImplementation(async(scope,key,ops)=>{if(!fired&&mode.startsWith("session-")&&scope===KV.sessions){fired=true;if(mode.endsWith("after"))await update(scope,key,ops);throw Error("injected "+mode);}return update(scope,key,ops);});
- for(const id of ["stream::send","stream::set"])sdk.registerFunction(id,async()=>{if(!fired&&mode===id){fired=true;throw Error("injected "+mode);}return null;});
+ if (mode.startsWith("viewer:")) {
+   const unsubscribe = onLiveEvent(event => {
+     if (mode !== "viewer:" + event.type) return;
+     unsubscribe();
+     fired = true;
+     throw Error("injected viewer listener failure");
+   });
+ }
  if(mode.startsWith("search-index")){const add=getSearchIndex().add.bind(getSearchIndex());vi.spyOn(getSearchIndex(),"add").mockImplementationOnce(row=>{fired=true;if(mode.endsWith("after"))add(row);throw Error("injected "+mode);});}
  registerObserveFunction(sdk as never,kv as never,new DedupMap());
  return{kv,sdk,payload,fired:()=>fired};
 }
-for(const mode of ["raw-before","raw-after","ledger-before","session-before","session-after","synthetic-before","synthetic-after","observation-index","search-index-before","search-index-after","stream::send","stream::set"])it(`dot F7 retries required capture completion after ${mode}`,async()=>{
+for(const mode of ["raw-before","raw-after","ledger-before","session-before","session-after","synthetic-before","synthetic-after","observation-index","search-index-before","search-index-after","viewer:raw_observation","viewer:compressed_observation"])it(`dot F7 retries required capture completion after ${mode}`,async()=>{
  const f=await fixture(mode);const first=await f.sdk.trigger("mem::observe",f.payload).catch(error=>error);
- expect(f.fired()).toBe(true);if(!mode.startsWith("stream::"))expect(first).toBeInstanceOf(Error);else expect(first).toMatchObject({observationId:f.payload.observationId});
+ expect(f.fired()).toBe(true);if(!mode.startsWith("viewer:"))expect(first).toBeInstanceOf(Error);else expect(first).toMatchObject({observationId:f.payload.observationId});
  const retry=await f.sdk.trigger("mem::observe",f.payload);expect(retry.observationId).toBe(f.payload.observationId);
  const row=await f.kv.get<Record<string,unknown>>(KV.observations(f.payload.sessionId),f.payload.observationId);
  expect(row).toMatchObject({id:f.payload.observationId,sessionId:f.payload.sessionId,agentId:"fixture-owner",narrative:f.payload.data.prompt,imageData:"f7-fixture-image",source:{userPrompt:f.payload.data.prompt}});
@@ -71,7 +79,7 @@ it("serializes concurrent durable retries and preserves one image reference", as
 
 it("keeps native-managed capture separate from general retry reconciliation", async () => {
   const f = await fixture("raw-before");
-  await f.kv.update(KV.sessions, f.payload.sessionId, [{ type: "set", path: "codexNativeCapture", value: { version: 1 } }]);
+  await f.kv.update(KV.sessions, f.payload.sessionId, [{ type: "set", path: "codexNativeCapture", value: { version: 1, source: { sessionId: f.payload.sessionId, relativePath: "fixture/rollout.jsonl" } } }]);
   const result = await f.sdk.trigger("mem::observe", { ...f.payload, data: { ...f.payload.data, codex_turn_id: "native-managed-turn" } });
   expect(result).toMatchObject({ nativeSourceManaged: true, skipped: true });
   expect(f.fired()).toBe(false);

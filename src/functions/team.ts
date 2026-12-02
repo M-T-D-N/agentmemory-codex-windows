@@ -10,7 +10,7 @@ import { KV, generateId } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
 import { recordAudit } from "./audit.js";
 import { logger } from "../logger.js";
-import { withoutObservationSource } from "./observation-source.js";
+import { publicObservation } from "./observation-source.js";
 import { scrubRecord } from "./privacy.js";
 
 const VALID_ITEM_TYPES = new Set(["memory", "pattern", "observation"]);
@@ -46,7 +46,7 @@ export function registerTeamFunction(
           };
         }
         const observation = await kv.get<CompressedObservation>(KV.observations(data.sessionId), data.itemId);
-        content = observation ? withoutObservationSource(observation) : null;
+        content = observation ? publicObservation(observation) : null;
       } else {
         content = await kv.get<Memory>(KV.memories, data.itemId);
       }
@@ -95,7 +95,7 @@ export function registerTeamFunction(
 
       return {
         items: sorted.map((item) => item.type === "observation" && item.content && typeof item.content === "object"
-          ? { ...item, content: withoutObservationSource(item.content as CompressedObservation) }
+          ? { ...item, content: publicObservation(item.content as CompressedObservation) }
           : item),
         total: filtered.length,
       };

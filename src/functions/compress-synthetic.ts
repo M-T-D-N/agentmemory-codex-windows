@@ -4,6 +4,7 @@ import type {
   ObservationType,
 } from "../types.js";
 import { createObservationSource } from "./observation-source.js";
+import { scrubRecord, stripPrivateData } from "./privacy.js";
 
 function inferType(
   toolName: string | undefined,
@@ -73,16 +74,27 @@ function truncate(s: string, n: number): string {
   return s.slice(0, end) + "\u2026";
 }
 
+function keepEnds(s: string, n: number): string {
+  if (s.length <= n) return s;
+  let head = Math.ceil((n - 1) / 2);
+  let tail = s.length - (n - 1 - head);
+  if (/[\uD800-\uDBFF]/.test(s[head - 1])) head--;
+  if (/[\uDC00-\uDFFF]/.test(s[tail])) tail++;
+  return s.slice(0, head) + "\u2026" + s.slice(tail);
+}
+
 export function buildSyntheticCompression(
   raw: RawObservation,
 ): CompressedObservation {
-  const toolName = raw.toolName ?? raw.hookType;
-  const inputStr = stringifyForNarrative(raw.toolInput);
-  const outputStr = stringifyForNarrative(raw.toolOutput);
-  const promptStr = raw.userPrompt ?? "";
+  const toolName = stripPrivateData(raw.toolName ?? raw.hookType);
+  const input = scrubRecord(raw.toolInput, { scrubKeys: true });
+  const inputStr = stringifyForNarrative(input);
+  const outputStr = stringifyForNarrative(scrubRecord(raw.toolOutput, { scrubKeys: true }));
+  const promptStr = stripPrivateData(raw.userPrompt ?? "");
+  const responseStr = keepEnds(stripPrivateData(raw.assistantResponse ?? ""), 400);
   const source = createObservationSource(raw);
 
-  const narrativeParts = [promptStr, inputStr, outputStr].filter(
+  const narrativeParts = [promptStr, inputStr, outputStr, responseStr].filter(
     (s) => s.length > 0,
   );
   const payload = source.payload;
@@ -90,24 +102,22 @@ export function buildSyntheticCompression(
       (typeof payload !== "object" || Object.keys(payload).length > 0)) {
     narrativeParts.push(stringifyForNarrative(payload));
   }
-  const narrative =
-    raw.hookType === "prompt_submit" && typeof raw.userPrompt === "string"
-      ? raw.userPrompt
-      : raw.toolName === "assistant_response"
-        ? outputStr
-        : truncate(narrativeParts.join(" | "), 400);
 
   const result: CompressedObservation = {
     id: raw.id,
     sessionId: raw.sessionId,
     timestamp: raw.timestamp,
+    compressedAt: new Date().toISOString(),
     type: inferType(toolName, raw.hookType),
     title: truncate(toolName || "observation", 80),
     subtitle: inputStr ? truncate(inputStr, 120) : undefined,
     facts: [],
-    narrative,
+    narrative:
+      raw.hookType === "prompt_submit" && typeof raw.userPrompt === "string" ? promptStr :
+      raw.toolName === "assistant_response" && typeof raw.toolOutput === "string" ? outputStr :
+      truncate(narrativeParts.join(" | "), 400),
     concepts: [],
-    files: extractFiles(raw.toolName, raw.toolInput),
+    files: extractFiles(raw.toolName, input),
     importance: 5,
     confidence: 0.3,
     source,

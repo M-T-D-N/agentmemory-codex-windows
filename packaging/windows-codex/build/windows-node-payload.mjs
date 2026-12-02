@@ -21,7 +21,7 @@ const textFile = path => /\.(?:[cm]?js|ts|map|json)$/i.test(path);
 const decode = bytes => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 export const PINNED_WINDOWS_NODE_INPUTS = {
   "hashes": {
-    "node_modules/.package-map.json": "700d126ffcb95b4500cd936303e3a3136b375607c460f5c4c8298974adad7d0d",
+    "node_modules/.package-map.json": "02723b8bb9c38fe56972472b8f6d9b026dc8a82a6fb5f5aa41bbd04bf81a99cb",
     "node_modules/@huggingface/transformers/dist/transformers.node.mjs": "af55cea9ad097b6aaef7e8c8ba8fd3aa6ae383e47584bfa5162e240859b232c3",
     "node_modules/@huggingface/transformers/package.json": "301ae33e44c5ef32b8bd649b880637d4927dbaf248568f7a533e3e2ff831fb0e",
     "node_modules/guid-typescript/package.json": "ed86856ee95fe87eadd8552b6803a85b7fb4f6cce08603bf9c8385972b5badb6",
@@ -30,7 +30,7 @@ export const PINNED_WINDOWS_NODE_INPUTS = {
   },
   "removedDigest": "296fa284cd6a170cc8f5833ab648cef327431769ba9ba20ea9f446b3047dee9e",
   "afterHashes": {
-    "node_modules/.package-map.json": "58b93d9e90f921440b98b61021c4a4339e56edcc254787cee518e2527b46be0b",
+    "node_modules/.package-map.json": "5eeeec9c9512447cb0d7763e6696b4348174808f63ee7c6c1f26a0b1835bf617",
     "node_modules/onnxruntime-web/package.json": "212463ed336dc02b7f9c1815cbab66f815ac5a91ec21fd79f0d523ee1f158a38",
     "node_modules/onnxruntime-web/types.d.ts": "c67d4b9751cf300fcfc027cc13766d7b268d7d29867a9eb30f7386001b0f7352"
   }

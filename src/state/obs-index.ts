@@ -30,7 +30,9 @@ export async function lookupObservationSession(
   kv: StateKV,
   obsId: string,
 ): Promise<string | null> {
-  return kv
-    .get<string>(KV.obsSessionIndex(shardFor(obsId)), obsId)
-    .catch(() => null);
+  return readObservationSession(kv, obsId).catch(() => null);
+}
+
+export function readObservationSession(kv: Pick<StateKV, "get">, obsId: string): Promise<string | null> {
+  return kv.get<string>(KV.obsSessionIndex(shardFor(obsId)), obsId);
 }

@@ -1099,3 +1099,213 @@ diff --git a/engine/tests/worker_trigger_e2e.rs b/engine/tests/worker_trigger_e2
  
  use std::path::PathBuf;
  use std::time::Duration;
+diff --git a/engine/src/lib.rs b/engine/src/lib.rs
+--- a/engine/src/lib.rs
++++ b/engine/src/lib.rs
+@@ -21,6 +21,8 @@
+ pub mod worker_connections;
+ 
+ pub mod workers {
++    #[cfg(any(windows, test))]
++    pub(crate) mod managed_stdin_shutdown;
+     pub mod bridge_client;
+     pub mod config;
+     pub mod config_rewrite;
+diff --git a/engine/src/workers/config.rs b/engine/src/workers/config.rs
+--- a/engine/src/workers/config.rs
++++ b/engine/src/workers/config.rs
+@@ -982,11 +982,38 @@
+         // watcher's sender is the only one left (and it's dropped on exit).
+         drop(config_change_tx);
+ 
+-        // Track fatal reload errors so we can exit with non-zero after teardown.
+-        let mut reload_error: Option<anyhow::Error> = None;
++        let mut serve_error: Option<anyhow::Error> = None;
++        let (_managed_shutdown_tx, mut managed_shutdown_rx) =
++            tokio::sync::mpsc::unbounded_channel::<std::io::Result<()>>();
++        #[cfg(windows)]
++        if std::env::var_os("III_MANAGED_STDIN_SHUTDOWN").as_deref()
++            == Some(std::ffi::OsStr::new("1"))
++        {
++            match super::managed_stdin_shutdown::validate_stdin_pipe() {
++                Err(error) => serve_error = Some(error.into()),
++                Ok(()) => {
++                    let spawn_result = std::thread::Builder::new()
++                        .name("managed-stdin-shutdown".to_owned())
++                        .spawn(move || {
++                            let outcome = super::managed_stdin_shutdown::wait_for_eof(
++                                &mut std::io::stdin().lock(),
++                            );
++                            let _ = _managed_shutdown_tx.send(outcome);
++                        });
++                    if let Err(error) = spawn_result {
++                        serve_error = Some(error.into());
++                    }
++                }
++            }
++        }
+ 
+         loop {
++            if serve_error.is_some() { break; }
+             tokio::select! {
++                Some(outcome) = managed_shutdown_rx.recv() => {
++                    if let Err(error) = outcome { serve_error = Some(error.into()); }
++                    break;
++                }
+                 _ = global_shutdown_rx.changed() => {
+                     if *global_shutdown_rx.borrow() { break; }
+                 }
+@@ -1003,7 +1030,7 @@
+                         &mut running,
+                         global_shutdown_tx.clone(),
+                     ).await {
+-                        reload_error = Some(e);
++                        serve_error = Some(e);
+                         break;
+                     }
+                 }
+@@ -1024,15 +1051,14 @@
+         // Drop `global_shutdown_tx` last so the relay task unblocks.
+         drop(global_shutdown_tx);
+ 
+-        destroy_result?;
+-
+-        // If the shutdown was caused by a reload failure, propagate the error
+-        // so the process exits with a non-zero status code.
+-        if let Some(e) = reload_error {
+-            return Err(e);
+-        }
+-
+-        Ok(())
++        match (serve_error, destroy_result) {
++            (None, Ok(())) => Ok(()),
++            (Some(error), Ok(())) => Err(error),
++            (None, Err(error)) => Err(error),
++            (Some(serve_error), Err(destroy_error)) => Err(anyhow::anyhow!(
++                "Engine serve failed: {serve_error:#}; engine teardown failed: {destroy_error:#}"
++            )),
++        }
+     }
+ }
+ 
+diff --git a/engine/src/workers/managed_stdin_shutdown.rs b/engine/src/workers/managed_stdin_shutdown.rs
+new file mode 100644
+--- /dev/null
++++ b/engine/src/workers/managed_stdin_shutdown.rs
+@@ -0,0 +1,116 @@
++use std::io::{self, Read};
++
++#[cfg(windows)]
++fn validate_pipe_handle(handle: std::os::windows::io::RawHandle) -> io::Result<()> {
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn GetFileType(handle: std::os::windows::io::RawHandle) -> u32;
++    }
++    if handle.is_null() || handle as isize == -1 {
++        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Managed stdin handle is invalid"));
++    }
++    if unsafe { GetFileType(handle) } != 3 {
++        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Managed stdin must be a pipe"));
++    }
++    Ok(())
++}
++
++#[cfg(windows)]
++pub(crate) fn validate_stdin_pipe() -> io::Result<()> {
++    use std::os::windows::io::AsRawHandle;
++    validate_pipe_handle(io::stdin().as_raw_handle())
++}
++
++pub(crate) fn wait_for_eof(reader: &mut impl Read) -> io::Result<()> {
++    let mut buffer = [0u8; 256];
++    loop {
++        match reader.read(&mut buffer) {
++            Ok(0) => return Ok(()),
++            Ok(_) => {}
++            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
++            Err(error) => return Err(error),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::mpsc;
++    use std::time::Duration;
++
++    struct ControlledRead {
++        input: mpsc::Receiver<io::Result<Vec<u8>>>,
++        consumed: mpsc::Sender<usize>,
++    }
++    impl Read for ControlledRead {
++        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
++            let bytes = self.input.recv().unwrap()?;
++            assert!(bytes.len() <= buffer.len());
++            buffer[..bytes.len()].copy_from_slice(&bytes);
++            self.consumed.send(bytes.len()).unwrap();
++            Ok(bytes.len())
++        }
++    }
++
++    #[test]
++    fn empty_stream_finishes() {
++        assert!(wait_for_eof(&mut io::empty()).is_ok());
++    }
++
++    #[test]
++    fn input_bytes_do_not_request_shutdown_after_confirmed_read() {
++        let (input_tx, input_rx) = mpsc::channel();
++        let (consumed_tx, consumed_rx) = mpsc::channel();
++        let (done_tx, done_rx) = mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            done_tx.send(wait_for_eof(&mut ControlledRead { input: input_rx, consumed: consumed_tx })).unwrap();
++        });
++        let bytes = b"not a shutdown command".to_vec();
++        let count = bytes.len();
++        input_tx.send(Ok(bytes)).unwrap();
++        assert_eq!(consumed_rx.recv_timeout(Duration::from_secs(3)).unwrap(), count);
++        assert!(matches!(done_rx.recv_timeout(Duration::from_millis(150)), Err(mpsc::RecvTimeoutError::Timeout)));
++        input_tx.send(Ok(Vec::new())).unwrap();
++        assert_eq!(consumed_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
++        done_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
++        worker.join().unwrap();
++    }
++
++    #[test]
++    fn interrupted_read_retries_until_eof() {
++        let (tx, rx) = mpsc::channel();
++        let (consumed, _ack) = mpsc::channel();
++        tx.send(Err(io::ErrorKind::Interrupted.into())).unwrap();
++        tx.send(Ok(Vec::new())).unwrap();
++        assert!(wait_for_eof(&mut ControlledRead { input: rx, consumed }).is_ok());
++    }
++
++    #[test]
++    fn read_failure_is_not_successful_shutdown() {
++        let (tx, rx) = mpsc::channel();
++        let (consumed, _ack) = mpsc::channel();
++        tx.send(Err(io::ErrorKind::PermissionDenied.into())).unwrap();
++        assert_eq!(wait_for_eof(&mut ControlledRead { input: rx, consumed }).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn null_input_handle_is_rejected() {
++        assert_eq!(validate_pipe_handle(std::ptr::null_mut()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn invalid_input_handle_is_rejected() {
++        assert_eq!(validate_pipe_handle(-1isize as _).unwrap_err().kind(), io::ErrorKind::InvalidInput);
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn disk_file_is_not_a_managed_input_pipe() {
++        use std::os::windows::io::AsRawHandle;
++        let file = std::fs::File::open(file!()).unwrap();
++        assert_eq!(validate_pipe_handle(file.as_raw_handle()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
++    }
++}

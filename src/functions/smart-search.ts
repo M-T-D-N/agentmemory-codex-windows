@@ -1,38 +1,21 @@
-import { withoutObservationSource } from "./observation-source.js";
 import type { IIIClient } from "iii-sdk";
-import type {
-  CompactLessonResult,
-  CompactSearchResult,
-  CompressedObservation,
-  HybridSearchResult,
-  Lesson,
-} from "../types.js";
+import type { CompactLessonResult, CompactSearchResult, CompressedObservation, HybridSearchResult, Lesson, Session } from "../types.js";
+import { isSearchLayer, type SearchLayer } from "../state/search-layer.js";
+import type { AutomaticRetrievalPolicy, HybridSearchRequest } from "../state/hybrid-search.js";
 import { KV } from "../state/schema.js";
-import { currentMemoryHeads, memoryToObservation } from "../state/memory-utils.js";
-import { createSearchCandidateSelection, type SearchCandidateSelection } from "./search-candidates.js";
-import { readArchiveVisibility } from "./archive.js";
-import { StateKV } from "../state/kv.js";
-import { indexObservationSession, lookupObservationSession } from "../state/obs-index.js";
+import type { StateKV } from "../state/kv.js";
+import { indexObservationSession, readObservationSession } from "../state/obs-index.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { recordAccessBatch } from "./access-tracker.js";
-import {
-  getAgentId,
-  isAgentScopeIsolated,
-  getFollowupWindowSeconds,
-} from "../config.js";
+import { getAgentId, isAgentScopeIsolated, getFollowupWindowSeconds } from "../config.js";
 import { logger } from "../logger.js";
 import { getCounters } from "../telemetry/setup.js";
-import type { Memory, Session } from "../types.js";
-import {
-  isExcludedCodexAmbientSession,
-  sanitizeCodexAmbientObservation,
-} from "./observation-visibility.js";
+import { publicObservation } from "./observation-source.js";
+import { openArchiveRead } from "./archive-keyed-read.js";
+import { isExcludedCodexAmbientSession, sanitizeCodexAmbientObservation } from "./observation-visibility.js";
+import { createSearchCandidateSelection, type ResolvedSearchCandidate, type SearchCandidateSelection } from "./search-candidates.js";
+import { getSearchIndex, isMemoryIndexReady } from "./search.js";
 
-// #771: smart-search followup-rate diagnostic. Stored per session as
-// the most recent search payload, used to detect whether the next
-// search inside the window had a disjoint result set. sessionId is
-// duplicated into the row so the hourly sweep can delete by it
-// (StateKV.list returns values only).
 export interface RecentSearch {
   sessionId: string;
   query: string;
@@ -81,11 +64,15 @@ export function resetFollowupStatsForTests(): void {
 // Compact mode trims each lesson's content for at-a-glance display. The
 // full content is fetched via memory_lesson_recall when the caller needs it.
 const LESSON_CONTENT_PREVIEW_CHARS = 240;
+const SCOPED_RETRY_CANDIDATES = 1000;
 
 export function registerSmartSearchFunction(
   sdk: IIIClient,
   kv: StateKV,
-  searchFn: (query: string, limit: number, selection?: SearchCandidateSelection) => Promise<HybridSearchResult[]>,
+  searchFn: (
+    query: string, limit: number, selection?: SearchCandidateSelection, policy?: AutomaticRetrievalPolicy,
+    targetLayer?: SearchLayer, request?: HybridSearchRequest,
+  ) => Promise<HybridSearchResult[]>,
   getIndexedSessionId?: (observationId: string) => string | undefined,
 ): void {
   sdk.registerFunction("mem::smart-search",
@@ -96,10 +83,12 @@ export function registerSmartSearchFunction(
       limit?: number;
       project?: string;
       includeLessons?: boolean;
+      targetLayer?: SearchLayer;
       // optional per-call agent filter for runtimes routing many
       // roles through one server. "*" opts out of the env-default
       // scope and returns hits from every agent.
       agentId?: string;
+      callerAgentId?: string;
       // #771: session anchor for the followup-rate diagnostic. The
       // API trigger fills this from req.body / headers; direct
       // sdk.trigger callers can pass it explicitly.
@@ -108,22 +97,24 @@ export function registerSmartSearchFunction(
       // ignores them — only agent-initiated re-queries should count.
       source?: string;
       trackAccess?: boolean;
+      retrievalPolicy?: "automatic";
     }) => {
-      const requestedProject =
-        typeof data.project === "string" && data.project.trim().length > 0
-          ? data.project.trim()
-          : undefined;
-      const projectFilter =
-        requestedProject === "*" ? undefined : requestedProject;
-
-      // Compute the agent filter once, up front. Both the expandIds
-      // branch and the hybrid-search branch consult it — otherwise
-      // expandIds becomes a cross-agent leak (#554 follow-up).
-      //
-      // #817 follow-up: fail-closed when isolated mode is on AND no
-      // agent id is resolvable from any source. Silently letting
-      // filterAgentId fall through to `undefined` would be the same
-      // cross-agent leak this filter is meant to prevent.
+      if (data.project !== undefined && typeof data.project !== "string") throw Error("project must be a string");
+      if (data.agentId !== undefined && typeof data.agentId !== "string") throw Error("agentId must be a string");
+      if (data.targetLayer !== undefined && !isSearchLayer(data.targetLayer)) {
+        throw Error("mem::smart-search: targetLayer must be one of 'all', 'memory', or 'observation'");
+      }
+      if (data.retrievalPolicy !== undefined && data.retrievalPolicy !== "automatic") {
+        throw Error("mem::smart-search: retrievalPolicy must be automatic");
+      }
+      const targetLayer = data.targetLayer ?? "all";
+      const project = data.project?.trim();
+      const projectFilter = project && project !== "*" ? project : undefined;
+      const retrieval = data.retrievalPolicy === "automatic"
+        ? { keyword: getSearchIndex().size && isMemoryIndexReady() ? "available" : "index-not-ready",
+            vector: "not-requested", graph: "skipped-automatic" }
+        : undefined;
+      const policy = retrieval ? { maxVectorScan: 4096, channels: retrieval } : undefined;
       const isolated = isAgentScopeIsolated();
       const explicitAgentId =
         typeof data.agentId === "string" && data.agentId.trim().length > 0
@@ -131,9 +122,13 @@ export function registerSmartSearchFunction(
           : undefined;
       const wildcardAgent = explicitAgentId === "*";
       const envAgentId = isolated ? getAgentId() : undefined;
+      const callerAgentId =
+        !isolated && typeof data.callerAgentId === "string" && data.callerAgentId.trim().length > 0
+          ? data.callerAgentId.trim().slice(0, 128)
+          : undefined;
       const filterAgentId = wildcardAgent
         ? undefined
-        : explicitAgentId ?? envAgentId;
+        : explicitAgentId ?? envAgentId ?? callerAgentId;
       if (
         isolated &&
         !wildcardAgent &&
@@ -148,118 +143,73 @@ export function registerSmartSearchFunction(
         );
       }
 
-      if (data.exactExpansion !== undefined && typeof data.exactExpansion !== "boolean") throw new Error("exactExpansion must be a boolean");
-      if (data.exactExpansion && (!projectFilter || !Array.isArray(data.expandIds) || data.expandIds.some(item => !item || typeof item !== "object" || typeof item.obsId !== "string" || !item.obsId || typeof item.sessionId !== "string" || !item.sessionId))) {
-        throw new Error("exactExpansion requires an exact project and observation/session pairs");
+      if (data.exactExpansion !== undefined && typeof data.exactExpansion !== "boolean") {
+        throw Error("exactExpansion must be a boolean");
       }
-      if (data.expandIds && data.expandIds.length > 0) {
-        const raw = data.expandIds.slice(0, 20);
-        const items = raw.map((entry) => {
-          if (typeof entry === "string") return { obsId: entry, sessionId: undefined as string | undefined };
-          if (entry && typeof entry === "object" && typeof (entry as any).obsId === "string") {
-            return { obsId: (entry as any).obsId, sessionId: (entry as any).sessionId as string | undefined };
-          }
-          return null;
-        }).filter((item): item is NonNullable<typeof item> => item !== null);
+      if (data.exactExpansion && (!projectFilter || !Array.isArray(data.expandIds) ||
+          data.expandIds.some(item => !item || typeof item !== "object" ||
+            typeof item.obsId !== "string" || !item.obsId.trim() || item.obsId.trim() === "*" ||
+            typeof item.sessionId !== "string" || !item.sessionId.trim() || item.sessionId.trim() === "*"))) {
+        throw Error("exactExpansion requires an exact project and observation/session pairs");
+      }
 
-        const expanded: Array<{
-          obsId: string;
-          sessionId: string;
-          observation: CompressedObservation;
-        }> = [];
-
-        const observations = await findObservations(kv, items, data.exactExpansion, projectFilter, getIndexedSessionId);
-        for (let index = 0; index < items.length; index++) {
-          const { obsId } = items[index];
-          const observation = observations[index];
-          if (observation) {
-            expanded.push({
-              obsId,
-              sessionId: observation.sessionId,
-              observation,
-            });
-          }
+      const selection = createSearchCandidateSelection(kv, { project: projectFilter, agentId: filterAgentId, targetLayer });
+      if (data.expandIds !== undefined && !Array.isArray(data.expandIds)) throw Error("expandIds must be an array");
+      if (data.expandIds?.length) {
+        const raw = data.expandIds.slice(0, 100);
+        const items: ExpansionItem[] = [];
+        for (const entry of raw) {
+          const rawId = typeof entry === "string" ? entry : entry?.obsId;
+          const obsId = typeof rawId === "string" ? rawId.trim() : undefined;
+          if (!obsId || obsId === "*") continue;
+          const sessionId = entry && typeof entry === "object" && typeof entry.sessionId === "string" ? entry.sessionId.trim() : undefined;
+          if (sessionId === "*") continue;
+          items.push({ obsId, sessionId: sessionId || undefined });
         }
-
-        const archiveHidden = await readArchiveVisibility(kv);
-        const projectScoped: Array<(typeof expanded)[number] & { project?: string }> = [];
-        for (const entry of expanded) {
-          const session = await kv
-            .get<Session>(KV.sessions, entry.sessionId);
-          if (isExcludedCodexAmbientSession(session)) continue;
-          const observation = sanitizeCodexAmbientObservation(
-            entry.observation,
-          );
-          if (!observation) continue;
-          const memory = await kv.get<Memory>(KV.memories, entry.obsId);
-          if (archiveHidden(memory ? { kind: "memory", id: entry.obsId } : { kind: "observation", id: entry.obsId, sessionId: entry.sessionId })) continue;
-          const project = memory?.project ?? session?.project;
-          if (projectFilter && project !== projectFilter) continue;
-          projectScoped.push({ ...entry, observation: withoutObservationSource(observation), ...(project ? { project } : {}) });
-        }
-
-        const scoped = filterAgentId
-          ? projectScoped.filter(
-              (entry) => entry.observation.agentId === filterAgentId,
-            )
-          : projectScoped;
-
-        if (data.trackAccess !== false) {
-          void recordAccessBatch(
-            kv,
-            scoped.map((e) => e.observation.id),
-          );
-        }
-
-        const truncated = data.expandIds.length > raw.length;
-        logger.info("Smart search expanded", {
-          requested: data.expandIds.length,
-          attempted: raw.length,
-          returned: scoped.length,
-          filteredOutOfScope: expanded.length - scoped.length,
-          truncated,
+        const { expanded, attempted } = await expandObservations(kv, items, selection, {
+          exact: data.exactExpansion === true,
+          allowLegacy: !policy,
+          targetLayer,
+          project: projectFilter,
+          agentId: filterAgentId,
+          getIndexedSessionId,
         });
-        return { mode: "expanded", results: scoped, truncated };
+        const truncated = data.expandIds.length > raw.length || attempted < items.length;
+        if (data.trackAccess !== false) void recordAccessBatch(kv, expanded.map(row => row.obsId));
+        logger.info("Smart search expanded", {
+          requested: data.expandIds.length, attempted, returned: expanded.length, truncated,
+        });
+        return { mode: "expanded", results: expanded, truncated };
       }
 
       if (!data.query || typeof data.query !== "string" || !data.query.trim()) {
         return { mode: "compact", results: [], error: "query is required" };
       }
-
+      const query = data.query.trim();
       const limit = Math.max(1, Math.min(data.limit ?? 20, 100));
-      // Lesson recall stays capped: lessons are denser than raw
-      // observations so 10 covers most recall flows.
-      const lessonLimit = Math.min(limit, 10);
-      const includeLessons = data.includeLessons !== false;
-
-      const selection = createSearchCandidateSelection(kv, { project: projectFilter, agentId: filterAgentId });
-      const [hybridResults, lessons] = await Promise.all([
-        searchFn(data.query, limit, selection),
-        includeLessons
-          ? recallLessons(sdk, data.query, lessonLimit, projectFilter)
-          : Promise.resolve([]),
+      const includeLessons = !filterAgentId && !policy && targetLayer === "all" && data.includeLessons !== false;
+      const request: HybridSearchRequest = {};
+      const rank = async (depth: number): Promise<CompactSearchResult[]> => {
+        request.candidateCount = undefined;
+        const results = await searchFn(query, depth, selection, policy, targetLayer, request);
+        return compactRankedResults(results, limit, selection);
+      };
+      let [compact, lessons] = await Promise.all([
+        rank(limit),
+        includeLessons ? recallLessons(sdk, query, Math.min(limit, 10), projectFilter) : Promise.resolve([]),
       ]);
-
-      const compact: CompactSearchResult[] = [];
-      for (let offset = 0; offset < hybridResults.length && compact.length < limit;) {
-        const batch = hybridResults.slice(offset, offset + Math.min(8, limit - compact.length));
-        offset += batch.length;
-        const resolved = await Promise.all(batch.map(result => selection.resolve({
-          obsId: result.observation.id,
-          sessionId: result.sessionId,
-        })));
-        for (let i = 0; i < batch.length; i++) {
-          const canonical = resolved[i];
-          if (!canonical) continue;
-          const observation = canonical.observation;
-          compact.push({
-            obsId: observation.id,
-            sessionId: observation.sessionId,
-            title: observation.title,
-            type: observation.type,
-            score: batch[i].combinedScore,
-            timestamp: observation.timestamp,
-            ...(canonical.project ? { project: canonical.project } : {}),
+      const scoped = Boolean(projectFilter || filterAgentId || targetLayer !== "all");
+      const rankerMayHaveMore = request.candidateCount === undefined
+        ? getSearchIndex().size > Math.max(Math.min(limit * 10, 300), 100)
+        : request.candidateCount >= limit;
+      if (!policy && scoped && compact.length < limit && rankerMayHaveMore) {
+        try {
+          const deeper = await rank(SCOPED_RETRY_CANDIDATES);
+          const seen = new Set(deeper.map(result => result.obsId));
+          compact = [...deeper, ...compact.filter(result => !seen.has(result.obsId))].slice(0, limit);
+        } catch (error) {
+          logger.warn("Smart search deeper scoped ranking failed; keeping first-pass results", {
+            error: error instanceof Error ? error.message : String(error),
           });
         }
       }
@@ -282,7 +232,7 @@ export function registerSmartSearchFunction(
         data.sessionId &&
         typeof data.sessionId === "string" &&
         data.source !== "viewer" &&
-        compact.length > 0
+        compact.length > 0 && !policy
       ) {
         // Skip detection when retrieval returned nothing: an empty
         // result set is a retrieval failure, not a reader-failure
@@ -295,7 +245,7 @@ export function registerSmartSearchFunction(
         // prior-row writes — the second call's lock body queues
         // behind the first's. Other sessions run in parallel.
         const sessionIdForFollowup = data.sessionId;
-        const queryForFollowup = data.query;
+        const queryForFollowup = query;
         const compactForFollowup = compact;
         const detection = withKeyedLock(
           `recent-searches:${sessionIdForFollowup}`,
@@ -320,7 +270,7 @@ export function registerSmartSearchFunction(
       }
 
       logger.info("Smart search compact", {
-        query: data.query,
+        query,
         results: compact.length,
         lessons: lessons.length,
       });
@@ -328,8 +278,10 @@ export function registerSmartSearchFunction(
         mode: "compact";
         results: CompactSearchResult[];
         lessons?: CompactLessonResult[];
+        retrieval?: Record<string, string>;
       } = { mode: "compact", results: compact };
       if (includeLessons) response.lessons = lessons;
+      if (retrieval) response.retrieval = retrieval;
       return response;
     },
   );
@@ -407,87 +359,130 @@ async function detectFollowup(
   });
 }
 
-async function findObservations(
-  kv: StateKV,
-  items: Array<{ obsId: string; sessionId?: string }>,
-  exactExpansion = false,
-  project?: string,
-  getIndexedSessionId?: (observationId: string) => string | undefined,
-): Promise<Array<CompressedObservation | null>> {
-  const observations: Array<CompressedObservation | null> = items.map(
-    () => null,
-  );
-  let unresolved: number[] = [];
-  const fillMemories = async () => {
-    const heads = new Map(currentMemoryHeads(await kv.list<Memory>(KV.memories)).map(memory => [memory.id, memory]));
-    for (const index of unresolved) {
-      if (observations[index]) continue;
-      const memory = heads.get(items[index].obsId);
-      if (memory) observations[index] = memoryToObservation(memory);
+type CanonicalSelection = ReturnType<typeof createSearchCandidateSelection>;
+type ExpansionItem = { obsId: string; sessionId?: string };
+type ExpandedResult = {
+  obsId: string;
+  sessionId: string;
+  observation: ReturnType<typeof publicObservation>;
+  layer: ResolvedSearchCandidate["layer"];
+  project?: string;
+};
+
+async function compactRankedResults(
+  results: HybridSearchResult[], limit: number, selection: CanonicalSelection,
+): Promise<CompactSearchResult[]> {
+  const compact: CompactSearchResult[] = [];
+  const seen = new Set<string>();
+  for (let offset = 0; offset < results.length && compact.length < limit; offset += 8) {
+    const batch = results.slice(offset, offset + 8);
+    const resolved = await Promise.all(batch.map(result => selection.resolve({
+      obsId: result.observation.id, sessionId: result.sessionId, layer: result.layer,
+    })));
+    for (let index = 0; index < batch.length && compact.length < limit; index++) {
+      const row = resolved[index];
+      if (!row || seen.has(row.observation.id)) continue;
+      const observation = row.observation;
+      seen.add(observation.id);
+      compact.push({
+        obsId: observation.id, sessionId: observation.sessionId, layer: row.layer,
+        title: observation.title, type: observation.type, timestamp: observation.timestamp,
+        ...(row.layer === "memory" && observation.memoryType !== undefined ? { memoryType: observation.memoryType } : {}),
+        ...(row.project ? { project: row.project } : {}),
+        score: batch[index].combinedScore,
+      });
     }
-    return observations;
+  }
+  return compact;
+}
+
+async function expandObservations(
+  kv: StateKV, items: ExpansionItem[], selection: CanonicalSelection,
+  options: { exact: boolean; allowLegacy: boolean; targetLayer: SearchLayer; project?: string; agentId?: string;
+    getIndexedSessionId?: (id: string) => string | undefined },
+): Promise<{ expanded: ExpandedResult[]; attempted: number }> {
+  const hidden = openArchiveRead(kv, kv);
+  const wanted = new Set(items.map(item => item.obsId));
+  const located = new Set<string>();
+  const sessionMatches = (session: Session | null, sessionId: string) =>
+    !(session?.id && session.id !== sessionId) && !isExcludedCodexAmbientSession(session) &&
+    (!options.project || session?.project === options.project);
+
+  const validate = async (
+    raw: CompressedObservation | null, id: string, sessionId: string, session: Session | null,
+  ): Promise<ResolvedSearchCandidate | null> => {
+    if (!raw || raw.id !== id || raw.sessionId !== sessionId) return null;
+    if (!sessionMatches(session, sessionId) ||
+        (raw.project && ((options.project && options.project !== raw.project) || (session && session.project !== raw.project))) ||
+        (options.agentId && raw.agentId !== options.agentId) ||
+        await hidden({ kind: "observation", id, sessionId }, session?.project)) return null;
+    const observation = sanitizeCodexAmbientObservation(raw);
+    return observation ? { observation, layer: "observation", project: session?.project } : null;
   };
 
-  for (let index = 0; index < items.length; index++) {
-    const { obsId, sessionId } = items[index];
-    if (sessionId) {
-      observations[index] = await kv
-        .get<CompressedObservation>(KV.observations(sessionId), obsId);
+  const readCandidate = async (id: string, sessionId: string) => {
+    const session = await selection.readSession!(sessionId);
+    if (!sessionMatches(session, sessionId)) return null;
+    const raw = await kv.get<CompressedObservation>(KV.observations(sessionId), id);
+    if (raw?.id === id && raw.sessionId === sessionId) located.add(id);
+    return validate(raw, id, sessionId, session);
+  };
+
+  let legacy: Map<string, ResolvedSearchCandidate> | undefined;
+  const readLegacy = async () => {
+    const matches = new Map<string, ResolvedSearchCandidate>();
+    const missing = new Set([...wanted].filter(id => !located.has(id)));
+    if (!missing.size) return matches;
+    for (const session of await kv.list<Session>(KV.sessions)) {
+      if (!sessionMatches(session, session.id)) continue;
+      const observations = missing.size === 1
+        ? [await kv.get<CompressedObservation>(KV.observations(session.id), missing.values().next().value!)]
+        : await kv.list<CompressedObservation>(KV.observations(session.id));
+      for (const raw of observations) {
+        if (!raw || !missing.has(raw.id)) continue;
+        const row = await validate(raw, raw.id, session.id, session);
+        if (!row) continue;
+        matches.set(raw.id, row);
+        missing.delete(raw.id);
+      }
+      if (!missing.size) break;
     }
-    if (!observations[index] && !sessionId && !exactExpansion) {
-      const indexedSessionId = getIndexedSessionId?.(obsId) ?? await lookupObservationSession(kv, obsId);
-      if (indexedSessionId) {
-        const indexedSession = await kv.get<Session>(KV.sessions, indexedSessionId);
-        if (indexedSession && (!project || indexedSession.project === project)) {
-          const candidate = await kv.get<CompressedObservation>(KV.observations(indexedSessionId), obsId);
-          if (candidate?.id === obsId && candidate.sessionId === indexedSessionId) observations[index] = candidate;
+    return matches;
+  };
+
+  const expanded: ExpandedResult[] = [];
+  let attempted = 0;
+  for (const { obsId, sessionId } of items) {
+    if (expanded.length === 20) break;
+    attempted++;
+    let row: ResolvedSearchCandidate | null = null;
+    if (options.targetLayer !== "memory") {
+      if (sessionId) row = await readCandidate(obsId, sessionId);
+      else if (!options.exact) {
+        const ranked = options.getIndexedSessionId?.(obsId);
+        if (ranked) row = await readCandidate(obsId, ranked);
+        if (!row && !located.has(obsId)) {
+          const indexed = await readObservationSession(kv, obsId);
+          if (indexed && indexed !== ranked) row = await readCandidate(obsId, indexed);
         }
       }
     }
-    if (!observations[index]) unresolved.push(index);
-  }
-
-  if (unresolved.length === 0) return observations;
-  if (exactExpansion) {
-    await fillMemories();
-    return observations.map((observation, index) => observation?.sessionId === items[index].sessionId ? observation : null);
-  }
-  const sessions = (await kv.list<Session>(KV.sessions)).filter(session => !project || session.project === project);
-
-  if (unresolved.length > 1) {
-    const indexesByObservationId = new Map<string, number[]>();
-    for (const index of unresolved) {
-      const indexes = indexesByObservationId.get(items[index].obsId) ?? [];
-      indexes.push(index);
-      indexesByObservationId.set(items[index].obsId, indexes);
-    }
-
-    for (const session of sessions) {
-      const sessionObservations = await kv
-        .list<CompressedObservation>(KV.observations(session.id));
-      for (const observation of sessionObservations) {
-        const indexes = indexesByObservationId.get(observation.id);
-        if (!indexes) continue;
-        if (observation.sessionId !== session.id) continue;
-        for (const index of indexes) observations[index] = observation;
-        await indexObservationSession(kv, observation.id, session.id).catch(() => {});
-        indexesByObservationId.delete(observation.id);
+    if (!row && !located.has(obsId) && options.targetLayer !== "observation") {
+      const memory = await selection.resolve({ obsId, sessionId: "" });
+      if (memory?.layer === "memory" && (!options.exact || memory.observation.sessionId === sessionId)) {
+        row = memory;
+        located.add(obsId);
       }
-      if (indexesByObservationId.size === 0) break;
     }
-    return fillMemories();
+    if (!row && !located.has(obsId) && !options.exact && options.allowLegacy && options.targetLayer !== "memory") {
+      legacy ??= await readLegacy();
+      row = legacy.get(obsId) ?? null;
+      if (row) await indexObservationSession(kv, obsId, row.observation.sessionId).catch(() => {});
+    }
+    if (row) expanded.push({
+      obsId: row.observation.id, sessionId: row.observation.sessionId, layer: row.layer,
+      observation: publicObservation(row.observation), ...(row.project ? { project: row.project } : {}),
+    });
   }
-
-  for (const session of sessions) {
-    const index = unresolved[0];
-    const observation = await kv.get<CompressedObservation>(
-      KV.observations(session.id),
-      items[index].obsId,
-    );
-    if (!observation || observation.sessionId !== session.id) continue;
-    observations[index] = observation;
-    await indexObservationSession(kv, observation.id, session.id).catch(() => {});
-    break;
-  }
-  return fillMemories();
+  return { expanded, attempted };
 }

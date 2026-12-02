@@ -19,6 +19,8 @@ function countingKV() {
   const store = new Map<string, Map<string, unknown>>();
   const listCalls: string[] = [];
   return {
+    listGroups: async () => [...store.keys()],
+    listKeys: async (scope: string) => [...(store.get(scope)?.keys() ?? [])],
     listCalls,
     seed(scope: string, key: string, value: unknown) {
       if (!store.has(scope)) store.set(scope, new Map());
@@ -45,7 +47,8 @@ function mockSdk() {
     },
     registerTrigger: () => {},
     trigger: async (input: { function_id: string; payload?: unknown }) =>
-      fns.get(input.function_id)?.(input.payload),
+      input.function_id === "state::list_keys" && (input.payload as { scope?: string })?.scope === KV.codexCaptureExclusions
+        ? [] : fns.get(input.function_id)?.(input.payload),
     fns,
   };
 }
@@ -67,7 +70,7 @@ describe("mem::export stops assembling once the frame budget is exceeded", () =>
   it("never lists observations or the graph when memories alone exceed the limit", async () => {
     const kv = countingKV();
     const sdk = mockSdk();
-    registerExportImportFunction(sdk as never, kv as never);
+    registerExportImportFunction(sdk as never, kv as never, { transfer: "portable" });
     seedSessions(kv, 3, 10);
     kv.seed(KV.memories, "m_big", { id: "m_big", content: "z".repeat(SAFE_PAYLOAD_BYTES + 1024) });
     kv.seed(KV.graphNodes, "n_1", { id: "n_1" });
@@ -87,8 +90,8 @@ describe("mem::export stops assembling once the frame budget is exceeded", () =>
   it("stops listing session observations at the session that crosses the limit", async () => {
     const kv = countingKV();
     const sdk = mockSdk();
-    registerExportImportFunction(sdk as never, kv as never);
-    seedSessions(kv, 10, 6 * MIB);
+    registerExportImportFunction(sdk as never, kv as never, { transfer: "portable" });
+    seedSessions(kv, 10, 25 * MIB);
     kv.seed(KV.graphNodes, "n_1", { id: "n_1" });
 
     const result = (await sdk.trigger({ function_id: "mem::export", payload: {} })) as {
@@ -103,14 +106,14 @@ describe("mem::export stops assembling once the frame budget is exceeded", () =>
     expect(obsLists).toHaveLength(3);
     expect(kv.listCalls).not.toContain(KV.graphNodes);
     expect(result.bytes).toBeGreaterThan(SAFE_PAYLOAD_BYTES);
-    expect(result.bytes).toBeLessThan(19 * MIB);
+    expect(result.bytes).toBeLessThan(80 * MIB);
   });
 
   it("never lists later collections once the graph exceeds the limit", async () => {
     const kv = countingKV();
     const sdk = mockSdk();
-    registerExportImportFunction(sdk as never, kv as never);
-    for (let i = 0; i < 20; i++) {
+    registerExportImportFunction(sdk as never, kv as never, { transfer: "portable" });
+    for (let i = 0; i < 70; i++) {
       kv.seed(KV.graphNodes, `n_${i}`, { id: `n_${i}`, name: "g".repeat(MIB) });
     }
 
@@ -126,7 +129,7 @@ describe("mem::export stops assembling once the frame budget is exceeded", () =>
   it("still pages sessions with maxSessions so a narrowed export fits", async () => {
     const kv = countingKV();
     const sdk = mockSdk();
-    registerExportImportFunction(sdk as never, kv as never);
+    registerExportImportFunction(sdk as never, kv as never, { transfer: "portable" });
     seedSessions(kv, 10, 6 * MIB);
 
     const result = (await sdk.trigger({
@@ -146,9 +149,9 @@ describe("mem::export stops assembling once the frame budget is exceeded", () =>
   it("returns 413 through the REST endpoint without assembling the rest", async () => {
     const kv = countingKV();
     const sdk = mockSdk();
-    registerExportImportFunction(sdk as never, kv as never);
+    registerExportImportFunction(sdk as never, kv as never, { transfer: "portable" });
     registerApiTriggers(sdk as never, kv as never, BEARER);
-    seedSessions(kv, 10, 6 * MIB);
+    seedSessions(kv, 10, 25 * MIB);
 
     const resp = (await sdk.fns.get("api::export")!({
       headers: { authorization: `Bearer ${BEARER}` },
@@ -158,6 +161,50 @@ describe("mem::export stops assembling once the frame budget is exceeded", () =>
     expect(resp.status_code).toBe(413);
     expect(resp.body.oversized).toBe(true);
     expect(kv.listCalls.filter((s) => s.startsWith("mem:obs:"))).toHaveLength(3);
+  });
+});
+
+describe("mem::export pages a collection that alone exceeds the frame limit", () => {
+  it("serves summaries in pages under the limit once the whole collection is refused", async () => {
+    const kv = countingKV();
+    const sdk = mockSdk();
+    registerExportImportFunction(sdk as never, kv as never, { transfer: "portable" });
+    registerApiTriggers(sdk as never, kv as never, BEARER);
+    seedSessions(kv, 3, 10);
+    const ids: string[] = [];
+    for (let i = 0; i < 65; i++) {
+      ids.push(`ses_${i}`);
+      kv.seed(KV.summaries, `ses_${i}`, { sessionId: `ses_${i}`, narrative: "s".repeat(MIB) });
+    }
+    type Page = {
+      status_code: number;
+      body: {
+        stoppedAt?: string;
+        summaries: Array<{ sessionId: string }>;
+        collectionPagination: { hasMore: boolean };
+      };
+    };
+    const get = (query_params: Record<string, string>) =>
+      sdk.fns.get("api::export")!({
+        headers: { authorization: `Bearer ${BEARER}` },
+        query_params,
+      }) as Promise<Page>;
+
+    const whole = await get({});
+    expect(whole.status_code).toBe(413);
+    expect(whole.body.stoppedAt).toBe("summaries");
+
+    const exported: string[] = [];
+    let last: Page | undefined;
+    for (const collectionOffset of ["0", "10", "20", "30", "40", "50", "60"]) {
+      last = await get({ collections: "summaries", collectionLimit: "10", collectionOffset });
+      expect(last.status_code).toBe(200);
+      expect(payloadByteLength(last.body)).toBeLessThanOrEqual(SAFE_PAYLOAD_BYTES);
+      exported.push(...last.body.summaries.map((s) => s.sessionId));
+    }
+
+    expect(last!.body.collectionPagination.hasMore).toBe(false);
+    expect(exported.sort()).toEqual(ids.sort());
   });
 });
 

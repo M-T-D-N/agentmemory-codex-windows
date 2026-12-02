@@ -1,8 +1,233 @@
 # Changelog
 
+## Windows preview.21 / r294 candidate (unreleased)
+
+- The downstream candidate is `0.1.0-preview.21`, runtime revision `r294`, with data contract 5. Its compatibility baseline is upstream `v0.9.34` at `edc8b497cbe5ff33bb6d411af77f0ee90d243751`. The Release will record the exact payload source, CI run and asset hashes when published. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21)
+- The Windows build uses iii 0.25.1, the downstream-patched State 0.22.22, HTTP 0.22.8 and the matching native source archive. Managed Windows MCP remains a separate authenticated loopback entry point alongside upstream's stateless HTTP endpoint. Lesson recall joins the compact core tool list.
+- The installer has separate paths for fresh setup, an in-place update of an existing managed installation, and adoption of a stopped, verifiable original file-backed installation. The direct managed predecessor is private preview.20 / r293 on AgentMemory 0.9.30. Published preview.19 / r269 carries its own payload. Direct r293 upgrade, complete Windows qualification, native/v2 and live Qwen results for the final 0.9.34 payload remain to be established. Large-scale reindexing runs separately from cutover.
+- The bundled hooks and Pi, OMP and DSH persist a filtered event before its first POST and reuse its event ID after a lost response. A replay that already identifies its store stays pending if the receiving store cannot confirm that identity. The managed file store confirms the project, session, event and content after flushing. A running worker retries its ordinary queue after a hook timeout even if no more hooks arrive. For events owned by native capture, a separate durable disposition records the handoff and permits the queued copy to be reclaimed. Older queued events without a recorded source identity continue to occupy queue space. Unconfirmed connector events survive the usual queue age limit. The queue still has a size limit.
+- During a pre-start update failure, the installer can remove new adapter files whose identity and contents still match its own copy. If ownership has changed, the installer preserves the file and reports incomplete recovery. Windows status includes State and HTTP worker logs for the current run.
+- The latest downloadable Windows preview remains [preview.19 / r269](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19). Its fixed assets, tagged CI and historical operating receipts apply to that release. [Installation and limitations](INSTALL_FOR_AGENTS.md)
+
+### Upstream release notes
+
+The following section records the upstream changes. References to runtime defaults, supported clients and migrations there describe upstream. The managed Windows behavior, ports and data-preservation checks are documented above and in the installer guide. [Original upstream source](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751)
+
+## [0.9.34] — 2026-11-28
+
+### Upgrade notes
+
+- `MAX_OBS_PER_SESSION` no longer refuses writes once a session reaches its cap. The lowest-value observations of that session are evicted to make room, so late observations in long sessions are kept (#1174 by @sbynode-ux).
+- `POST /agentmemory/graph/import-graphify` reports `truncated`, `limits`, `droppedNodes` and `droppedEdges` when a graph is larger than `AGENTMEMORY_GRAPH_IMPORT_MAX_NODES` (default 5000) or `AGENTMEMORY_GRAPH_IMPORT_MAX_EDGES` (default 20000) (#1757).
+- `AUTO_FORGET_INTERVAL_MS` values below 60000 or that are not numbers fall back to the hourly default instead of running the sweep every millisecond (#1744).
+- The Hermes plugin manifest declares `provides_hooks: []` and `requires_hermes: ">=0.21.6"`, so `hermes plugins doctor` passes (#1759).
+- With `AGENTMEMORY_ALLOW_AGENT_SDK=true`, a provider key such as `OPENAI_API_KEY` and no `AGENTMEMORY_LLM_PROVIDER`, agentmemory now runs zero-LLM instead of starting Claude Agent SDK sessions. Set `AGENTMEMORY_LLM_PROVIDER` to the provider whose key you want to use, or to `agent-sdk` to keep the fallback. Boot, `doctor`, `status` and the viewer name both choices. A key that `EMBEDDING_PROVIDER` reads does not count as a provider key here, so when that is the only key the fallback still starts Agent SDK sessions (#1762).
+- The core tool set (`AGENTMEMORY_TOOLS=core`) lists 9 tools instead of 8: `memory_lesson_recall` joins `memory_lesson_save`, so a core-mode client can read the lessons it saves (#1837).
+- New graph retrieval indexes are stored in 64 state scopes instead of one. Each scope holds about one 64th of the index, so the 1 GiB limit of a file-backed scope is reached far later; a very large index can still reach it. 0.9.33 and earlier cannot read the new layout, so a downgrade needs a rebuild. An index built by an earlier release keeps its single scope until you run `agentmemory graph-index migrate --allow-legacy-scan`; `/agentmemory/status` reports `graph-index-scope-limit` when that scope grows past 512 MiB. See `docs/reliability/graph-index-migration.md` (#1840).
+- A stdio MCP bridge with its own `AGENT_ID` now sends it to the server. On a shared server, memories and actions saved through that bridge carry the bridge agent, and a bridge with `AGENTMEMORY_AGENT_SCOPE=isolated` filters recall, smart search and sessions by its own agent. Memories saved through such a bridge before this release have no bridge agent; pass `agentId: "*"` to read them. A server that runs isolated is unchanged (#1846).
+
+### Added
+
+- **Orca plugin.** `integrations/orca` adds an agentmemory panel to Orca: server status, search and the latest memories of the open project, sending a memory to an agent, opening the viewer, and optional capture of agent tool calls (#1774).
+- **README diagrams.** Architecture, pipeline and stack diagrams that `npm run docs:sync` keeps in step with the source (#1800).
+- The audit log supports more than one listener; `addAuditListener` returns its unsubscribe (#1788 by @zack-dev-cm, step 1 of #1741).
+- `POST /agentmemory/metrics/reset` (optional `functionId`) clears the function counters and records a `metrics_reset` audit entry (#1794).
+- `AGENTMEMORY_COMPRESS_TIMEOUT_MS` sets the time budget for one `mem::compress` run, 1000 to 600000, default 60000. Raise it for slow or local models (#1822).
+- `/agentmemory/status` returns `index.vectorBackfillReason` when the vector backfill is paused, and the status page shows it (#1820).
+- **MCP over Streamable HTTP.** `POST /agentmemory/mcp` is one JSON-RPC endpoint for clients that connect to an MCP server by URL. It serves the same tools, resources and prompts as the stdio bridge, answers each request with one JSON response instead of an event stream, answers notifications with an empty `202`, and keeps no session state. It accepts protocol revisions `2025-03-26` to `2025-11-25` and `2026-07-28` (#1842).
+- `AGENTMEMORY_REFLECT_BUDGET_MS` sets the time budget of a scheduled reflect run, default 600000, at least 60000 (#1832 by @MatejZeman02).
+
+### Fixed
+
+- **Search and indexes:** superseded and wiped memories leave the search index (#1704 by @DimitriChrysafis). Flow-compressed and auto-paged memories are indexed, so they are searchable (#1709 by @DimitriChrysafis, #1811). Keyword index sessions that failed to load at boot are retried in the background (#1755). Graph queries keep their bounded matches when the byte budget runs out instead of returning nothing (#1767 by @zack-dev-cm). Compact smart-search uses the indexed `memoryType` instead of reading each memory (#1761 by @reevesc88). Scoped recall skips session reads it does not need (#1723 by @reevesc88). Lesson recall applies its filters before the candidate limit (#1721 by @Mike-Animal-Counseling). `mem::insight-list` keeps only the requested top results while paging (#1783 by @zack-dev-cm).
+- **Memory safety:** the governance delete, evict, auto-forget and retention delete paths hold the `mem:remember` lock (#1746). The auto-forget contradiction pass only compares memories in the same project and agent scope, and image references are released only after the memory delete succeeds (#1744). Snapshots fail when a state read fails instead of saving a partial snapshot (#1768 by @DimitriChrysafis). `mem::relate` and the auto-forget supersede step run under the `mem:remember` lock, so related ids and superseded flags are not lost when two writers touch the same memory (#1824 by @orshih6).
+- **Capture:** the spool drain keeps files it could not read instead of deleting them (#1748). Empty observations skip compression (#1771 by @DimitriChrysafis). OpenCode sends a stable event ID, so replayed capture events are stored once (#1751 by @gezerui888). Durable capture replays do a point read before listing the session (#1773 by @zack-dev-cm). A `404` from the HTTP worker during a stop or restart no longer deletes the live observation and the spool: only agentmemory's own rejection and 413 are permanent, and 401, 403 and 404 keep the record for a later retry (#1808). Hooks no longer write the spool into a project that has a legacy `data/` folder, and the spool an earlier version left there is still read (#1810). A daemon with a custom data directory drains the folder the hooks write to (#1809). A drain replay keeps a record queued when its durability copy could not be written. Capture clears the pending compression marker when the session cap removes the observation source (#1812). Tool observations keep the subagent id and type that Claude Code hooks send (#1818 by @jtl4098).
+- **Providers:** a half-open circuit breaker lets one probe through instead of every caller (#1749). Provider wrappers keep optional vision support (#1798 by @zack-dev-cm). Summary recovery honors the compression opt-in (#1770 by @zack-dev-cm). The Claude Agent SDK fallback no longer overrides a configured provider key; a key that `EMBEDDING_PROVIDER` reads does not count (#1762).
+- **MCP:** `memory_save` accepts `concepts` and `files` as arrays and forwards `ttlDays` and `sourceObservationIds` (#1745). The stdio transport treats a stdout `EPIPE` as a client disconnect, not a crash, so normal client shutdowns no longer write `mcp-crash.log` entries (#1797 by @m1l0rdz). The status resource and consolidation status use key counts instead of loading every record (#1789, #1772 by @zack-dev-cm). The `memory_recall` description says that it does not return lessons and names `memory_lesson_recall` and `memory_smart_search` (#1829).
+- **Compression:** a raw `&` or `<` that the model did not escape, as in `2>&1`, `git status && npm test` or `Vec<Row>`, no longer makes `parse_failed` permanent. The retry prompt names the escaping rule, the real error is logged, and a timeout is stored as `compression_timeout` (#1822).
+- **Reflect:** without a concept graph, reflect builds every cluster instead of stopping at the first word that already joined one (#1833). The scheduled consolidation gives reflect a time budget: reflect starts another LLM call only while it still fits, answers before the pipeline stops waiting, and skips clusters whose evidence has not changed, so a run that was cut short continues on the next one (#1832 by @MatejZeman02).
+- **MCP bridge identity:** the stdio bridge sends its `AGENT_ID` and scope to the server, so bridged saves and actions are no longer stored without an agent and an isolated bridge filters its reads. An explicit `agentId` in the call wins, then the agent of a server that runs isolated, then the bridge agent. A configured `AGENT_ID` of `*` is an agent name, not the wildcard (#1846, based on #1830 by @LuckVd).
+- **Graph index:** new retrieval index builds spread their data over 64 state scopes and rewrite only the scopes that changed, instead of one scope that the file-backed state worker stops saving near 1 GiB (#1840).
+- **Consolidation:** the semantic tier shows the model the known facts with their ids and reinforces a fact the model marks as a restatement, or one that only adds filler words, instead of storing a reworded copy. A changed number, a swapped word or an added negation stores a new fact (#1793).
+- **Status:** function health follows the last 10 calls, so a fixed provider clears the warning. The status page and the viewer name that window next to the failure rate (#1794).
+- The pi extension keeps the previous working directory when a host omits `ctx.cwd` (#1807). Pi recall injects the narrative of each hit instead of the title only, and saved memories lead the block ahead of raw observations (#1826 by @jmlheureux).
+- **Audit:** the recall query stored in a `lesson_recall` or `insight_search` audit row is capped at 500 characters, with the original length kept (#1804 by @b84330808, part of #1792).
+- **Index and recall:** `GET /agentmemory/status` reports why the vector backfill is paused (#1820). A supersede that stopped between its two writes is repaired at the next keyword rebuild, for the whole version chain, and each repair writes a `heal` audit row. Memory import rejects a repeated memory id. File history reads the project session index and no longer scans every session (#1725, #1733). `memory_lesson_recall` is part of the core tool set, which now has 9 tools (#1837). (#1841)
+- PreToolUse enrichment passes the project to file-context and loads session history concurrently (#1747).
+- **CLI:** `agentmemory connect` works on native Windows (#1754). `connect` and `status` say when an agent is connected with MCP only and captures nothing on its own (#1756). `status` explains an iii engine that runs without the agentmemory worker (#1758). `agentmemory demo` waits until seeded observations are searchable (#1760). Generated Compose YAML no longer repeats env-file values, including provider keys, as explicit worker overrides (#1769 by @zack-dev-cm). A stale Compose PID from before a reboot no longer blocks startup when the process identity cannot be read (#1805).
+
+### Infrastructure
+
+- CI typechecks `src/hooks` (`npm run typecheck:hooks`) and runs `docs:check` (#1785 by @zack-dev-cm, #1800). The release gate forces the dead-letter capture failure with `AGENTMEMORY_RELEASE_GATE_FAIL_OBSERVE__` instead of the session cap (#1766).
+- The skills references are generated for MCP over HTTP routes, variables without the `AGENTMEMORY_` prefix and the `agentmemory --help` text, so `npm run skills:check` catches drift in them (#1845).
+- Website: shorter home page with an agent strip, a walkthrough of how a memory is stored and recalled, and install tabs (#1843).
+
+### Issues closed
+
+#1724, #1726, #1727, #1728, #1729, #1730, #1731, #1732, #1736, #1762, #1763, #1764, #1793, #1794, #1795, #1805, #1807, #1808, #1809, #1810, #1819, #1822, #1825, #1828, #1829, #1831, #1833. Partly addressed and still open: #1733 (#1747), #1735 (#1789, #1772), #1741 (#1788), #1815 (#1840), #1820 (#1836).
+
+## Windows 0.9.33 integration (in development)
+
+- Preserve captured observation receipts and existing graph results during supported transfers.
+- Reject exports that would omit deletion history while claiming a complete backup.
+- Refresh search indexes from committed records after a snapshot restore, including interrupted restores.
+
+### Upstream changes included in this source
+
+## [0.9.33] — 2026-11-09
+
+### Upgrade notes
+
+- agentmemory now pins iii 0.25.1 (engine, `iii-sdk` and `@iii-dev/helpers`) with state 0.22.22 and http 0.22.8. The first start after the upgrade installs them (#1634, #1694).
+- `GET /agentmemory/memories` and `GET /agentmemory/relations` without `limit` return 413 with a paging hint when the full list is larger than the transport limit, as `/semantic` and `/procedural` already did. Use `?limit=N` and `nextCursor`. The viewer and CLI already page (#1636).
+- Docker installs: the root and Coolify Compose files now forward `AGENTMEMORY_LLM_PROVIDER`. A provider key alone does not turn on LLM features; set `AGENTMEMORY_LLM_PROVIDER` to the provider whose key you configured. Docker installs that set only a key ran without LLM summaries since 0.9.32 (#1700).
+
+### Added
+
+- **State scopes above 64 MiB keep working.** Whole-scope reads page through `state::list_keys` instead of one frame, and mesh export pages when given `limit` or `cursor` (#1636). The transport cap is 64 MiB, up from 16 MiB (#1634).
+- `GET /agentmemory/sessions` filters by `startedAfter`, `startedBefore`, `endedAfter` and `endedBefore` (#1527 by @yxtay).
+- `AGENTMEMORY_SUMMARY_TIMEOUT_MS` sets the summary budget for large chunked sessions on slow or local LLMs (default 120 s) (#1689).
+- `memory_diagnose` and `memory_heal` have a `facets` category that finds and removes facets whose target was deleted (#1698).
+
+### Fixed
+
+- **Search:** saved memories are no longer capped at three per search (#1696). Evicted memories leave the search indexes (#1601 by @DimitriChrysafis). Boot detects historical gaps in a partially embedded vector index (#1687 by @mvanhorn). CLIP text queries use the CLIP text tower, so text-to-image search returns matching images (#1250 by @anhtahaylove).
+- **Hooks:** PreToolUse sends its context in the hook envelope, so the model sees it (#1693). Enrichment is scoped to the current project (#1220 by @devon3000). The Claude Code SessionEnd hook has time to finish (#1692). Captured text is redacted before it is cut to length, and compound secret key names are redacted (#1695, #1701). Cursor subagent stop type and summary fields are mapped (#1684 by @mothieras).
+- **Providers:** placeholder keys such as `sk-...` count as unset when agentmemory picks the LLM provider (#1588 by @dmazhukov). A success clears the circuit breaker failure count (#1350 by @redeye1011), and content-filter rejections no longer open the breaker (#1277 by @dKaulig).
+- The MCP shim waits 190 s for proxied calls instead of 15 s, past the server's 180 s limit, so long consolidate and reflect calls finish (#1691). `memory_action_create` records the creating agent (#1697).
+- Consolidation keeps provenance and version heads across retries, and saved pattern memories reach the procedural tier (#1545, #1690). Reflection bounds its evidence and insight responses and keeps other projects' crystals out of a scoped reflection (#1544).
+- `health` reports CPU relative to the machine's cores, not one core (#1286 by @DanielCarmingham).
+- `agentmemory demo` stops the Compose workers it started on Windows (#1688 by @Mike-Animal-Counseling). Generated Compose values keep newlines (#1708 by @zhichao-poper).
+- Fresh installs retry the iii engine download up to three times within two minutes on network errors, timeouts and HTTP 408, 429 and 5xx responses, and wait as long as `Retry-After` asks (#1719).
+- `agentmemory connect` honors `CLAUDE_CONFIG_DIR` for Claude Code detection, MCP configuration and hooks (#1703 by @mothieras).
+
+### Infrastructure
+
+- `@agentmemory/pi` 0.1.1 and `@agentmemory/fs-watcher` 0.2.0 (#1683). GitHub Actions bumps (#967, #1473). Config reference env count regenerated (#1705). The Windows release gate fails when its leftover-process query fails (#1711), and the CLIP tests check both towers (#1712). The release gate runs the packed package on Linux x64 and arm64, macOS arm64 and Intel, and Windows x64 and arm64 (#1716).
+
+## [0.9.32] — 2026-11-04
+
+### Upgrade notes
+
+- **Breaking: an API key alone no longer turns on an outside provider.** LLM summaries, compression, consolidation and reflection run only when `AGENTMEMORY_LLM_PROVIDER` names `anthropic`, `openai`, `gemini`, `openrouter` or `minimax` and that provider's key is set. `AGENTMEMORY_ALLOW_AGENT_SDK=true` stays the other route. Cloud embeddings run only when `EMBEDDING_PROVIDER` names the provider; `EMBEDDING_PROVIDER=local` stays on-device, and unset means BM25 and graph search only. If a key is present without a choice, boot, `doctor`, `status` and the viewer name the exact line to add (#1664).
+- `OPENAI_API_KEY_FOR_LLM` is removed. Set `AGENTMEMORY_LLM_PROVIDER` instead (#1664).
+- **Hooks send nothing to a remote `http://` server.** A non-loopback `AGENTMEMORY_URL` must use HTTPS; captures for a plain-HTTP remote server are dropped, not spooled. The secret is sent only to loopback or HTTPS addresses (#1664).
+- The PreCompact hook prints stored memory only with `AGENTMEMORY_INJECT_CONTEXT=true`, the same gate as SessionStart (#1664).
+- The Claude Code plugin asks for the server URL and secret through plugin settings. The secret is kept in the system credential store. The Devin plugin no longer forwards `AGENTMEMORY_SECRET` from the environment (#1664).
+
+### Added
+
+- **iii installs itself on Windows.** A fresh `agentmemory` on win32 downloads the pinned iii zip, checks its SHA-256 and extracts it with the system `tar.exe`, falling back to PowerShell `Expand-Archive` (#1670).
+- MCP tools carry `readOnlyHint` and `destructiveHint` annotations, and the plugin README states what the hooks record, where it is kept and how to delete it. Privacy policy: https://agent-memory.dev/privacy (#1664).
+- `memory_lesson_save` accepts `sourceIds` (#1661).
+- agentmemory is listed in the [OpenAI plugin directory](https://chatgpt.com/plugins/plugins_6ac50a1b89948191906ff15c72357972) for Codex (skills; pair with `agentmemory connect codex`), the Hermes plugin catalog and ClawHub. For Hermes and OpenClaw, install with `hermes plugins install agentmemory` or `openclaw plugins install clawhub:agentmemory`; the README and the Hermes and OpenClaw guides describe both routes beside `agentmemory connect`.
+- Each published release builds a `linux/amd64` and `linux/arm64` image and pushes it to Docker Hub as `ghumarerohit/agentmemory:<version>`; `latest` follows the highest stable version (#1677).
+- The MCP stdio shim records why it exits in `mcp-crash.log` in the data directory (owner-only, rotated at 1 MiB) and saves its fallback store before writing to stderr (#1662, #1674).
+
+### Fixed
+
+- **Worker Compose starts on native Windows.** Worker commands, the worker PATH and project ownership checks with `\\?\` and 8.3 paths are fixed; `agentmemory stop` waits long enough for every worker (#1641). The launcher retries a slow `iii --version` probe and never waits on a hidden install prompt (#1658). `doctor` does not prompt without a terminal or with `CI` set (#1671). `status` and `stop` output no longer include iii SDK debug lines (#1672).
+- **Boot no longer races the state worker.** agentmemory waits up to 120 s for the state worker to register before boot reads, and the keyword rebuild keeps retrying, so a slow start no longer leaves vector recovery paused or the keyword index empty until restart (#1627 by @cbsincool, #1626 by @Tyxiel, #1660).
+- A stale Worker Compose PID reused by an unrelated process after a reboot no longer causes a start crash loop (#1622 by @pei711).
+- The Docker image keeps the optional dependencies that local embeddings need (#1651 by @mothieras).
+- Slot tools are hidden and return 503 when `AGENTMEMORY_SLOTS` is off (#1659).
+- Search: CJK queries recall core observations again (#1553 by @akushonkamen); scoped smart-search fills short pages from a deeper window (#1669 by @dmazhukov); project-filtered recall excludes unscoped memories (#1647 by @reevesc88); search responses keep the original memory type (#1646 by @reevesc88).
+- An OpenAI reply cut off at `max_tokens` fails over instead of being stored as the result (#1495 by @Rex57).
+- Orphaned index generations are reclaimed (#1256 by @inix-x), and the MCP graph stats resource reads a bounded snapshot instead of listing the whole graph (#1260 by @inix-x).
+- Facet tags are removed when lessons are deleted or observations forgotten (#1642 by @xh123637). The session sweep skips rows without an id (#1645 by @dmazhukov). Hook truncation keeps surrogate pairs whole (#1598 by @dmazhukov).
+- Copilot CLI subagent reports are stored with their reply. The `subagentStop` hook reads Copilot's camelCase fields, so a report is no longer empty and a retry is no longer stored twice. The reply is redacted before it is cut to 4000 characters (#1599 by @dmazhukov).
+- The Hermes project git probe no longer inherits the worker's stdin, which could hang on Windows (#1663). The Cline CLI MCP configuration uses its native settings path (#1633).
+- A superseded memory gets a strictly later `updatedAt`, so mesh sync carries the change to peers (#1665 by @egantz).
+- pi includes recalled lessons in search and can read a full lesson by ID, scoped to its project (#1605 by @YeChenglin8888).
+- `npm run build` works under the Windows `cmd.exe` shell (#1362 by @mattamundson).
+- `.env.example` names the Agent SDK route and documents `MAX_OBS_PER_SESSION` as a hard per-session cap (#1675, from #1503 by @Rex57).
+- The Claude Code plugin passes its URL and secret settings to the MCP server as `CLAUDE_PLUGIN_OPTION_AGENTMEMORY_URL` and `CLAUDE_PLUGIN_OPTION_AGENTMEMORY_SECRET`, the names the plugin directory accepts. An empty URL setting no longer hides `AGENTMEMORY_URL` from the environment, and an empty secret setting still never sends `AGENTMEMORY_SECRET` from the environment.
+
+### Changed
+
+- The Claude Code plugin hooks run in exec form (`command` plus `args`), so the plugin path reaches Node as one argument with no shell quoting. The plugin and `connect claude-code --with-hooks` now need Claude Code 2.1.139 or later.
+
+### Known issues
+
+- On Windows, `agentmemory stop` takes about 60 s and each start opens empty console windows for the engine and workers. Both come from iii (iii-hq/iii#2430).
+
+## [0.9.31] — 2026-10-25
+### Upgrade notes
+
+- **The runtime moves to iii 0.25.0 and Worker Compose.** Stop the existing instance with its old CLI before upgrading, then restart with the same instance, port and data directory. File state, the daemon secret and Docker data volumes are preserved. The CLI no longer uses `AGENTMEMORY_USE_DOCKER`, `AGENTMEMORY_III_CONFIG` or custom `iii-config.yaml` files; Docker deployments use the shared deployment image. Follow the [upgrade guide](docs/upgrades/iii-0.25.md) for these installation changes.
+- **Viewer updates use authenticated SSE** on the REST port at `/agentmemory/viewer/events`; port 3112 is unused. `agentmemory console` now prints migration guidance and the viewer URL. The viewer remains on port 3113 by default. Status reports the configured engine pin as `service.enginePinnedVersion` instead of `engineVersion`.
+- **Narrative recall now returns structured JSON through MCP.** Read the `text` field for the narrative and the accompanying budget metadata for omitted or shortened results. See [recall guidance](docs/recall.md).
+- Full historical vector recovery requires `AGENTMEMORY_VECTOR_BACKFILL=all` on each start and processes at most `AGENTMEMORY_VECTOR_BACKFILL_MAX` missing records per start. Keyword search remains available while recovery is paused. See [vector recovery](https://github.com/rohitg00/agentmemory/blob/edc8b497cbe5ff33bb6d411af77f0ee90d243751/docs/reliability/source-and-vector-recovery.md) before rebuilding an old index.
+- Re-run `agentmemory connect pi --with-mcp` or `agentmemory connect omp --with-mcp` after upgrading to refresh their bundled paths and skills. Existing DSH hook-bridge installations migrate with `agentmemory connect dsh --with-hooks --force`; the connector backs up configuration and preserves unrelated entries.
+
+### Added
+
+- **Installable Pi package and native OMP integration.** Pi's `@agentmemory/pi` package contains the compiled extension and shared skills. Both connectors install project recall, capture, native memory tools and optional MCP, with bounded offline capture queues. The connector works before the separate Pi package's first npm publication.
+- **Native DSH capture** ships inside AgentMemory, with prompt, tool and assistant-reply capture, privacy filtering and offline recovery. No separate capture package is needed (#1609, including instruction-file setup by hejiawow).
+- **Cursor workspace resolution** maps lifecycle hooks to the correct project using validated paths and local session metadata, with detached stop/session-end delivery (#1112).
+- **Paged exports** support `collectionLimit`, `collectionOffset` and `collections` through REST and MCP. Partial exports cannot be imported with `strategy: "replace"`.
+- **Compression recovery** preserves searchable captures after optional model compression fails. `agentmemory compression` inspects failures and supports scoped retries; summary repair resumes after late capture and restart.
+
+### Fixed
+
+- Saved-memory recall preserves project and agent scope, supports memory-only retrieval and retains recovery references when a token budget omits content. Graph retrieval uses bounded shared reads and keeps each observation's best score; optional reranking uses the model's actual paired-query scores.
+- Vector recovery retains unfinished work across checkpoints, provider failures and restarts. Redis state mutations serialize per key within a worker, and deletion keeps graph and facet indexes consistent.
+- Imports validate collection shapes and row keys before a replace operation deletes stored data. The import observation ceiling no longer changes with the ordinary capture limit.
+- Hooks capture final assistant replies and distinguish separate subagent, task and notification events. Structured redaction preserves identifiers and retained custom-event content remains searchable.
+- MCP keeps routine logs off stdout and reports when a write only reached its local fallback store. The viewer loads actions beyond the first page.
+- **JSONL import keeps real session times and no longer duplicates on re-import.** `parseJsonlText` took `startedAt`/`endedAt` from the first and last line even when it was a timestampless metadata entry (`last-prompt`, `cost-state`), so the session got the import time. It now uses only entries that carry a timestamp. Observation ids are derived from the entry `uuid` (or session id and line position when absent) instead of a random id, so importing the same transcript again overwrites the same rows, and `observationCount` counts only rows that were new. Rows imported by earlier versions keep their random ids, so the first re-import after upgrading adds one last copy.
+- **Session summaries cover the whole session again** (#745). 0.9.30 completed a session on the first per-turn Stop and ignored every later end, so summaries and graph extraction stopped at turn 1. `mem::observe` now reopens a completed session when new observations arrive, the Stop hook sends `final: false` so the session stays open, and an idle finalizer completes it once nothing has happened for `AGENTMEMORY_FINALIZE_IDLE_MS` (default 2 minutes). SessionEnd, the CLI and the OpenCode plugin send `final: true` and complete at once; a request without the flag behaves as before. The sweep summarizes a session before marking it abandoned (#737).
+- **The Devin plugin captures sessions.** A plugin install loaded `hooks/hooks.json`, whose capitalized Claude Code matchers never match Devin's tool names and whose extra events Devin rejects, so capture never fired. `plugin/hooks.json` now carries the six Devin hooks with lowercase matchers, and Devin loads it first. Verified on Devin CLI 3000.11.3: one session recorded session start, prompt, tool use and session end.
+- **Summaries are incremental.** `mem::summarize` keeps a watermark (`coveredThrough`) and summarizes only the observations captured since the last run, merging them into the stored summary with one reduce call. A session end with nothing new costs no LLM call, and the reflect, graph and skill fan-out is skipped for it.
+
+### Changed
+
+- **Publishing verifies the exact gated tarballs.** The workflow checks SHA512 integrity and signed provenance against the source repository, workflow, ref and commit before accepting an existing version or completing publication. Conflicting artifacts fail instead of being skipped.
+- Shared agent skills now describe the current runtime, credential discovery, native integrations and capture limits. The README and translations link to current setup, storage and upgrade guidance.
+- The Devin plugin manifest adds a display name and logo, says it is for Devin CLI and Devin Desktop only, and runs `@agentmemory/mcp` at the release version instead of the latest one. `npm run docs:sync` moves that pin on each version bump.
+- `@agentmemory/mcp` pins the exact matching `@agentmemory/agentmemory` release instead of a `~` range, so an installed shim never resolves a newer runtime than the one it was published with.
+
 This file records public releases and unreleased source changes of **AgentMemory for Codex on Windows**.
 The upstream AgentMemory release history remains in the
 [upstream repository](https://github.com/rohitg00/agentmemory/blob/main/CHANGELOG.md).
+
+## 0.1.0-preview.20/r292 — source candidate (not published)
+
+This refresh requires its own exact source, build and qualification records. The fixed r291 checkpoint and older public releases remain separate; new Windows/native/operating results and exact-source CI are not asserted.
+
+- Keep the operating verifier's authentication ciphertext comparison, but report a fixed value-free error on mismatch. Synthetic success and refusal regressions check returned and stored evidence for authentication fingerprints. The frozen r291 candidate is preserved; this source change requires a newly bound candidate and does not establish new Windows, native or operating qualification.
+
+## 0.1.0-preview.20/r291 — candidate (not published)
+
+This is a proposed version. Public download assets and exact-source Windows CI remain unconfirmed; qualification requires its matching exact-candidate profile receipt. Historical preview.19/r269 remains unchanged.
+
+- Avoid rereading unchanged completed, stalled or failed native sources during rapid continuation batches; normal recovery wakes and changed source state remain eligible. Preserve a normal wake received during a fast in-flight batch, and classify discovery headers lazily instead of repeatedly preprocessing the unconsumed page. An explicitly cleared issue remains cleared in the fast-sweep signature. Synthetic regression does not establish the operating high-CPU cause or measured resource improvement.
+- Record the upstream build-win64-mxe MIT license merged on 2026-11-05 at commit `97ef28577491bcaac72bc7c35f6fb1f760607ff0`. The selected older source tree, native archive and partial reconstruction limits remain distinct; this is not retroactive proof of historical binary provenance.
+
+- Distinguish already-disposed, source-bound package completion records from active cleanup candidates. Preserve earlier uncertain attempts as separate history, require matching identities, strict field types and stable source bytes, and keep unknown or changed records on hold. Compare validated completion instants without treating trailing fractional zeros as a different time or rounding excess precision. This read-only classification never authorizes deletion or rewrites earlier failed records.
+- A fixed r289 local installation completed bounded source/search/automatic-Qwen-graph follow-up checks; separate read-only source inspection matched 22 completion records and seven historical uncertain attempts. These remain evidence for their recorded bytes and scopes, not verification of the proposed r291 payload. See the [checkpoint and current limits](docs/PREVIEW_20.md#local-r289-checkpoint-2026-11-05).
+
+- Add the explicitly selected `bounded-native-event-preview-v1` alternative for one ordinary final-assistant work event, independently bound to its native original, automatic canonical capture and compact keyword search. Preserve the existing complete-inventory and full qualification paths; shipped scope states that the whole conversation was not verified. Synthetic regressions do not qualify a candidate or publish assets. Require strict UTF-8 input, pinned native turn times, permitted evidence fields and valid stdout/stderr SHA-256 values. The full verifier code comparison normalizes only Git CRLF-to-LF line endings; it does not skip qualification checks.
+
+- Validate the selected Node executable before a managed update and retain its read handle during installation; update the recorded Node path and validated version together instead of preserving stale predecessor metadata. Fresh preparation and activation share the same version checks. This does not establish operating cutover validation for the candidate.
+- Allow managed cutover when an owned Ready watchdog has not produced state, using the existing exclusive watcher lock and task/state rechecks. Keep the watchdog stopped across backup/replacement and pre-start rollback until controlled task restart, and omit only the two root startup/watchdog mutex files from cold data copies while retaining state; bind readiness to the expected installation and actual post-replacement process identities. Preserve held locks, changing state, foreign ownership and normal authenticated active-watchdog stop. This fixes a reproduced isolated managed-update refusal; final candidate/runtime acceptance remains separate.
+- Verify legacy installations without a recorded owner SID through both existing owned task registrations, root and nonce before normal stop; preserve failed-update resumption and foreign-owner rejection. Validate the complete cold recovery directory and predecessor identity before ZIP compaction removes that directory. These source regressions do not establish an operating update result.
+- Optionally constrain managed-update retirement with PowerShell `-RetirementScopePath`: exact installation-bound paths narrow the existing automatic runtime/backup and private payload batches. An unlisted candidate holds its whole batch before recycling or pending disposal; the two batches are separate, acceptance history and generated temporary-file/cold-compaction lifecycles remain explicit. Existing eligibility and recovery protections remain. See the installation guide for the JSON and limits.
+- Classify explicitly registered, descriptor-bound source-only preservation separately from legacy cold recovery sets, retaining all unknown/current/predecessor/cold protections. No operating preservation registration, relocation or cleanup is performed by this source change.
+- Allow authenticated exact-ID read-only source inspection through the existing compressed reader and canonical correspondence checks, with index/session rebinding fences and a path-free response. Initialization/capture remain separate; no operating source, DB or service is changed.
+
+- Add strict `metadataOnly: true` source/cursor reconciliation with mode-specific preview and conditional apply. Observation, visibility, graph and activity state remain protected; session/flush/audit writes are not one atomic transaction, and an uncertain outcome must not trigger automatic retry or rollback.
+- Retain a flushed session-local metadata intent until source verification and audit completion, so a replacement worker also holds an interrupted reconciliation. Same-session metadata operations stay exclusive through audit and final clearing, without blocking ordinary activity while awaiting audit. Exact authenticated source lookup exposes an opaque pending review version; deliberate review reuses the existing initializer and full correspondence checks. This is not a new database, power-loss guarantee or automatic recovery of unknown results.
+- Route same-Zstandard moves into the indexed archive through that strict correspondence-only path instead of rejecting the changed physical path or using broad capture initialization. Preserve observations, deletion state, activity and graph progress; mismatched content, cursors, ownership or a changing index remain blocked. Post-write verification uncertainty retains the managed worker's existing write-recovery fence. This is not a persistent retry journal across restarts, and source regressions do not establish acceptance of a newly built candidate.
+- Version metadata audit digests as `canonical-json-v1`, independent of object-key order while preserving JSON array order and value differences. Existing source hashes and preview versions retain their separate contracts.
+- Distinguish modern `schema_version` cold snapshots from legacy `schema` descriptors through explicit types, owner/root and complete-inventory checks. Ambiguous or unknown entries keep retention incomplete and protect all retirement candidates.
+- Return `starting` / HTTP 503 while a configured shutdown-status callback is not initialized. Real running, stopping, failed and dependency health retain their existing policies; no universal startup-time guarantee is added.
+- Add test-only cumulative native RPC and scoped state-read boundaries, including prelude capture. Synthetic injection is not physical isolation or durable once-only proof; post-response row checks do not bound wire reads, worker/scheduler Qwen calls or remote completion. The two new regressions are registered in the mandatory packaging suite; registration alone is not a final-candidate test result.
+
+- Add an explicit opt-in bounded operating-preview packaging profile and deliver the same scope record in ZIP, TGZ and sidecar. The default full qualification remains separate. No newly qualified public candidate has been produced. An earlier targeted conversation check stopped before its text-filter step and second target; that failure remains historical evidence.
+- Record the fixed private r288 operating update and automatic four-session metadata relocation with 85 observations preserved, plus actual seven-stage native/Qwen E2E and its confirmed process receipt. The synthetic sample was collected and extracted before verifier capture/drain calls. Windows4 remain not run and the actual full distribution verifier rejected the missing Windows evidence. This local checkpoint does not qualify different future public bytes; see [its exact identity and limits](docs/PREVIEW_20.md#local-r288-checkpoint-2026-11-05).
+
+See [unreleased source maintenance contracts](packaging/windows-codex/README.md#unreleased-source-maintenance-contracts) for usage and failure boundaries.
 
 ## 0.1.0-preview.18
 

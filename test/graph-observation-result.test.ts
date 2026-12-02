@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 import type { CompressedObservation, Session } from "../src/types.js";
@@ -7,7 +8,7 @@ import type { ProviderRuntimeInfo } from "../src/types.js";
 import { sessionLifecycleLockKey } from "../src/functions/session-lifecycle.js";
 import { keyedLockBusy } from "../src/state/keyed-mutex.js";
 import { resumeGraphWritePlan } from "../src/state/graph-write-plan.js";
-import { graphObservationDigest, readGraphCompletionContext } from "../src/functions/graph-observation-result.js";
+import { graphObservationDigest, graphObservationComplete, validateGraphObservationResult, readGraphCompletionContext } from "../src/functions/graph-observation-result.js";
 import { registerGraphFunction } from "../src/functions/graph.js";
 import { registerSemanticGraphBacklogFunction, selectSemanticGraphBatch, semanticGraphCursorsAtEnd, startSemanticGraphBacklogScheduler } from "../src/functions/semantic-graph-backlog.js";
 
@@ -267,4 +268,30 @@ describe("isolated Qwen host lifecycle through real graph backlog and extraction
       expect(await f.kv.list(KV.observations("s"))).toEqual([original]);
     } finally { await scheduler.stop(); vi.useRealTimers(); }
   });
+});
+
+it("binds fresh completions to the official UTF-8 Codex key after the provider returns", async () => {
+  const f = await fixture();
+  const source = (key: string) => ({ version: 1 as const, key, kind: "user" as const, ordinal: 1, nativeMessageId: null, timestamp: f.row.timestamp, byteOffset: 0, textDigest: "a".repeat(64) });
+  const official = { ...f.row, codexSource: source("원문 😀") };
+  await f.kv.set(KV.observations("s"), f.row.id, official);
+  const caller = [{ ...official, codexSource: source("caller cannot supply the key") }];
+  expect(await f.extract(caller)).toMatchObject({ processingCompleted: true });
+  const context = (await readGraphCompletionContext(f.kv as never, session))!;
+  const row = context.results.get(f.row.id)!;
+  expect(row.sourceKeyDigest).toBe(createHash("sha256").update(official.codexSource.key, "utf8").digest("hex"));
+  expect(row.inputDigest).toBe(graphObservationDigest(official));
+  const changed = { ...official, codexSource: source("다른 원문") };
+  expect(graphObservationComplete(session, changed, context)).toBe(false);
+  const { sourceKeyDigest: _digest, ...legacy } = row;
+  expect(graphObservationComplete(session, official, { ...context, results: new Map([[legacy.id, legacy]]) })).toBe(true);
+  expect(legacy).not.toHaveProperty("sourceKeyDigest");
+  expect(() => validateGraphObservationResult({ ...row, sourceKeyDigest: "not a digest" }, session)).toThrow();
+  await f.kv.set(KV.observations("s"), f.row.id, changed);
+  f.provider.compress.mockImplementationOnce(async () => {
+    await f.kv.set(KV.observations("s"), f.row.id, { ...changed, codexSource: source("same text but replaced while running") });
+    return "<entities></entities><relationships></relationships>";
+  });
+  expect(await f.extract(caller)).toMatchObject({ success: false, error: "Graph input changed during extraction" });
+  expect(await f.kv.get(KV.graphObservationResults("s"), f.row.id)).toEqual(row);
 });

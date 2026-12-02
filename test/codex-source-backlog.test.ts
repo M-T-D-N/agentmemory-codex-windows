@@ -4,6 +4,7 @@ import { mockKV, mockSdk } from "./helpers/mocks.js";
 import { registerCodexSourceBacklog, startCodexSourceScheduler, codexDiscoveryFailureReason } from "../src/functions/codex-source-backlog.js";
 import * as qwenLifecycle from "../src/providers/local-qwen-lifecycle.js";
 import { KV } from "../src/state/schema.js";
+import { CodexCursorValidationError } from "../src/replay/codex-window.js";
 import { CodexReadBudget, CodexReadBudgetError } from "../src/replay/codex-read-budget.js";
 import type { Session } from "../src/types.js";
 import { changeArchiveState } from "../src/functions/archive.js";
@@ -16,6 +17,135 @@ const drain = (overrides: object = {}) => ({ unknown: 0, captureUnknown: 0, requ
 afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("bounded native source backlog", () => {
+  it("does not reread a recovered source after its prior issue is cleared during fast continuations", async () => {
+    vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", "C:/synthetic");
+    const sdk = mockSdk(), kv = mockKV(), calls: string[] = [];
+    await kv.set(KV.sessions, "busy", session("busy"));
+    await kv.set(KV.sessions, "recovered", { ...session("recovered"), codexNativeCapture: {
+      ...session("recovered").codexNativeCapture, status: "unknown", issue: "native_source_missing",
+    } });
+    registerCodexSourceBacklog(sdk as never, kv as never, () => "mine");
+    sdk.registerFunction("mem::codex-source-discover", async () => ({ cycleComplete: true }));
+    sdk.registerFunction("mem::codex-source-capture", async input => {
+      const id = (input as { sessionId: string }).sessionId; calls.push(id);
+      const row = (await kv.get<Session>(KV.sessions, id))!;
+      const offset = id === "busy" ? row.codexNativeCapture!.cursor!.byteOffset + 1 : 100;
+      const status = id === "busy" ? "pending" : "caught_up";
+      await kv.set(KV.sessions, id, { ...row, codexNativeCapture: { ...row.codexNativeCapture!, status,
+        issue: undefined, cursor: { ...row.codexNativeCapture!.cursor!, byteOffset: offset } } });
+      return { status, inserted: 0, bytesReadThrough: offset, snapshotBytes: id === "busy" ? 1000 : 100 };
+    });
+    for (let i = 0; i < 5; i++) await sdk.trigger("mem::codex-source-drain", i ? { continueCapture: true } : {});
+    expect((await kv.get<Session>(KV.sessions, "recovered"))!.codexNativeCapture!.issue).toBeUndefined();
+    expect(calls.filter(id => id === "busy")).toHaveLength(20);
+    expect(calls.filter(id => id === "recovered")).toHaveLength(1);
+    await sdk.trigger("mem::codex-source-drain", {});
+    expect(calls.filter(id => id === "recovered")).toHaveLength(2);
+  });
+  it("does not reread settled peers during fast continuations and checks them on normal polls", async () => {
+    vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", "C:/synthetic");
+    const sdk = mockSdk(), kv = mockKV(), calls: string[] = [];
+    await kv.set(KV.sessions, "backlog", session("backlog"));
+    await kv.set(KV.sessions, "settled", { ...session("settled"), codexNativeCapture: {
+      ...session("settled").codexNativeCapture, status: "caught_up", cursor: { byteOffset: 100 },
+    } });
+    registerCodexSourceBacklog(sdk as never, kv as never, () => "mine");
+    sdk.registerFunction("mem::codex-source-discover", async () => ({ cycleComplete: true }));
+    sdk.registerFunction("mem::codex-source-capture", async input => {
+      const id = (input as { sessionId: string }).sessionId; calls.push(id);
+      const row = (await kv.get<Session>(KV.sessions, id))!;
+      const offset = id === "backlog" ? Math.min(row.codexNativeCapture!.cursor!.byteOffset + 100, 8000) : 100;
+      const status = offset < 8000 && id === "backlog" ? "pending" : "caught_up";
+      await kv.set(KV.sessions, id, { ...row, codexNativeCapture: { ...row.codexNativeCapture!, status,
+        cursor: { ...row.codexNativeCapture!.cursor!, byteOffset: offset }, checkedAt: new Date().toISOString() } });
+      return { status, inserted: 0, bytesReadThrough: offset, snapshotBytes: id === "backlog" ? 8000 : 100 };
+    });
+    let last;
+    for (let i = 0; i < 20; i++) last = await sdk.trigger("mem::codex-source-drain", i ? { continueCapture: true } : {});
+    expect(last).toMatchObject({ moreCaptureWork: false });
+    expect(calls.filter(id => id === "backlog")).toHaveLength(80);
+    expect(calls.filter(id => id === "settled")).toHaveLength(1);
+    await sdk.trigger("mem::codex-source-drain", {});
+    expect(calls.filter(id => id === "settled")).toHaveLength(2);
+  });
+  it("does not recapture a settled session while only discovery needs continuation", async () => {
+    vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", "C:/synthetic");
+    const sdk = mockSdk(), kv = mockKV(); let rounds = 0;
+    await kv.set(KV.sessions, "settled", session("settled"));
+    registerCodexSourceBacklog(sdk as never, kv as never, () => "mine");
+    sdk.registerFunction("mem::codex-source-discover", async () => ({ cycleComplete: ++rounds === 3 }));
+    const capture = vi.fn(async () => {
+      const row = (await kv.get<Session>(KV.sessions, "settled"))!;
+      await kv.set(KV.sessions, row.id, { ...row, codexNativeCapture: { ...row.codexNativeCapture!, status: "caught_up",
+        cursor: { ...row.codexNativeCapture!.cursor!, byteOffset: 100 } } });
+      return { status: "caught_up", inserted: 0, bytesReadThrough: 100, snapshotBytes: 100 };
+    });
+    sdk.registerFunction("mem::codex-source-capture", capture);
+    for (let i = 0; i < 3; i++) expect(await sdk.trigger("mem::codex-source-drain", i ? { continueCapture: true } : {}))
+      .toMatchObject({ moreCaptureWork: i !== 2 });
+    expect(capture).toHaveBeenCalledTimes(1);
+  });
+  it.each(["pending", "unknown"])("keeps a %s source without progress off fast retries but preserves normal recovery", async heldStatus => {
+    vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", "C:/synthetic");
+    const sdk = mockSdk(), kv = mockKV(), calls: string[] = [];
+    for (const id of ["busy", "held"]) await kv.set(KV.sessions, id, session(id));
+    registerCodexSourceBacklog(sdk as never, kv as never, () => "mine");
+    sdk.registerFunction("mem::codex-source-discover", async () => ({ cycleComplete: true }));
+    sdk.registerFunction("mem::codex-source-capture", async input => {
+      const id = (input as { sessionId: string }).sessionId; calls.push(id);
+      const row = (await kv.get<Session>(KV.sessions, id))!;
+      const offset = id === "busy" ? row.codexNativeCapture!.cursor!.byteOffset + 1 : 0;
+      const status = id === "busy" ? "pending" : heldStatus;
+      await kv.set(KV.sessions, id, { ...row, codexNativeCapture: { ...row.codexNativeCapture!,
+        status: status as "pending" | "unknown", cursor: { byteOffset: offset } } });
+      return { status, inserted: 0, bytesReadThrough: offset, snapshotBytes: 1000 };
+    });
+    for (let i = 0; i < 5; i++) await sdk.trigger("mem::codex-source-drain", i ? { continueCapture: true } : {});
+    expect(calls.filter(id => id === "busy")).toHaveLength(20);
+    expect(calls.filter(id => id === "held")).toHaveLength(1);
+    expect((await kv.get<Session>(KV.sessions, "held"))!.codexNativeCapture!.status).toBe(heldStatus);
+    await sdk.trigger("mem::codex-source-drain", {});
+    expect(calls.filter(id => id === "held")).toHaveLength(2);
+  });
+  it("rechecks a changed canonical source during fast continuation", async () => {
+    vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", "C:/synthetic");
+    const sdk = mockSdk(), kv = mockKV(); await kv.set(KV.sessions, "source", session("source"));
+    registerCodexSourceBacklog(sdk as never, kv as never, () => "mine");
+    sdk.registerFunction("mem::codex-source-discover", async () => ({ cycleComplete: true }));
+    const capture = vi.fn(async () => {
+      const row = (await kv.get<Session>(KV.sessions, "source"))!;
+      await kv.set(KV.sessions, row.id, { ...row, codexNativeCapture: { ...row.codexNativeCapture!,
+        status: "caught_up", cursor: { byteOffset: 100, fileIdentity: row.codexNativeCapture!.cursor!.fileIdentity } } });
+      return { status: "caught_up", inserted: 0, bytesReadThrough: 100, snapshotBytes: 100 };
+    });
+    sdk.registerFunction("mem::codex-source-capture", capture);
+    await sdk.trigger("mem::codex-source-drain", {});
+    await sdk.trigger("mem::codex-source-drain", { continueCapture: true });
+    expect(capture).toHaveBeenCalledTimes(1);
+    const row = (await kv.get<Session>(KV.sessions, "source"))!;
+    await kv.set(KV.sessions, row.id, { ...row, project: "changed-project", codexNativeCapture: {
+      ...row.codexNativeCapture!, cursor: { byteOffset: 100, fileIdentity: "replacement" } } });
+    await sdk.trigger("mem::codex-source-drain", { continueCapture: true });
+    expect(capture).toHaveBeenCalledTimes(2);
+  });
+  it("preserves a normal poll arriving during an in-flight fast drain without competing work", async () => {
+    vi.useFakeTimers(); let finish!: (value: unknown) => void;
+    const held = new Promise(resolve => { finish = resolve; });
+    const sdk = { trigger: vi.fn().mockResolvedValueOnce(drain({ moreCaptureWork: true }))
+      .mockReturnValueOnce(held).mockResolvedValue(drain()) };
+    const scheduler = startCodexSourceScheduler(sdk as never);
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sdk.trigger).toHaveBeenCalledTimes(2);
+      expect(sdk.trigger.mock.calls[1]![0]).toMatchObject({ payload: { continueCapture: true } });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sdk.trigger).toHaveBeenCalledTimes(2);
+      finish(drain({ moreCaptureWork: true })); await vi.advanceTimersByTimeAsync(1);
+      expect(sdk.trigger).toHaveBeenCalledTimes(3);
+      expect(sdk.trigger.mock.calls[2]![0]).toMatchObject({ payload: {} });
+      expect(sdk.trigger.mock.calls[2]![0].payload.continueCapture).toBeUndefined();
+    } finally { finish(drain()); await scheduler.stop(); }
+  });
   it("reports a fresh canonical read deadline without inventing an additional RPC failure", async () => {
     vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", "C:/native");
     const sdk = mockSdk(), kv = mockKV(); await kv.set(KV.sessions, "s", session("s"));
@@ -56,6 +186,35 @@ describe("bounded native source backlog", () => {
     } finally { finish(); await scheduler.stop(); }
   });
 
+  it("classifies only typed allowlisted cursor reasons and filesystem absence without leaking values", async () => {
+    vi.useFakeTimers();
+    const keys = ["version", "hold_mode", "file_identity", "source_identity", "byte_offset", "ordinal", "anchor", "parser"] as const;
+    const typed = keys.map(reason => new CodexCursorValidationError({ reason, expectedDigest: "private/expected", observedDigest: "private/observed", snapshotBytes: 0 }));
+    const invalid = ["private_source_secret", "__proto__", "constructor", null, 1, ["file_identity"], undefined].map(reason =>
+      new CodexCursorValidationError({ reason } as never));
+    invalid.push(new CodexCursorValidationError(null as never));
+    const forged = Object.assign(Error("Codex source cursor is invalid, replaced or truncated; reconciliation is required"),
+      { name: "CodexCursorValidationError", diagnostic: { reason: "file_identity" }, privatePath: "private/forged" });
+    const missing = Object.assign(Error("private/missing secret text"), { code: "ENOENT", path: "private/missing" });
+    const unknown = [forged, Error("private/unknown secret text"), { code: ["ENOENT"], path: "private/coercion" }, null];
+    const reasons = [...typed, missing, ...invalid, ...unknown].map(codexDiscoveryFailureReason);
+    expect(reasons).toEqual([...keys.map(reason => `native_source_cursor_invalid_${reason}`), "native_source_missing",
+      ...[...invalid, ...unknown].map(() => "native_source_discovery_failed")]);
+    const sdk = { trigger: vi.fn().mockResolvedValue(drain({ discovery: { unknown: reasons.length, reconcileRequired: 0,
+      cycleComplete: true, failures: reasons.map((error, i) => ({ sessionId: `safe-${i}`, error })) } })) };
+    const scheduler = startCodexSourceScheduler(sdk as never);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const report = scheduler.status({ limit: 100 });
+      expect(report.pipeline.discoveryRecords.map(row => row.reason).sort()).toEqual([...reasons].sort());
+      expect(report.pipeline.discoveryDetailsComplete).toBe(false);
+      expect(JSON.stringify(report)).not.toMatch(/private|expectedDigest|observedDigest|diagnostic|secret/);
+      sdk.trigger.mockResolvedValue(drain({ discovery: { unknown: keys.length + 1, reconcileRequired: 0, cycleComplete: true,
+        failures: reasons.slice(0, keys.length + 1).map((error, i) => ({ sessionId: `safe-${i}`, error })) } }));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(scheduler.status().pipeline.discoveryDetailsComplete).toBe(true);
+    } finally { await scheduler.stop(); }
+  });
   it("keeps exact safe discovery causes through scheduler reporting without leaking raw errors", async () => {
     vi.useFakeTimers();
     const failures = [
@@ -197,6 +356,49 @@ describe("bounded native source backlog", () => {
     await sdk.trigger("mem::codex-source-drain", {});
     expect(calls.filter(id => id.startsWith("s"))).toEqual(["s000", "s001", "s002", "s003"]);
   });
+  it("reports pending metadata reconciliation before capture or archived-source retirement", async () => {
+    vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", "C:/synthetic");
+    const sdk = mockSdk(), kv = mockKV();
+    for (const [id, status] of [["live", "caught_up"], ["archived", "unknown"]]) {
+      const row = session(id);
+      await kv.set(KV.sessions, id, { ...row, codexNativeCapture: {
+        ...row.codexNativeCapture, status, issue: status === "unknown" ? "native_source_missing" : undefined,
+        metadataIntent: { version: "pending-synthetic" },
+      } });
+    }
+    const target = { target: { kind: "session" as const, id: "archived" }, project: "p", action: "archive" as const };
+    const preview = await changeArchiveState(kv as never, target);
+    await changeArchiveState(kv as never, { ...target, dryRun: false, expectedRevision: preview.expectedRevision,
+      expectedDigest: preview.expectedDigest, reason: "Synthetic archive" });
+    registerCodexSourceBacklog(sdk as never, kv as never, () => "mine");
+    sdk.registerFunction("mem::codex-source-discover", async () => ({ cycleComplete: true, readySessionIds: ["live", "archived"] }));
+    const capture = vi.fn();
+    sdk.registerFunction("mem::codex-source-capture", capture);
+    expect(await sdk.trigger("mem::codex-source-drain", {})).toMatchObject({
+      initializedSessions: 2, requiresReconciliation: 2, captureUnknown: 0, sourceUnavailable: 0, archivedSourceUnavailable: 0, scannedSessions: 0,
+    });
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it("preserves an earlier fast drain when a later prompt is submitted", async () => {
+    vi.useFakeTimers();
+    const sdk = { trigger: vi.fn().mockResolvedValueOnce(drain({ moreCaptureWork: true }))
+      .mockResolvedValue(drain({ captureCycleComplete: true })) };
+    const scheduler = startCodexSourceScheduler(sdk as never);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(scheduler.requestPromptCapture({ project: "p", sessionId: "s", promptTurnId: "turn" })).toBe(true);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sdk.trigger).toHaveBeenCalledWith({ function_id: "mem::codex-source-drain", payload: { continueCapture: true } });
+      expect(scheduler.status().pendingPromptCaptures).toBe(1);
+      sdk.trigger.mockResolvedValueOnce({ promptCaptured: true, status: "caught_up" });
+      await vi.advanceTimersByTimeAsync(150);
+      expect(sdk.trigger).toHaveBeenCalledWith({ function_id: "mem::codex-source-capture",
+        payload: { project: "p", sessionId: "s", promptTurnId: "turn" } });
+      expect(scheduler.status().pendingPromptCaptures).toBe(0);
+    } finally { await scheduler.stop(); }
+  });
+
   it("retires only explicitly archived absent sources and re-enables checks on restore", async () => {
     vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", "C:/native");
     const sdk = mockSdk(), kv = mockKV(), calls: string[] = [];

@@ -209,6 +209,22 @@ function jsonDocuments(bytes) {
   assert(start<0,'Truncated action output');
   return documents;
 }
+export function windowsRuntimeRoles(paths) {
+  const inventory = new Set(Array.from(paths, path => path.replaceAll('\\', '/').toLowerCase()));
+  const parts = ['bin/iii-state.exe', 'bin/iii-http.exe', 'bin/agentmemory-native-worker.exe'];
+  const count = parts.filter(path => inventory.has(path)).length;
+  assert(count === 0 || count === parts.length, 'Incomplete managed native worker inventory');
+  return count ? ['daemon', 'engine', 'worker', 'state_worker', 'http_worker'] : ['daemon', 'engine', 'worker'];
+}
+
+export function verifyNativeWorkerIdentity(role, process, daemon, root) {
+  if (role !== 'state_worker' && role !== 'http_worker') return;
+  const binary = role === 'state_worker' ? 'iii-state.exe' : 'iii-http.exe';
+  assert(process.parent_pid === daemon?.pid && Number.isSafeInteger(process.parent_pid) && process.parent_pid > 0,
+    'Native worker has a different daemon parent');
+  assert.equal(windowsPath(process.executable_path), windowsPath(win32.join(root, 'bin', binary)), 'Native worker image mismatch');
+}
+
 async function windowsScenarioContract(result, qualification, {manifestBytes, releaseRoot, load}, selected = windowsPhases) {
   const manifest=JSON.parse(manifestBytes.toString('utf8').replace(/^\uFEFF/,''));
   assert.equal(result.schema_version,2,'Windows evidence schema 2 required');
@@ -306,11 +322,29 @@ async function windowsScenarioContract(result, qualification, {manifestBytes, re
       assert(typeof runtime.run_id==='string' && runtime.run_id,'Missing runtime run identity');
       const updated=evidenceTime(runtime.updated_at_utc);
       assert(updated<=at && (runtimeSince===undefined || updated>=runtimeSince),'Runtime observation predates the action or its state');
-      if(runtimeStatus==='active') for(const role of ['daemon','worker','engine']) {
-        assert(Number.isSafeInteger(runtime[role]?.pid) && runtime[role].pid>0,'Missing runtime process identity');
-        const created=evidenceTime(runtime[role].creation_date);
-        assert(runtimeSince===undefined || created>=runtimeSince,'Runtime process predates the action');
-        assert(created<=updated,'Runtime process creation postdates its state update');
+      if(runtimeStatus==='active') {
+        const candidateRoles = windowsRuntimeRoles(manifest.immutable_files.map(file=>file.path));
+        let roles = candidateRoles;
+        if (installed.release_manifest_sha256.toLowerCase() !== result.manifest_sha256) {
+          roles = windowsRuntimeRoles(Object.keys(installed.source_hashes));
+          if (target.predecessor_release_root || x.predecessor_manifest || candidateRoles.includes('state_worker') || roles.includes('state_worker')) {
+            assert.equal(target.predecessor_manifest_sha256, installed.release_manifest_sha256.toLowerCase(), 'Unknown predecessor installation');
+            const prior = x.predecessor_manifest ? await raw(x.predecessor_manifest) : await load(win32.join(target.predecessor_release_root,'release-manifest.json'));
+            assert.equal(hash(prior), target.predecessor_manifest_sha256, 'Predecessor inventory changed');
+            assert.deepEqual(roles, windowsRuntimeRoles(JSON.parse(decodeUtf8(prior)).immutable_files.map(file=>file.path)), 'Predecessor role inventory differs');
+          }
+        }
+        assert(roles.includes('state_worker') || (runtime.state_worker == null && runtime.http_worker == null), 'Unexpected native worker record on legacy runtime');
+        const pids = new Set();
+        for (const role of roles) {
+          const process = runtime[role];
+          assert(Number.isSafeInteger(process?.pid) && process.pid > 0 && !pids.has(process.pid), 'Missing or repeated runtime process identity');
+          pids.add(process.pid);
+          verifyNativeWorkerIdentity(role, process, runtime.daemon, target.root);
+          const created=evidenceTime(process.creation_date);
+          assert(runtimeSince===undefined || created>=runtimeSince,'Runtime process predates the action');
+          assert(created<=updated,'Runtime process creation postdates its state update');
+        }
       }
       else assert(['authenticated_external_stop','codex_desktop_window_absent'].includes(runtime.terminal_reason),'Missing clean stop result');
     }

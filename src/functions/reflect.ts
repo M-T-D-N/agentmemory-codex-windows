@@ -1,5 +1,10 @@
+import { createGraphIndexReader } from "../state/graph-retrieval-index.js";
+import { lookupObservationSession } from "../state/obs-index.js";
 import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
+import { collectAll, compareInsertionOrder, insertionOrderKey } from "../state/kv.js";
+import { readArchiveVisibility } from "./archive.js";
+import { openArchiveRead } from "./archive-keyed-read.js";
 import { KV, fingerprintId } from "../state/schema.js";
 import type {
   Insight,
@@ -9,11 +14,68 @@ import type {
   Lesson,
   Crystal,
   MemoryProvider,
+  CompressedObservation,
+  Memory,
+  Session,
+  ReflectedCluster,
 } from "../types.js";
 import { isNoopProvider } from "../providers/capabilities.js";
-import { recordAudit, safeAudit } from "./audit.js";
+import { auditQueryDetails, recordAudit, safeAudit } from "./audit.js";
 import { REFLECT_SYSTEM, buildReflectPrompt } from "../prompts/reflect.js";
 import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
+import { withKeyedLock } from "../state/keyed-mutex.js";
+import { checkPayloadFrameSize, payloadByteLength } from "../state/frame-guard.js";
+
+export const INSIGHT_MAX_RESULTS = 500;
+export const INSIGHT_MAX_SOURCES = 20;
+export const REFLECT_MAX_RECORD_BYTES = 4 * 1024;
+export const REFLECT_MAX_TYPE_BYTES = 16 * 1024;
+export const REFLECT_MAX_CONCEPTS = 32;
+export const REFLECT_MAX_CONCEPT_BYTES = 128;
+export const REFLECT_MAX_RESPONSE_BYTES = 64 * 1024;
+// With skipUnchanged, reflect looks past maxClusters for clusters that changed,
+// and maxClusters bounds the LLM calls instead.
+export const REFLECT_MAX_CANDIDATE_CLUSTERS = 50;
+// An unchanged cluster is reflected again before the weekly insight decay
+// starts, so the insights it supports are still reinforced.
+export const REFLECT_RECHECK_MS = 6 * 24 * 60 * 60 * 1000;
+// Least time that must be left, beyond the slowest call so far in the run,
+// before reflect starts another LLM call under a budget.
+export const REFLECT_CALL_MARGIN_MS = 30_000;
+// A call started within the budget may run this long past it. It covers the
+// 170 s cap on OpenAI-compatible, OpenRouter and MiniMax requests, so their
+// answers are never discarded. Callers wait the budget plus this grace.
+export const REFLECT_CALL_GRACE_MS = 180_000;
+
+function positiveLimit(value: unknown, fallback: number, maximum: number): number | null {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) return null;
+  return Math.min(value, maximum);
+}
+
+function validConfidence(value: unknown): boolean {
+  return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1);
+}
+
+function invalidOption(error: string): { success: false; invalid: true; error: string } {
+  return { success: false, invalid: true, error };
+}
+
+function selectEvidence<T extends { id: string }>(items: T[], record: (item: T) => unknown): T[] {
+  const selected: T[] = [];
+  const seen = new Set<string>();
+  let bytes = 0;
+  for (const item of items) {
+    if (selected.length >= INSIGHT_MAX_SOURCES) break;
+    if (seen.has(item.id)) continue;
+    const size = payloadByteLength([item.id, record(item)]);
+    if (size > REFLECT_MAX_RECORD_BYTES || bytes + size > REFLECT_MAX_TYPE_BYTES) continue;
+    selected.push(item);
+    seen.add(item.id);
+    bytes += size;
+  }
+  return selected;
+}
 
 interface ConceptCluster {
   concepts: string[];
@@ -25,6 +87,122 @@ interface ConceptCluster {
   crystalIds: string[];
 }
 
+function parseInsight(attributes: string, content: string, cluster: ConceptCluster) {
+  const attributePattern = /(?:^|\s)(confidence|title|sources)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  if (attributes.replace(attributePattern, "").trim()) return null;
+  const values = new Map<string, string>();
+  for (const match of attributes.matchAll(attributePattern)) {
+    if (values.has(match[1])) return null;
+    values.set(match[1], match[2] ?? match[3]);
+  }
+  const confidenceText = values.get("confidence")?.trim();
+  const confidence = Number(confidenceText);
+  let title = values.get("title")?.trim();
+  content = content.trim();
+  if (!confidenceText || !Number.isFinite(confidence) || confidence < 0 || confidence > 1 || !title || !content || /<\/?insight\b/.test(content)) return null;
+
+  title = decodeXmlText(title);
+  content = decodeXmlText(content);
+  if (Buffer.byteLength(title, "utf8") > 256 || Buffer.byteLength(content, "utf8") > REFLECT_MAX_RECORD_BYTES) return null;
+
+  const sourceMemoryIds = new Set<string>();
+  const sourceLessonIds = new Set<string>();
+  const sourceCrystalIds = new Set<string>();
+  for (const label of new Set((values.get("sources") ?? "").split(/[\s,]+/).filter(Boolean))) {
+    const match = /^([FLC])([1-9]\d*)$/.exec(label);
+    if (!match) return null;
+    const index = Number(match[2]) - 1;
+    const [ids, selected] = match[1] === "F" ? [cluster.factIds, sourceMemoryIds]
+      : match[1] === "L" ? [cluster.lessonIds, sourceLessonIds]
+      : [cluster.crystalIds, sourceCrystalIds];
+    const id = ids[index];
+    if (typeof id !== "string" || !id) return null;
+    selected.add(id);
+  }
+  const sourceCount = sourceMemoryIds.size + sourceLessonIds.size + sourceCrystalIds.size;
+  if (sourceCount < 2 || sourceCount > INSIGHT_MAX_SOURCES) return null;
+  return {
+    confidence, title, content,
+    sourceMemoryIds: [...sourceMemoryIds],
+    sourceLessonIds: [...sourceLessonIds],
+    sourceCrystalIds: [...sourceCrystalIds],
+  };
+}
+
+function clusterKey(project: string | undefined, concepts: string[]): string {
+  return fingerprintId("rcl_v1", JSON.stringify([project || null, [...concepts].sort()]));
+}
+
+// Confidence is rounded to one decimal, so a reinforced or weakened item
+// counts as a change while the slow drift of decay does not.
+function clusterEvidence(cluster: ConceptCluster): string {
+  const level = (confidence: number) => Math.round(confidence * 10);
+  return fingerprintId("rce_v1", JSON.stringify([
+    cluster.factIds, cluster.facts.map((f) => [f.fact, level(f.confidence)]),
+    cluster.lessonIds, cluster.lessons.map((l) => [l.content, level(l.confidence)]),
+    cluster.crystalIds, cluster.crystalNarratives,
+  ]));
+}
+
+class OutOfTime extends Error {}
+
+// Gives up waiting at the hard deadline, so reflect returns before its caller
+// does. The provider call cannot be cancelled and may still complete.
+async function withinDeadline<T>(work: Promise<T>, deadline: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  work.catch(() => {});
+  try {
+    return await Promise.race([work, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new OutOfTime()), Math.max(0, deadline - Date.now()));
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+function decodeXmlText(text: string): string {
+  const entities: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&apos;": "'" };
+  return text.replace(/&(amp|lt|gt|quot|apos);/g, (entity) => entities[entity]);
+}
+
+async function evidenceStillCurrent(
+  kv: StateKV,
+  parsed: NonNullable<ReturnType<typeof parseInsight>>,
+  cluster: ConceptCluster,
+  project: string,
+): Promise<boolean> {
+  const hidden = openArchiveRead(kv, kv);
+  const checks = [
+    ...parsed.sourceMemoryIds.map((id) => ({
+      scope: KV.semantic, id, field: "fact",
+      text: cluster.facts[cluster.factIds.indexOf(id)].fact,
+    })),
+    ...parsed.sourceLessonIds.map((id) => ({
+      scope: KV.lessons, id, field: "content",
+      text: cluster.lessons[cluster.lessonIds.indexOf(id)].content,
+    })),
+    ...parsed.sourceCrystalIds.map((id) => ({
+      scope: KV.crystals, id, field: "narrative",
+      text: cluster.crystalNarratives[cluster.crystalIds.indexOf(id)],
+    })),
+  ];
+  return (await Promise.all(checks.map(async ({ scope, id, field, text }) => {
+    const current = await kv.get<Record<string, unknown>>(scope, id);
+    if (!current || current[field] !== text || current.deleted === true) return false;
+    if (scope === KV.lessons) {
+      return current.project === project && !await hidden({ kind: "lesson", id }, project);
+    }
+    if (scope === KV.crystals) return current.project === project;
+    if (await hidden({ kind: "semantic", id }, project) ||
+        !Array.isArray(current.sourceSessionIds) || !current.sourceSessionIds.length) return false;
+    for (const sessionId of current.sourceSessionIds) {
+      if (typeof sessionId !== "string" || !sessionId) return false;
+      const session = await kv.get<Session>(KV.sessions, sessionId);
+      if (session?.id !== sessionId || session.project !== project || isExcludedCodexAmbientSession(session) ||
+          await hidden({ kind: "session", id: sessionId }, project)) return false;
+    }
+    return true;
+  }))).every(Boolean);
+}
+
 function reinforceInsight(insight: Insight): void {
   const now = new Date().toISOString();
   insight.reinforcements++;
@@ -34,6 +212,75 @@ function reinforceInsight(insight: Insight): void {
   );
   insight.lastReinforcedAt = now;
   insight.updatedAt = now;
+}
+
+async function reflectionGraph(state: StateKV, project?: string): Promise<{
+  nodes: GraphNode[]; edges: GraphEdge[]; diagnostic: { status: string; truncated: boolean };
+}> {
+  const controller = new AbortController();
+  const empty = (status: string) => ({ nodes: [], edges: [], diagnostic: { status, truncated: true } });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const work = (async () => {
+    const reader = await createGraphIndexReader(state, { signal: controller.signal, maxReads: 256, maxBytes: 512 * 1024 });
+    if (!reader) return empty("unavailable");
+    const read = reader.read.bind(reader);
+    const hidden = openArchiveRead(state, { get: read });
+    const sources = new Map<string, Promise<boolean>>();
+    const backed = async (row: GraphNode | GraphEdge): Promise<boolean> => {
+      for (const id of row.sourceObservationIds) {
+        if (reader.remainingReads <= 8) return false;
+        let source = sources.get(id);
+        if (!source) {
+          source = (async () => {
+            const memory = await read<Memory>(KV.memories, id);
+            if (memory) {
+              if (memory.isLatest === false || await hidden({ kind: "memory", id }, project)) return false;
+              if (!project) return true;
+              if (memory.project !== undefined) return memory.project === project;
+              return (await read<Session>(KV.sessions, memory.sessionIds?.[0] ?? "memory"))?.project === project;
+            }
+            const sessionId = await lookupObservationSession({ get: read } as StateKV, id);
+            if (!sessionId) return false;
+            const observation = await read<CompressedObservation>(KV.observations(sessionId), id);
+            if (observation?.id !== id || observation.sessionId !== sessionId) return false;
+            const session = await read<Session>(KV.sessions, sessionId);
+            return !!session && session.id === sessionId &&
+              (!project || session.project === project) && !isExcludedCodexAmbientSession(session) &&
+              !await hidden({ kind: "observation", id, sessionId }, project);
+          })();
+          sources.set(id, source);
+        }
+        if (await source) return true;
+      }
+      return false;
+    };
+    const inventory = await reader.posting("nodes", "", { limit: 64 });
+    let truncated = Boolean(inventory.cursor) || reader.status.incompleteRecords > 0;
+    const nodes: GraphNode[] = [];
+    for (const id of inventory.ids) {
+      if (reader.remainingReads <= 32) { truncated = true; break; }
+      const node = await reader.getNode(id);
+      if (node && node.type === "concept" && !node.stale && await backed(node)) nodes.push(node);
+    }
+    const selected = new Set(nodes.map((node) => node.id));
+    const edges = new Map<string, GraphEdge>();
+    for (const node of nodes) {
+      if (reader.remainingReads <= 8) { truncated = true; break; }
+      const adjacency = await reader.posting("adjacency", node.id, { limit: 16 });
+      truncated ||= Boolean(adjacency.cursor);
+      for (const id of adjacency.ids) {
+        const edge = await reader.getEdge(id);
+        if (edge && !edge.stale && edge.isLatest !== false && selected.has(edge.sourceNodeId) && selected.has(edge.targetNodeId) && await backed(edge)) edges.set(id, edge);
+      }
+    }
+    if (!await reader.finish()) return empty("changed");
+    return { nodes, edges: [...edges.values()], diagnostic: { status: "ready", truncated: truncated || reader.exhausted } };
+  })().catch(() => empty("unavailable"));
+  try {
+    return await Promise.race([work, new Promise<ReturnType<typeof empty>>((resolve) => {
+      timer = setTimeout(() => { controller.abort(); resolve(empty("timeout")); }, 500);
+    })]);
+  } finally { clearTimeout(timer); }
 }
 
 function buildGraphClusters(
@@ -48,7 +295,7 @@ function buildGraphClusters(
 
   const edgeMap = new Map<string, Set<string>>();
   for (const edge of edges) {
-    if (edge.stale) continue;
+    if (edge.stale || edge.isLatest === false) continue;
     if (!edgeMap.has(edge.sourceNodeId))
       edgeMap.set(edge.sourceNodeId, new Set());
     if (!edgeMap.has(edge.targetNodeId))
@@ -68,10 +315,11 @@ function buildGraphClusters(
 
   const visited = new Set<string>();
   const clusters: string[][] = [];
-  const conceptNodeIds = new Set(conceptNodes.map((n) => n.id));
+  const nodeById = new Map(conceptNodes.map((n) => [n.id, n]));
 
   for (const seed of sorted) {
-    if (visited.has(seed.id) || clusters.length >= maxClusters) break;
+    if (clusters.length >= maxClusters) break;
+    if (visited.has(seed.id)) continue;
 
     const cluster: string[] = [];
     const queue = [seed.id];
@@ -85,9 +333,9 @@ function buildGraphClusters(
         if (seen.has(current)) continue;
         seen.add(current);
 
-        if (conceptNodeIds.has(current)) {
-          const node = conceptNodes.find((n) => n.id === current);
-          if (node) cluster.push(node.name);
+        const node = nodeById.get(current);
+        if (node) {
+          cluster.push(node.name);
           visited.add(current);
         }
 
@@ -105,7 +353,7 @@ function buildGraphClusters(
   return clusters;
 }
 
-function buildJaccardClusters(
+export function buildJaccardClusters(
   semanticMemories: SemanticMemory[],
   lessons: Lesson[],
   maxClusters: number,
@@ -135,7 +383,8 @@ function buildJaccardClusters(
   const clusters: string[][] = [];
 
   for (const concept of conceptList) {
-    if (visited.has(concept) || clusters.length >= maxClusters) break;
+    if (clusters.length >= maxClusters) break;
+    if (visited.has(concept)) continue;
 
     const cluster = [concept];
     visited.add(concept);
@@ -164,17 +413,35 @@ function buildJaccardClusters(
 
 export function registerReflectFunctions(
   sdk: IIIClient,
-  kv: StateKV,
+  state: StateKV,
   provider: MemoryProvider,
 ): void {
+  const kv = state;
+  // Runs of mem::reflect can overlap: the consolidation timer, a session that
+  // stops after the cooldown and an eviction sweep each start the pipeline on
+  // their own. A cluster another run is reflecting has no record yet, so a
+  // run with skipUnchanged leaves it to that run instead of asking again.
+  const clustersInFlight = new Map<string, number>();
+  const claimCluster = (key: string) => {
+    clustersInFlight.set(key, (clustersInFlight.get(key) ?? 0) + 1);
+  };
+  const releaseCluster = (key: string) => {
+    const holders = (clustersInFlight.get(key) ?? 1) - 1;
+    if (holders > 0) clustersInFlight.set(key, holders);
+    else clustersInFlight.delete(key);
+  };
   sdk.registerFunction("mem::reflect", 
-    async (data: { maxClusters?: number; project?: string }) => {
+    async (data: { maxClusters?: number; project?: string; budgetMs?: number; skipUnchanged?: boolean }) => {
+      const startMs = Date.now();
+      const maxClusters = positiveLimit(data?.maxClusters, 10, 20);
+      if (maxClusters === null) return invalidOption("maxClusters must be a positive safe integer");
       const project =
         typeof data?.project === "string" ? data.project.trim() : "";
       if (!project || project === "*" || project.length > 512) {
         return {
           success: false,
           disabled: false,
+          invalid: true,
           error: "exact project is required for reflection",
         };
       }
@@ -185,87 +452,110 @@ export function registerReflectFunctions(
           error: "reflection requires an enabled LLM provider",
         };
       }
-      const maxClusters = Math.min(data?.maxClusters ?? 10, 20);
+      const budgetMs = data?.budgetMs;
+      if (budgetMs !== undefined && !(typeof budgetMs === "number" && Number.isSafeInteger(budgetMs) && budgetMs > 0)) {
+        return invalidOption("budgetMs must be a positive safe integer");
+      }
+      const deadline = budgetMs === undefined ? undefined : startMs + budgetMs;
+      const skipUnchanged = data?.skipUnchanged === true;
+      const clusterLimit = skipUnchanged ? REFLECT_MAX_CANDIDATE_CLUSTERS : maxClusters;
       const maxInsightsPerCluster = 5;
       const maxTotal = 50;
 
-      const [allGraphNodes, allGraphEdges, allSemanticMemories, lessons, allCrystals] =
+      const [graph, allSemanticMemories, lessons, allCrystals] =
         await Promise.all([
-          kv.list<GraphNode>(KV.graphNodes).catch(() => []),
-          kv.list<GraphEdge>(KV.graphEdges).catch(() => []),
-          kv.list<SemanticMemory>(KV.semantic).catch(() => []),
-          kv.list<Lesson>(KV.lessons).catch(() => []),
-          kv.list<Crystal>(KV.crystals).catch(() => []),
+          reflectionGraph(kv, project),
+          collectAll<SemanticMemory>(kv, KV.semantic).catch(() => []),
+          collectAll<Lesson>(kv, KV.lessons).catch(() => []),
+          collectAll<Crystal>(kv, KV.crystals).catch(() => []),
         ]);
 
-      const graphNodes = allGraphNodes.filter((node) => node.project === project);
-      const graphNodeIds = new Set(graphNodes.map((node) => node.id));
-      const graphEdges = allGraphEdges.filter(
-        (edge) =>
-          edge.project === project &&
-          graphNodeIds.has(edge.sourceNodeId) &&
-          graphNodeIds.has(edge.targetNodeId),
-      );
+      const archived = await readArchiveVisibility(kv);
+      const graphNodes = graph.nodes.filter(node =>
+        node.project === project && !archived({ kind: "graph_node", id: node.id }));
+      const graphNodeIds = new Set(graphNodes.map(node => node.id));
+      const graphEdges = graph.edges.filter(edge =>
+        edge.project === project &&
+        graphNodeIds.has(edge.sourceNodeId) &&
+        graphNodeIds.has(edge.targetNodeId) &&
+        !archived({ kind: "graph_edge", id: edge.id }));
       const projectSessionIds = new Set(
-        (await kv.list<import("../types.js").Session>(KV.sessions))
-          .filter(
-            (session) =>
-              session.project === project && !isExcludedCodexAmbientSession(session),
-          )
-          .map((session) => session.id),
+        (await kv.list<Session>(KV.sessions))
+          .filter(session => session.project === project &&
+            !isExcludedCodexAmbientSession(session) &&
+            !archived({ kind: "session", id: session.id }))
+          .map(session => session.id),
       );
-      const semanticMemories = allSemanticMemories.filter((memory) =>
-        memory.sourceSessionIds.some((sessionId) => projectSessionIds.has(sessionId)),
-      );
-      const activeLessons = lessons.filter(
-        (lesson) => !lesson.deleted && lesson.project === project,
-      );
-      const crystals = allCrystals.filter((crystal) => crystal.project === project);
+      const semanticMemories = allSemanticMemories.filter(memory =>
+        Array.isArray(memory.sourceSessionIds) && memory.sourceSessionIds.length > 0 &&
+        memory.sourceSessionIds.every(id => projectSessionIds.has(id)) &&
+        !archived({ kind: "semantic", id: memory.id }));
+      const activeLessons = lessons.filter(lesson =>
+        !lesson.deleted && lesson.project === project &&
+        !archived({ kind: "lesson", id: lesson.id }));
+      const scopedCrystals = allCrystals.filter(crystal => crystal.project === project);
 
       let conceptClusters = buildGraphClusters(
         graphNodes,
         graphEdges,
-        maxClusters,
+        clusterLimit,
       );
 
-      const usedFallback = conceptClusters.length === 0;
+      const clusterStrategy = conceptClusters.length === 0 ? "jaccard" : "graph";
+      const usedFallback = clusterStrategy === "jaccard";
       if (usedFallback) {
         conceptClusters = buildJaccardClusters(
           semanticMemories,
           activeLessons,
-          maxClusters,
+          clusterLimit,
         );
       }
 
       let newInsights = 0;
       let reinforced = 0;
       let clustersSkipped = 0;
+      let clustersProcessed = 0;
+      let clustersBusy = 0;
+      let clustersUnchanged = 0;
+      let clustersDeferred = 0;
+      let outOfTime = false;
+      let slowestCallMs = 0;
       let totalInsights = 0;
+      let rejectedInsights = 0;
+      let failedClusters = 0;
+      const acceptedIds = new Set<string>();
 
-      for (const conceptNames of conceptClusters) {
+      for (const [index, candidates] of conceptClusters.entries()) {
         if (totalInsights >= maxTotal) break;
+        if (clustersProcessed >= maxClusters) {
+          clustersDeferred = conceptClusters.length - index;
+          break;
+        }
+        const conceptNames = [...new Set(candidates)]
+          .filter((name) => payloadByteLength(name) <= REFLECT_MAX_CONCEPT_BYTES)
+          .slice(0, REFLECT_MAX_CONCEPTS);
 
         const conceptSet = new Set(conceptNames.map((c) => c.toLowerCase()));
 
-        const clusterFacts = semanticMemories.filter((s) => {
+        const clusterFacts = selectEvidence(semanticMemories.filter((s) => {
           const factTerms = s.fact.toLowerCase().split(/\s+/);
           return factTerms.some((t) => conceptSet.has(t));
-        });
+        }), (f) => ({ source: `F${INSIGHT_MAX_SOURCES}`, fact: f.fact, confidence: f.confidence }));
 
-        const clusterLessons = activeLessons.filter((l) =>
+        const clusterLessons = selectEvidence(activeLessons.filter((l) =>
           l.tags.some((t) => conceptSet.has(t.toLowerCase())) ||
           conceptNames.some((c) =>
             l.content.toLowerCase().includes(c.toLowerCase()),
           ),
-        );
+        ), (l) => ({ source: `L${INSIGHT_MAX_SOURCES}`, content: l.content, confidence: l.confidence }));
 
-        const clusterCrystals = crystals.filter((c) =>
+        const clusterCrystals = selectEvidence(scopedCrystals.filter((c) =>
           (c.lessons || []).some((l) =>
             conceptNames.some((cn) =>
               l.toLowerCase().includes(cn.toLowerCase()),
             ),
           ),
-        );
+        ), (c) => ({ source: `C${INSIGHT_MAX_SOURCES}`, narrative: c.narrative }));
 
         const totalItems =
           clusterFacts.length + clusterLessons.length + clusterCrystals.length;
@@ -290,63 +580,147 @@ export function registerReflectFunctions(
           crystalIds: clusterCrystals.map((c) => c.id),
         };
 
+        const key = clusterKey(project, conceptNames);
+        const evidence = clusterEvidence(cluster);
+        // Checked and claimed with no await in between, so two runs cannot
+        // both find the cluster free. Only a run under a budget claims: its
+        // call is abandoned once the budget and grace pass, so a provider
+        // that never answers cannot hold a cluster for good.
+        if (skipUnchanged && clustersInFlight.has(key)) {
+          clustersBusy++;
+          continue;
+        }
+        const claimed = deadline !== undefined;
+        if (claimed) claimCluster(key);
+        if (skipUnchanged) {
+          const last = await kv.get<ReflectedCluster>(KV.reflectClusters, key).catch(() => null);
+          if (last?.evidence === evidence && Date.now() - Date.parse(last.reflectedAt) < REFLECT_RECHECK_MS) {
+            if (claimed) releaseCluster(key);
+            clustersUnchanged++;
+            continue;
+          }
+        }
+        if (deadline !== undefined && deadline - Date.now() < slowestCallMs + REFLECT_CALL_MARGIN_MS) {
+          if (claimed) releaseCluster(key);
+          outOfTime = true;
+          clustersDeferred = conceptClusters.length - index;
+          break;
+        }
+
+        const failedBefore = failedClusters;
+        let settled = false;
+        let malformed = false;
+        let callStart: number | undefined;
         try {
           const prompt = buildReflectPrompt(cluster);
-          const response = await provider.summarize(REFLECT_SYSTEM, prompt);
+          callStart = Date.now();
+          const call = provider.summarize(REFLECT_SYSTEM, prompt);
+          const response = deadline === undefined
+            ? await call
+            : await withinDeadline(call, deadline + REFLECT_CALL_GRACE_MS);
+          slowestCallMs = Math.max(slowestCallMs, Date.now() - callStart);
+          settled = true;
+          clustersProcessed++;
+          if (Buffer.byteLength(response, "utf8") > REFLECT_MAX_RESPONSE_BYTES) {
+            failedClusters++;
+            continue;
+          }
 
-          const insightRegex =
-            /<insight\s+confidence="([^"]+)"\s+title="([^"]+)">([\s\S]*?)<\/insight>/g;
-          let match;
+          const matches = [...response.matchAll(/<insight\b([^<>]*)>([\s\S]*?)<\/insight>/g)];
+          const incomplete = (response.match(/<insight\b/g) ?? []).length - matches.length;
+          if (incomplete > 0) {
+            rejectedInsights += incomplete;
+            failedClusters++;
+          }
+          if (matches.length === 0) {
+            if (!incomplete && !/<insights>\s*<\/insights>/.test(response)) failedClusters++;
+            continue;
+          }
           let clusterCount = 0;
 
-          while (
-            (match = insightRegex.exec(response)) !== null &&
-            clusterCount < maxInsightsPerCluster &&
-            totalInsights < maxTotal
-          ) {
-            const parsedConf = parseFloat(match[1]);
-            const confidence = Number.isNaN(parsedConf)
-              ? 0.5
-              : Math.max(0, Math.min(1, parsedConf));
-            const title = match[2].trim();
-            const content = match[3].trim();
-
-            if (!content) continue;
-
-            const fp = fingerprintId("ins", content.trim().toLowerCase());
-            const existing = await kv.get<Insight>(KV.insights, fp);
-
-            if (existing && !existing.deleted) {
-              reinforceInsight(existing);
-              await kv.set(KV.insights, existing.id, existing);
-              reinforced++;
-            } else {
-              const now = new Date().toISOString();
-              const insight: Insight = {
-                id: fp,
-                title,
-                content,
-                confidence,
-                reinforcements: 0,
-                sourceConceptCluster: conceptNames,
-                sourceMemoryIds: cluster.factIds,
-                sourceLessonIds: cluster.lessonIds,
-                sourceCrystalIds: cluster.crystalIds,
-                project,
-                tags: conceptNames,
-                createdAt: now,
-                updatedAt: now,
-                decayRate: 0.05,
-              };
-              await kv.set(KV.insights, insight.id, insight);
-              newInsights++;
+          for (const match of matches) {
+            if (clusterCount >= maxInsightsPerCluster || totalInsights >= maxTotal) break;
+            const parsed = parseInsight(match[1], match[2], cluster);
+            if (!parsed) {
+              rejectedInsights++;
+              malformed = true;
+              continue;
             }
+            const { confidence, title, content } = parsed;
+
+            const fp = fingerprintId("ins_v1", JSON.stringify([1, project, content.toLowerCase()]));
+            if (acceptedIds.has(fp)) {
+              rejectedInsights++;
+              continue;
+            }
+            const accepted = await withKeyedLock(`insight:${fp}`, async () => {
+              if (!await evidenceStillCurrent(kv, parsed, cluster, project)) return false;
+              const existing = await kv.get<Insight>(KV.insights, fp);
+              const evidence = {
+                sourceMemoryIds: parsed.sourceMemoryIds,
+                sourceLessonIds: parsed.sourceLessonIds,
+                sourceCrystalIds: parsed.sourceCrystalIds,
+                evidenceVersion: 1 as const,
+              };
+              if (existing && !existing.deleted) {
+                const insight = {
+                  ...existing, ...evidence, title,
+                  sourceConceptCluster: conceptNames, tags: conceptNames,
+                };
+                reinforceInsight(insight);
+                await kv.set(KV.insights, insight.id, insight);
+                reinforced++;
+              } else {
+                const now = new Date().toISOString();
+                const insight: Insight = {
+                  id: fp, title, content, confidence,
+                  reinforcements: 0,
+                  sourceConceptCluster: conceptNames,
+                  ...evidence,
+                  project,
+                  tags: conceptNames,
+                  createdAt: now, updatedAt: now,
+                  decayRate: 0.05,
+                };
+                await kv.set(KV.insights, insight.id, insight);
+                newInsights++;
+              }
+              return true;
+            });
+            if (!accepted) {
+              rejectedInsights++;
+              continue;
+            }
+            acceptedIds.add(fp);
 
             clusterCount++;
             totalInsights++;
           }
-        } catch {
+        } catch (err) {
+          if (callStart !== undefined && !settled) {
+            slowestCallMs = Math.max(slowestCallMs, Date.now() - callStart);
+          }
+          if (err instanceof OutOfTime) {
+            outOfTime = true;
+            clustersDeferred = conceptClusters.length - index;
+            break;
+          }
+          if (!settled) clustersProcessed++;
+          failedClusters++;
           continue;
+        } finally {
+          // Only a cluster the model answered cleanly is remembered, so a
+          // failed, malformed or abandoned one is tried again on the next run.
+          if (skipUnchanged && settled && !malformed && failedClusters === failedBefore) {
+            const record: ReflectedCluster = {
+              id: key, project, concepts: conceptNames,
+              evidence, reflectedAt: new Date(Date.now()).toISOString(),
+            };
+            await kv.set(KV.reflectClusters, key, record).catch(() => {});
+          }
+          // Released only once the record is written, so a run that finds the
+          // cluster free also finds its record.
+          if (claimed) releaseCluster(key);
         }
       }
 
@@ -354,19 +728,35 @@ export function registerReflectFunctions(
         await recordAudit(kv, "reflect", "mem::reflect", [], {
           newInsights,
           reinforced,
-          clustersProcessed: conceptClusters.length - clustersSkipped,
+          clustersProcessed,
           clustersSkipped,
+          clustersUnchanged,
+          clustersBusy,
+          clustersDeferred,
+          outOfTime,
+          clusterStrategy,
           usedFallback,
+          rejectedInsights,
+          failedClusters,
         });
       } catch {}
 
       return {
-        success: true,
+        success: failedClusters === 0,
         newInsights,
         reinforced,
-        clustersProcessed: conceptClusters.length - clustersSkipped,
+        clustersProcessed,
         clustersSkipped,
+        clustersUnchanged,
+        clustersBusy,
+        clustersDeferred,
+        outOfTime,
+        clusterStrategy,
+        /** @deprecated Use clusterStrategy to identify the clustering algorithm. */
         usedFallback,
+        rejectedInsights,
+        failedClusters,
+        graph: { ...graph.diagnostic, nodes: graphNodes.length, edges: graphEdges.length },
       };
     },
   );
@@ -377,21 +767,45 @@ export function registerReflectFunctions(
       minConfidence?: number;
       limit?: number;
     }) => {
-      const limit = data?.limit ?? 50;
+      const limit = positiveLimit(data?.limit, 50, INSIGHT_MAX_RESULTS);
+      if (limit === null) return invalidOption("limit must be a positive safe integer");
+      if (!validConfidence(data?.minConfidence)) return invalidOption("minConfidence must be a finite number between 0 and 1");
       const minConfidence = data?.minConfidence ?? 0;
-      let items = await kv.list<Insight>(KV.insights);
-
-      items = items.filter(
-        (i) => !i.deleted && i.confidence >= minConfidence,
-      );
-
-      if (data?.project) {
-        items = items.filter((i) => i.project === data.project);
+      const paged = typeof kv.iterate === "function";
+      const redisOrder = paged && kv.backend === "redis";
+      type Entry = { insight: Insight; order: ReturnType<typeof insertionOrderKey> };
+      const items: Entry[] = [];
+      const compare = (a: Entry, b: Entry) =>
+        b.insight.confidence - a.insight.confidence ||
+        (redisOrder ? compareInsertionOrder(a.order, b.order) : 0);
+      const consider = (insight: Insight) => {
+        if (insight.deleted || !(insight.confidence >= minConfidence)) return;
+        if (data?.project && insight.project !== data.project) return;
+        const entry: Entry = {
+          insight,
+          order: redisOrder ? insertionOrderKey(insight) : { at: 0, id: "" },
+        };
+        if (items.length === limit && compare(entry, items[items.length - 1]!) >= 0) return;
+        let low = 0;
+        let high = items.length;
+        while (low < high) {
+          const middle = (low + high) >>> 1;
+          if (compare(entry, items[middle]!) < 0) high = middle;
+          else low = middle + 1;
+        }
+        items.splice(low, 0, entry);
+        if (items.length > limit) items.pop();
+      };
+      if (paged) {
+        for await (const page of kv.iterate<Insight>(KV.insights)) {
+          for (const insight of page) consider(insight);
+        }
+      } else {
+        for (const insight of await collectAll<Insight>(kv, KV.insights)) consider(insight);
       }
 
-      items.sort((a, b) => b.confidence - a.confidence);
-
-      return { success: true, insights: items.slice(0, limit) };
+      const result = { success: true, insights: items.map((entry) => entry.insight) };
+      return checkPayloadFrameSize(result, "reduce limit or filter by project") ?? result;
     },
   );
 
@@ -402,15 +816,16 @@ export function registerReflectFunctions(
       minConfidence?: number;
       limit?: number;
     }) => {
-      if (!data?.query?.trim()) {
-        return { success: false, error: "query is required" };
+      if (typeof data?.query !== "string" || !data.query.trim()) {
+        return invalidOption("query is required");
       }
-
+      const limit = positiveLimit(data.limit, 10, INSIGHT_MAX_RESULTS);
+      if (limit === null) return invalidOption("limit must be a positive safe integer");
+      if (!validConfidence(data.minConfidence)) return invalidOption("minConfidence must be a finite number between 0 and 1");
       const query = data.query.toLowerCase();
       const minConfidence = data.minConfidence ?? 0.1;
-      const limit = data.limit ?? 10;
 
-      let items = await kv.list<Insight>(KV.insights);
+      let items = await collectAll<Insight>(kv, KV.insights);
       items = items.filter(
         (i) => !i.deleted && i.confidence >= minConfidence,
       );
@@ -444,62 +859,55 @@ export function registerReflectFunctions(
 
       try {
         await recordAudit(kv, "insight_search", "mem::insight-search", [], {
-          query: data.query,
+          ...auditQueryDetails(data.query),
           resultCount: scored.length,
         });
       } catch {}
 
-      return {
+      const result = {
         success: true,
         insights: scored.slice(0, limit).map((s) => ({
           ...s.insight,
           score: Math.round(s.score * 1000) / 1000,
         })),
       };
+      return checkPayloadFrameSize(result, "reduce limit or narrow the search") ?? result;
     },
   );
 
   sdk.registerFunction("mem::insight-decay-sweep", 
     async () => {
-      const items = await kv.list<Insight>(KV.insights);
+      const items = await collectAll<Insight>(kv, KV.insights);
       let decayed = 0;
       let softDeleted = 0;
       const now = Date.now();
       const timestamp = new Date().toISOString();
       const dirty: Insight[] = [];
 
-      for (const insight of items) {
-        if (insight.deleted) continue;
+      for (const item of items) {
+        await withKeyedLock(`insight:${item.id}`, async () => {
+          const current = await kv.get<Insight>(KV.insights, item.id);
+          if (!current || current.deleted) return;
+          const insight = { ...current };
+          const baseline = Math.max(...[
+            insight.createdAt, insight.lastDecayedAt, insight.lastReinforcedAt,
+          ].filter((date): date is string => !!date).map((date) => new Date(date).getTime()));
+          const weeksSince = (now - baseline) / (1000 * 60 * 60 * 24 * 7);
+          if (!Number.isFinite(weeksSince) || weeksSince < 1) return;
 
-        const baseline =
-          insight.lastDecayedAt ||
-          insight.lastReinforcedAt ||
-          insight.createdAt;
-        const weeksSince =
-          (now - new Date(baseline).getTime()) / (1000 * 60 * 60 * 24 * 7);
-
-        if (weeksSince < 1) continue;
-
-        const decay = insight.decayRate * weeksSince;
-        const newConfidence = Math.max(0.05, insight.confidence - decay);
-
-        if (newConfidence !== insight.confidence) {
+          const newConfidence = Math.max(0.05, insight.confidence - insight.decayRate * weeksSince);
+          if (newConfidence === insight.confidence) return;
           insight.confidence = Math.round(newConfidence * 1000) / 1000;
           insight.lastDecayedAt = timestamp;
           insight.updatedAt = timestamp;
-
-          if (insight.confidence <= 0.1 && insight.reinforcements === 0) {
-            insight.deleted = true;
-            softDeleted++;
-          } else {
-            decayed++;
-          }
-
+          if (insight.confidence <= 0.1 && insight.reinforcements === 0) insight.deleted = true;
+          await kv.set(KV.insights, insight.id, insight);
+          if (insight.deleted) softDeleted++;
+          else decayed++;
           dirty.push(insight);
-        }
+        });
       }
 
-      await Promise.all(dirty.map((i) => kv.set(KV.insights, i.id, i)));
       await safeAudit(kv, "reflect", "mem::insight-decay-sweep", dirty.map((i) => i.id), {
         event: "insight.decay",
         decayed,

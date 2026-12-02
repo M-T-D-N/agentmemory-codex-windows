@@ -359,8 +359,8 @@ export function registerSlotsFunctions(sdk: IIIClient, kv: StateKV): void {
       if (targetError) return { success: false, error: targetError };
       const label = validateLabel(data?.label);
       if (!label) return { success: false, error: "label required" };
-      if (typeof data?.content !== "string") return { success: false, error: "content required (string)" };
-      const content = data.content;
+      const content = data?.content;
+      if (typeof content !== "string") return { success: false, error: "content required (string)" };
       return withKeyedLock(`slot:${label}`, async () => {
         const { slot, scope } = await readSlot(kv, label, data.project, data.scope);
         if (!slot) return { success: false, error: "slot not found (use mem::slot-create first)" };

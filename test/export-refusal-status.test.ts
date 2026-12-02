@@ -14,6 +14,8 @@ const SECRET = "export-test-secret";
 
 function mockKV(store = new Map<string, Map<string, unknown>>()) {
   return {
+    listGroups: async () => [...store.keys()],
+    listKeys: async (scope: string) => [...(store.get(scope)?.keys() ?? [])],
     get: async <T>(scope: string, key: string): Promise<T | null> =>
       (store.get(scope)?.get(key) as T) ?? null,
     set: async <T>(scope: string, key: string, data: T): Promise<T> => {
@@ -40,7 +42,8 @@ function mockSdk() {
     },
     registerTrigger: () => {},
     trigger: async (input: { function_id: string; payload?: unknown }) =>
-      fns.get(input.function_id)?.(input.payload),
+      input.function_id === "state::list_keys" && (input.payload as { scope?: string })?.scope === KV.codexCaptureExclusions
+        ? [] : fns.get(input.function_id)?.(input.payload),
     _fns: fns,
   };
 }
@@ -76,7 +79,7 @@ describe("api::export refusal status", () => {
   it("returns 200 with the export payload for a normal-sized export", async () => {
     const kv = mockKV();
     const sdk = mockSdk();
-    registerExportImportFunction(sdk as never, kv as never);
+    registerExportImportFunction(sdk as never, kv as never, { transfer: "portable" });
     registerApiTriggers(sdk as never, kv as never, SECRET);
 
     const res = await apiExport(sdk);
@@ -90,7 +93,7 @@ describe("api::export refusal status", () => {
     const kv = mockKV();
     await kv.set(KV.memories, "m-huge", hugeMemory());
     const sdk = mockSdk();
-    registerExportImportFunction(sdk as never, kv as never);
+    registerExportImportFunction(sdk as never, kv as never, { transfer: "portable" });
     registerApiTriggers(sdk as never, kv as never, SECRET);
 
     const res = await apiExport(sdk);
@@ -99,5 +102,34 @@ describe("api::export refusal status", () => {
     expect(res.body.oversized).toBe(true);
     expect(res.body.success).toBe(false);
     expect(res.body.version).toBeUndefined();
+  });
+});
+
+describe("api::export collection paging parameters", () => {
+  it("forwards collectionLimit, collectionOffset and collections to mem::export", async () => {
+    const kv = mockKV();
+    for (let i = 0; i < 7; i++) {
+      await kv.set(KV.memories, `m${i}`, { ...hugeMemory(), id: `m${i}`, content: "small" });
+    }
+    for (let i = 0; i < 3; i++) {
+      await kv.set(KV.graphNodes, `n${i}`, { id: `n${i}` });
+    }
+    const sdk = mockSdk();
+    registerExportImportFunction(sdk as never, kv as never, { transfer: "portable" });
+    registerApiTriggers(sdk as never, kv as never, SECRET);
+
+    const res = await sdk._fns.get("api::export")!({
+      headers: { authorization: `Bearer ${SECRET}` },
+      query_params: { collectionLimit: "3", collectionOffset: "6", collections: "memories" },
+    });
+
+    expect(res.status_code).toBe(200);
+    expect((res.body.memories as Memory[]).map((m) => m.id)).toEqual(["m6"]);
+    expect(res.body.graphNodes).toBeUndefined();
+    expect(res.body.collectionPagination).toMatchObject({
+      offset: 6,
+      limit: 3,
+      collections: ["memories"],
+    });
   });
 });

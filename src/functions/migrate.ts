@@ -4,8 +4,11 @@ import { addSessionToProjectIndex } from "../state/session-index.js";
 import { resolve } from "node:path";
 import { homedir } from "node:os";
 import { KV, generateId } from "../state/schema.js";
-import { StateKV } from "../state/kv.js";
+import { StateKV, collectAll } from "../state/kv.js";
 import { resolveMemoryProject } from "../state/memory-utils.js";
+import { confinePath } from "./path-guard.js";
+import { indexObservationSession } from "../state/obs-index.js";
+import { withKeyedLock } from "../state/keyed-mutex.js";
 import type {
   Memory,
   Session,
@@ -16,17 +19,12 @@ import { logger } from "../logger.js";
 
 const ALLOWED_DIRS = [resolve(homedir(), ".agentmemory")];
 
-function isAllowedPath(dbPath: string): boolean {
-  const resolved = resolve(dbPath);
-  return ALLOWED_DIRS.some((dir) => resolved.startsWith(dir + "/"));
-}
-
 // Infer a memory project only when every associated session resolves to one project.
 export async function inferMemoryProjects(
   kv: StateKV,
   dryRun = false,
 ): Promise<{ updated: number; skipped: number; ambiguous: number }> {
-  const memories = await kv.list<Memory>(KV.memories);
+  const memories = await collectAll<Memory>(kv, KV.memories);
   const sessionIds = new Set(
     memories.filter((memory) => !memory.project)
       .flatMap((memory) => memory.sessionIds ?? []),
@@ -88,7 +86,8 @@ export function registerMigrateFunction(sdk: IIIClient, kv: StateKV): void {
 
       logger.info("Migration started", { dbPath: data.dbPath });
 
-      if (!isAllowedPath(data.dbPath)) {
+      const confined = await confinePath(data.dbPath, ALLOWED_DIRS);
+      if (!confined.ok) {
         return {
           success: false,
           error: `Path not allowed. Must be under: ${ALLOWED_DIRS.join(", ")}`,
@@ -108,13 +107,13 @@ export function registerMigrateFunction(sdk: IIIClient, kv: StateKV): void {
       }
 
       const fs = await import("node:fs");
-      if (!fs.existsSync(data.dbPath)) {
+      if (!fs.existsSync(confined.path)) {
         return { success: false, error: `Database not found: ${data.dbPath}` };
       }
 
       let db: any;
       try {
-        db = Database(data.dbPath, { readonly: true });
+        db = Database(confined.path, { readonly: true });
         let sessionCount = 0;
         let obsCount = 0;
         let summaryCount = 0;
@@ -160,7 +159,7 @@ export function registerMigrateFunction(sdk: IIIClient, kv: StateKV): void {
             status: "completed",
             observationCount: 0,
           };
-          await kv.set(KV.sessions, session.id, session);
+          await withKeyedLock("obs:" + session.id, () => kv.set(KV.sessions, session.id, session));
           await addSessionToProjectIndex(kv, session.project, session);
           sessionCount++;
         }
@@ -181,6 +180,7 @@ export function registerMigrateFunction(sdk: IIIClient, kv: StateKV): void {
             importance: row.importance || 5,
           };
           await kv.set(KV.observations(sessionId), obs.id, obs);
+          await indexObservationSession(kv, obs.id, sessionId);
           obsCount++;
         }
 

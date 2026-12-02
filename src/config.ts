@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
 import pc from "picocolors";
 import type {
@@ -11,17 +11,22 @@ import type {
   TeamConfig,
 } from "./types.js";
 
+// Import-side ceiling for observations in a single session (enforced by mem::import).
+// This is independent of MAX_OBS_PER_SESSION, which controls runtime writes.
+export const MAX_IMPORT_OBS_PER_SESSION = 5_000;
+
 function safeParseInt(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
   const parsed = parseInt(value, 10);
   return Number.isNaN(parsed) ? fallback : parsed;
 }
 
-const DATA_DIR = join(homedir(), ".agentmemory");
-const ENV_FILE = join(DATA_DIR, ".env");
+const DATA_DIR = process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory");
+const ENV_FILE = process.env["AGENTMEMORY_ENV_FILE"] || join(homedir(), ".agentmemory", ".env");
 
 let warnPremiumModelShown = false;
 let providerNoticeShown = false;
+let obsCapImportCeilingWarned = false;
 
 function writeProviderNoticeOnce(text: string): void {
   if (providerNoticeShown) return;
@@ -36,6 +41,7 @@ function writeProviderNoticeOnce(text: string): void {
 // mutate the file between cases reset the module (clearing this via reload) or
 // call __resetEnvFileCache().
 let envFileCache: Record<string, string> | undefined;
+const hydratedEnvValues = new Map<string, string>();
 
 function loadEnvFile(): Record<string, string> {
   if (envFileCache) return envFileCache;
@@ -43,7 +49,11 @@ function loadEnvFile(): Record<string, string> {
     envFileCache = {};
     return envFileCache;
   }
-  const content = readFileSync(ENV_FILE, "utf-8");
+  envFileCache = parseEnvContent(readFileSync(ENV_FILE, "utf-8"));
+  return envFileCache;
+}
+
+export function parseEnvContent(content: string): Record<string, string> {
   const vars: Record<string, string> = {};
   for (const line of content.split("\n")) {
     const trimmed = line.trim();
@@ -62,8 +72,7 @@ function loadEnvFile(): Record<string, string> {
     }
     vars[key] = val;
   }
-  envFileCache = vars;
-  return envFileCache;
+  return vars;
 }
 
 // Test hook: clears the memoized .env so the next loadEnvFile() re-reads disk
@@ -78,120 +87,239 @@ function hasRealValue(v: string | undefined): v is string {
   return typeof v === "string" && v.trim().length > 0;
 }
 
+const PLACEHOLDER_KEY_VALUES = new Set(["your-key-here", "changeme", "todo"]);
+
+function hasRealKey(value: string | undefined): boolean {
+  const v = value?.trim().toLowerCase();
+  return (
+    !!v &&
+    !v.endsWith("...") &&
+    !PLACEHOLDER_KEY_VALUES.has(v) &&
+    !/^x+$/.test(v.replace(/[-_]/g, ""))
+  );
+}
+
+function hasRealOpenAIKey(env: Record<string, string | undefined>): boolean {
+  return /^http:\/\//i.test(env["OPENAI_BASE_URL"]?.trim() ?? "")
+    ? !!env["OPENAI_API_KEY"]?.trim()
+    : hasRealKey(env["OPENAI_API_KEY"]);
+}
+
+export function isRealProviderKey(
+  env: Record<string, string | undefined>,
+  key: string,
+): boolean {
+  return key === "OPENAI_API_KEY" ? hasRealOpenAIKey(env) : hasRealKey(env[key]);
+}
+
 // Hydrate ~/.agentmemory/.env into process.env at boot. loadEnvFile() is
 // otherwise only consumed via getMergedEnv(), which the many modules that
 // read raw process.env["X"] never call — so .env-only values were silently
 // ignored by them. Copy the file's vars into process.env, but only when the
 // key is currently unset so a real process.env value still wins (this
 // preserves the {...fileEnv, ...process.env} precedence getMergedEnv uses).
-export function hydrateProcessEnvFromFile(): void {
+export function hydrateProcessEnvFromFile(): Record<string, string | undefined> {
+  const beforeHydration = { ...process.env };
   for (const [k, v] of Object.entries(loadEnvFile())) {
-    if (process.env[k] === undefined) process.env[k] = v;
+    if (process.env[k] === undefined) {
+      process.env[k] = v;
+      hydratedEnvValues.set(k, v);
+    }
   }
+  return beforeHydration;
+}
+
+export function isEnvFileValue(key: string): boolean {
+  const hydrated = hydratedEnvValues.get(key);
+  return hydrated !== undefined && process.env[key] === hydrated;
+}
+
+// Warn once when a configured model is in the premium tier and likely to burn
+// money on background compression. Captured workload data shows ~$5/35h on
+// claude-sonnet-4 vs ~$0.46/35h on deepseek-v4-pro for the same compression
+// mix. Heuristic match avoids hard-coding a pricing table.
+function warnIfPremiumModel(env: Record<string, string>, envName: string, model: string): void {
+  if (
+    warnPremiumModelShown ||
+    !/sonnet|opus|gpt-5\.\d+-sol|gpt-4o(?!.*mini)|gpt-4-turbo/i.test(model) ||
+    env["AGENTMEMORY_SUPPRESS_COST_WARNING"] === "1" ||
+    env["AGENTMEMORY_SUPPRESS_COST_WARNING"] === "true"
+  ) {
+    return;
+  }
+  warnPremiumModelShown = true;
+  process.stderr.write(
+    `[agentmemory] ${envName}=${model} is in the premium tier. ` +
+      `Background compression on this model can cost $5+/day under active use. ` +
+      `Cheaper alternatives with comparable quality for memory compression: ` +
+      `deepseek/deepseek-v4-flash-0731, deepseek/deepseek-v4-pro, qwen/qwen3-coder. ` +
+      `See README "Cost-aware model selection" for the full table. ` +
+      `Set AGENTMEMORY_SUPPRESS_COST_WARNING=1 to silence.\n`,
+  );
+}
+
+export const LLM_PROVIDER_NAMES = ["anthropic", "openai", "gemini", "openrouter", "minimax"] as const;
+export type LlmProviderName = (typeof LLM_PROVIDER_NAMES)[number];
+
+export const LLM_PROVIDER_KEYS: Record<LlmProviderName, readonly string[]> = {
+  anthropic: ["ANTHROPIC_API_KEY"],
+  openai: ["OPENAI_API_KEY"],
+  gemini: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+  openrouter: ["OPENROUTER_API_KEY"],
+  minimax: ["MINIMAX_API_KEY"],
+};
+
+export const REMOTE_EMBEDDING_PROVIDER_KEYS: Record<string, readonly string[]> = {
+  gemini: ["GEMINI_API_KEY"],
+  openai: ["OPENAI_API_KEY", "OPENAI_EMBEDDING_API_KEY"],
+  voyage: ["VOYAGE_API_KEY"],
+  cohere: ["COHERE_API_KEY"],
+  openrouter: ["OPENROUTER_API_KEY"],
+};
+
+function isLlmProviderName(value: string): value is LlmProviderName {
+  return (LLM_PROVIDER_NAMES as readonly string[]).includes(value);
+}
+
+export function isLocalQwenProfile(env: Record<string, string | undefined> = getMergedEnv()): boolean {
+  return env["AGENTMEMORY_PROVIDER"]?.trim().toLowerCase() === "local-qwen";
+}
+
+function selectedLlmProviderValue(env: Record<string, string | undefined>): string {
+  return (env["AGENTMEMORY_LLM_PROVIDER"] || "").trim().toLowerCase();
+}
+
+function llmProviderHasKey(env: Record<string, string | undefined>, name: LlmProviderName): boolean {
+  return LLM_PROVIDER_KEYS[name].some((k) => isRealProviderKey(env, k));
+}
+
+export function envFileLabel(path: string = ENV_FILE): string {
+  if (!isAbsolute(path)) return path;
+  const suffix = relative(homedir(), path);
+  if (!suffix) return "~";
+  if (isAbsolute(suffix) || suffix === ".." || suffix.startsWith(`..${sep}`)) return path;
+  return `~/${suffix.split(sep).join("/")}`;
+}
+
+function embeddingClaimedKeys(env: Record<string, string | undefined>): readonly string[] {
+  const embedding = (env["EMBEDDING_PROVIDER"] || "").trim().toLowerCase();
+  if (embedding === "openai" && env["OPENAI_EMBEDDING_API_KEY"]?.trim()) return ["OPENAI_EMBEDDING_API_KEY"];
+  return REMOTE_EMBEDDING_PROVIDER_KEYS[embedding] ?? [];
+}
+
+function unclaimedChatKey(env: Record<string, string | undefined>, name: LlmProviderName, claimed: readonly string[]): string | undefined {
+  const chatKey = LLM_PROVIDER_KEYS[name].find((k) => isRealProviderKey(env, k));
+  return chatKey && !claimed.includes(chatKey) ? chatKey : undefined;
+}
+
+type LlmChoice =
+  | { kind: "provider"; name: LlmProviderName }
+  | { kind: "agent-sdk" }
+  | { kind: "noop"; hint: string | null; warn?: boolean };
+
+function resolveLlmChoice(env: Record<string, string | undefined>): LlmChoice {
+  if (isLocalQwenProfile(env)) return { kind: "noop", hint: null };
+  const selected = selectedLlmProviderValue(env);
+  const allowed = env["AGENTMEMORY_ALLOW_AGENT_SDK"] === "true";
+  if (selected === "agent-sdk") {
+    return allowed
+      ? { kind: "agent-sdk" }
+      : { kind: "noop", hint: `AGENTMEMORY_LLM_PROVIDER=agent-sdk also needs AGENTMEMORY_ALLOW_AGENT_SDK=true in ${envFileLabel()}.` };
+  }
+  if (selected) {
+    if (!isLlmProviderName(selected)) {
+      return { kind: "noop", hint: `AGENTMEMORY_LLM_PROVIDER=${selected} is not a known provider. Use one of: ${LLM_PROVIDER_NAMES.join(", ")}.` };
+    }
+    if (!llmProviderHasKey(env, selected)) {
+      return { kind: "noop", hint: `AGENTMEMORY_LLM_PROVIDER=${selected} is set, but ${LLM_PROVIDER_KEYS[selected].join(" or ")} is not. Add the key to ${envFileLabel()}.` };
+    }
+    return { kind: "provider", name: selected };
+  }
+  const claimed = allowed ? embeddingClaimedKeys(env) : [];
+  const keyed = LLM_PROVIDER_NAMES.filter((name) => unclaimedChatKey(env, name, claimed));
+  if (allowed && keyed.length === 0) return { kind: "agent-sdk" };
+  if (keyed.length === 0) return { kind: "noop", hint: null };
+  const keys = keyed.map((name) => unclaimedChatKey(env, name, claimed)).join(", ");
+  if (allowed) {
+    return {
+      kind: "noop",
+      warn: true,
+      hint: `Found ${keys} and AGENTMEMORY_ALLOW_AGENT_SDK=true, but no AGENTMEMORY_LLM_PROVIDER, so agentmemory does not guess which one to use and sends nothing to an LLM. Add AGENTMEMORY_LLM_PROVIDER=${keyed[0]} to ${envFileLabel()} to use that key, or AGENTMEMORY_LLM_PROVIDER=agent-sdk to keep the Claude Agent SDK fallback.`,
+    };
+  }
+  return {
+    kind: "noop",
+    hint: `Found ${keys}, but agentmemory sends nothing to an LLM provider until you choose one for it. To turn on LLM summaries and compression, add AGENTMEMORY_LLM_PROVIDER=${keyed[0]} to ${envFileLabel()}.`,
+  };
+}
+
+export function llmOptInHint(env: Record<string, string | undefined> = getMergedEnv()): string | null {
+  const choice = resolveLlmChoice(env);
+  return choice.kind === "noop" ? choice.hint : null;
+}
+
+export function embeddingOptInHint(env: Record<string, string | undefined> = getMergedEnv()): string | null {
+  const chosen = (env["EMBEDDING_PROVIDER"] || "").trim().toLowerCase();
+  if (chosen) {
+    const keys = REMOTE_EMBEDDING_PROVIDER_KEYS[chosen];
+    if (keys && !keys.some((k) => hasRealValue(env[k]))) {
+      return `EMBEDDING_PROVIDER=${chosen} is set, but ${keys.join(" or ")} is not. Add the key to ${envFileLabel()}, or set EMBEDDING_PROVIDER=local for on-device embeddings.`;
+    }
+    return null;
+  }
+  const withKey = Object.keys(REMOTE_EMBEDDING_PROVIDER_KEYS).filter((name) =>
+    REMOTE_EMBEDDING_PROVIDER_KEYS[name].some((k) => hasRealValue(env[k])),
+  );
+  if (withKey.length === 0) return null;
+  return `A ${withKey.join("/")} key is present, but cloud embeddings stay off until you choose them. Add EMBEDDING_PROVIDER=${withKey[0]} to ${envFileLabel()}, or EMBEDDING_PROVIDER=local for on-device embeddings.`;
 }
 
 function detectProvider(env: Record<string, string>): ProviderConfig {
   const maxTokens = parseInt(env["MAX_TOKENS"] || "4096", 10);
-
-  if ((env["AGENTMEMORY_PROVIDER"] || "").toLowerCase() === "local-qwen") {
-    return {
-      provider: "local-qwen",
-      model: env["AGENTMEMORY_LOCAL_QWEN_MODEL"] || "auto",
-      maxTokens: safeParseInt(
-        env["AGENTMEMORY_LOCAL_QWEN_MAX_OUTPUT_TOKENS"],
-        2048,
-      ),
-      baseURL:
-        env["AGENTMEMORY_LOCAL_QWEN_BASE_URL"] ||
-        "http://127.0.0.1:8000",
-    };
-  }
-
-  // OpenAI-compatible: supports OpenAI, DeepSeek, SiliconFlow, Azure, vLLM, LM Studio
-  if (hasRealValue(env["OPENAI_API_KEY"]) && env["OPENAI_API_KEY_FOR_LLM"] !== "false") {
-    return {
-      provider: "openai",
-      model: env["OPENAI_MODEL"] || "gpt-5.6-luna",
-      maxTokens,
-      baseURL: env["OPENAI_BASE_URL"],
-    };
-  }
-
-  // MiniMax: Anthropic-compatible API, requires raw fetch to avoid SDK stainless headers
-  if (hasRealValue(env["MINIMAX_API_KEY"])) {
-    return {
-      provider: "minimax",
-      model: env["MINIMAX_MODEL"] || "MiniMax-M3",
-      maxTokens,
-    };
-  }
-
-  if (hasRealValue(env["ANTHROPIC_API_KEY"])) {
-    return {
-      provider: "anthropic",
-      model: env["ANTHROPIC_MODEL"] || "claude-sonnet-5",
-      maxTokens,
-      baseURL: env["ANTHROPIC_BASE_URL"],
-    };
-  }
-  if (hasRealValue(env["GEMINI_API_KEY"]) || hasRealValue(env["GOOGLE_API_KEY"])) {
-    if (!hasRealValue(env["GEMINI_API_KEY"]) && hasRealValue(env["GOOGLE_API_KEY"])) {
-      process.stderr.write(
-        "[agentmemory] GOOGLE_API_KEY detected — treating as GEMINI_API_KEY. " +
-          "Set GEMINI_API_KEY in ~/.agentmemory/.env to silence this warning.\n",
-      );
-    }
-    return {
-      provider: "gemini",
-      model: env["GEMINI_MODEL"] || "gemini-3.7-flash",
-      maxTokens,
-    };
-  }
-  if (hasRealValue(env["OPENROUTER_API_KEY"])) {
-    const model = env["OPENROUTER_MODEL"] || "anthropic/claude-sonnet-5";
-    // warn when the configured OpenRouter model is in the
-    // premium tier and likely to burn money on background compression.
-    // Captured workload data shows ~$5/35h on claude-sonnet-4 vs
-    // ~$0.46/35h on deepseek-v4-pro for the same compression mix.
-    // Heuristic match avoids hard-coding a pricing table.
-    if (
-      !warnPremiumModelShown &&
-      /sonnet|opus|gpt-5\.\d+-sol|gpt-4o(?!.*mini)|gpt-4-turbo/i.test(model) &&
-      env["AGENTMEMORY_SUPPRESS_COST_WARNING"] !== "1" &&
-      env["AGENTMEMORY_SUPPRESS_COST_WARNING"] !== "true"
-    ) {
-      warnPremiumModelShown = true;
-      process.stderr.write(
-        `[agentmemory] OPENROUTER_MODEL=${model} is in the premium tier. ` +
-          `Background compression on this model can cost $5+/day under active use. ` +
-          `Cheaper alternatives with comparable quality for memory compression: ` +
-          `deepseek/deepseek-v4-flash-0731, deepseek/deepseek-v4-pro, qwen/qwen3-coder. ` +
-          `See README "Cost-aware model selection" for the full table. ` +
-          `Set AGENTMEMORY_SUPPRESS_COST_WARNING=1 to silence.\n`,
-      );
-    }
-    return {
-      provider: "openrouter",
-      model,
-      maxTokens,
-    };
-  }
-
-  const allowAgentSdk = env["AGENTMEMORY_ALLOW_AGENT_SDK"] === "true";
-  if (!allowAgentSdk) {
+  if (isLocalQwenProfile(env)) return { provider: "noop", model: "noop", maxTokens };
+  const choice = resolveLlmChoice(env);
+  if (choice.kind === "noop") {
     writeProviderNoticeOnce(
-      pc.dim(
-        "[agentmemory] No LLM provider key set — running zero-LLM: no LLM compression or summaries; search uses BM25 plus any configured embedding provider. " +
-          "Set EMBEDDING_PROVIDER=local for on-device semantic embeddings if none is configured. " +
-          "Set ANTHROPIC_API_KEY (or GEMINI/OPENAI/OPENROUTER/MINIMAX) in ~/.agentmemory/.env for LLM compression and summaries. " +
-          "Agent-SDK fallback stays off by default to avoid a Stop-hook recursion loop; opt in with AGENTMEMORY_AUTO_COMPRESS=true + AGENTMEMORY_ALLOW_AGENT_SDK=true.\n",
-      ),
+      choice.hint
+        ? `[agentmemory] ${choice.warn ? "WARNING: " : ""}${choice.hint} Running zero-LLM.\n`
+        : pc.dim(
+            "[agentmemory] No LLM provider chosen, so agentmemory runs zero-LLM: no LLM compression or summaries, and no session content leaves this machine for an LLM. " +
+              "Search uses BM25 plus any embedding provider you set with EMBEDDING_PROVIDER (EMBEDDING_PROVIDER=local runs on-device). " +
+              "To turn on LLM summaries, set AGENTMEMORY_LLM_PROVIDER (anthropic, openai, gemini, openrouter or minimax) and that provider's key in ~/.agentmemory/.env.\n",
+          ),
     );
-    return {
-      provider: "noop",
-      model: "noop",
-      maxTokens,
-    };
+    return { provider: "noop", model: "noop", maxTokens };
+  }
+  if (choice.kind === "provider") {
+    switch (choice.name) {
+      case "openai": {
+        const model = env["OPENAI_MODEL"] || "gpt-5.6-luna";
+        warnIfPremiumModel(env, "OPENAI_MODEL", model);
+        return { provider: "openai", model, maxTokens, baseURL: env["OPENAI_BASE_URL"] };
+      }
+      case "minimax":
+        return { provider: "minimax", model: env["MINIMAX_MODEL"] || "MiniMax-M3", maxTokens };
+      case "anthropic":
+        return {
+          provider: "anthropic",
+          model: env["ANTHROPIC_MODEL"] || "claude-sonnet-5",
+          maxTokens,
+          baseURL: env["ANTHROPIC_BASE_URL"],
+        };
+      case "gemini":
+        if (!hasRealKey(env["GEMINI_API_KEY"])) {
+          process.stderr.write(
+            "[agentmemory] GOOGLE_API_KEY detected — treating as GEMINI_API_KEY. " +
+              "Set GEMINI_API_KEY in ~/.agentmemory/.env to silence this warning.\n",
+          );
+        }
+        return { provider: "gemini", model: env["GEMINI_MODEL"] || "gemini-3.7-flash", maxTokens };
+      case "openrouter": {
+        const model = env["OPENROUTER_MODEL"] || "anthropic/claude-sonnet-5";
+        warnIfPremiumModel(env, "OPENROUTER_MODEL", model);
+        return { provider: "openrouter", model, maxTokens };
+      }
+    }
   }
 
   writeProviderNoticeOnce(
@@ -212,30 +340,39 @@ export function loadConfig(): AgentMemoryConfig {
 
   const provider = detectProvider(env);
 
-  // Port quartet: REST is the anchor; streams/engine derive from it
-  // unless individually overridden. Default anchor 3111 yields the
-  // canonical 3112 streams / 49134 engine pair, but `III_REST_PORT=3211`
-  // auto-picks 3212 + 49234 so a second instance doesn't collide.
+  // REST is the anchor; viewer and engine ports derive from it unless individually overridden.
   const restPort = parseInt(env["III_REST_PORT"] || "3111", 10) || 3111;
-  const streamsPort =
-    parseInt(env["III_STREAM_PORT"] || env["III_STREAMS_PORT"] || "", 10) ||
-    restPort + 1;
   const viewerPort =
     parseInt(env["III_VIEWER_PORT"] || "", 10) || restPort + 2;
   const engineUrl =
     env["III_ENGINE_URL"] ||
+    env["III_URL"] ||
     `ws://localhost:${
       parseInt(env["III_ENGINE_PORT"] || "", 10) || restPort + 46023
     }`;
 
+  const maxObservationsPerSession = safeParseInt(env["MAX_OBS_PER_SESSION"], 500);
+  if (
+    !obsCapImportCeilingWarned &&
+    (maxObservationsPerSession === 0 || maxObservationsPerSession > MAX_IMPORT_OBS_PER_SESSION)
+  ) {
+    obsCapImportCeilingWarned = true;
+    const capDesc = maxObservationsPerSession === 0 ? "uncapped (0)" : String(maxObservationsPerSession);
+    process.stderr.write(
+      `[agentmemory] WARNING: MAX_OBS_PER_SESSION is ${capDesc}, above the ` +
+        `${MAX_IMPORT_OBS_PER_SESSION}-per-session import ceiling (MAX_IMPORT_OBS_PER_SESSION). ` +
+        `Sessions past that ceiling make every mem::export -> mem::import restore fail wholesale. ` +
+        `Keep MAX_OBS_PER_SESSION at or below ${MAX_IMPORT_OBS_PER_SESSION} if you rely on export/import backups.\n`,
+    );
+  }
+
   return {
     engineUrl,
     restPort,
-    streamsPort,
     viewerPort,
     provider,
     tokenBudget: safeParseInt(env["TOKEN_BUDGET"], 2000),
-    maxObservationsPerSession: safeParseInt(env["MAX_OBS_PER_SESSION"], 500),
+    maxObservationsPerSession,
     compressionModel: provider.model,
     dataDir: DATA_DIR,
   };
@@ -252,6 +389,11 @@ export function getEnvVar(key: string): string | undefined {
   return getMergedEnv()[key];
 }
 
+export function getProviderKey(key: string): string | undefined {
+  const env = getMergedEnv();
+  return isRealProviderKey(env, key) ? env[key] : undefined;
+}
+
 export function isSessionSweepEnabled(): boolean {
   return getMergedEnv()["AGENTMEMORY_SESSION_SWEEP_ENABLED"] !== "false";
 }
@@ -261,6 +403,30 @@ export function getSessionSweepStaleHours(): number {
   if (!raw || !/^\d+$/.test(raw.trim())) return 24;
   const parsed = parseInt(raw.trim(), 10);
   return parsed > 0 ? parsed : 24;
+}
+
+export function getFinalizeIdleMs(): number {
+  const raw = getMergedEnv()["AGENTMEMORY_FINALIZE_IDLE_MS"];
+  if (!raw || !/^\d+$/.test(raw.trim())) return 120000;
+  return parseInt(raw.trim(), 10);
+}
+
+export const GRAPH_IMPORT_MAX_NODES_DEFAULT = 5000;
+export const GRAPH_IMPORT_MAX_EDGES_DEFAULT = 20000;
+
+function positiveIntEnv(key: string, fallback: number): number {
+  const raw = getMergedEnv()[key];
+  if (!raw || !/^\d+$/.test(raw.trim())) return fallback;
+  const parsed = parseInt(raw.trim(), 10);
+  return parsed > 0 ? parsed : fallback;
+}
+
+export function getGraphImportMaxNodes(): number {
+  return positiveIntEnv("AGENTMEMORY_GRAPH_IMPORT_MAX_NODES", GRAPH_IMPORT_MAX_NODES_DEFAULT);
+}
+
+export function getGraphImportMaxEdges(): number {
+  return positiveIntEnv("AGENTMEMORY_GRAPH_IMPORT_MAX_EDGES", GRAPH_IMPORT_MAX_EDGES_DEFAULT);
 }
 
 export function isGraphCompactOnBootEnabled(): boolean {
@@ -307,20 +473,20 @@ export function getAuditMigrateMaxBytes(): number {
 export function detectLlmProviderKind(
   env: Record<string, string | undefined> = getMergedEnv(),
 ): "llm" | "noop" {
-  if (
-    (env["AGENTMEMORY_PROVIDER"] || "").toLowerCase() === "local-qwen" ||
-    hasRealValue(env["ANTHROPIC_API_KEY"]) ||
-    hasRealValue(env["GEMINI_API_KEY"]) ||
-    hasRealValue(env["GOOGLE_API_KEY"]) ||
-    hasRealValue(env["OPENROUTER_API_KEY"]) ||
-    hasRealValue(env["MINIMAX_API_KEY"]) ||
-    (hasRealValue(env["OPENAI_API_KEY"]) &&
-      env["OPENAI_API_KEY_FOR_LLM"] !== "false") ||
-    env["AGENTMEMORY_ALLOW_AGENT_SDK"] === "true"
-  ) {
-    return "llm";
+  return resolveLlmChoice(env).kind === "noop" ? "noop" : "llm";
+}
+
+export function describeLlmRoute(provider: ProviderConfig): string | null {
+  if (provider.provider === "noop") return null;
+  const parts = [provider.provider, provider.model];
+  if (provider.baseURL) {
+    try {
+      parts.push(new URL(provider.baseURL).host);
+    } catch {
+      parts.push("custom base URL");
+    }
   }
-  return "noop";
+  return parts.join(" · ");
 }
 
 export function loadEmbeddingConfig(): EmbeddingConfig {
@@ -342,15 +508,8 @@ export function detectEmbeddingProvider(
   env?: Record<string, string>,
 ): string | null {
   const source = env ?? getMergedEnv();
-  const forced = source["EMBEDDING_PROVIDER"];
-  if (forced) return forced;
-
-  if (source["GEMINI_API_KEY"]) return "gemini";
-  if (source["OPENAI_API_KEY"] || source["OPENAI_EMBEDDING_API_KEY"]) return "openai";
-  if (source["VOYAGE_API_KEY"]) return "voyage";
-  if (source["COHERE_API_KEY"]) return "cohere";
-  if (source["OPENROUTER_API_KEY"]) return "openrouter";
-  return null;
+  const forced = (source["EMBEDDING_PROVIDER"] || "").trim();
+  return forced ? forced : null;
 }
 
 export function loadClaudeBridgeConfig(): ClaudeBridgeConfig {
@@ -478,28 +637,9 @@ export function getFollowupWindowSeconds(): number {
   );
 }
 
-const VIEWER_STREAM_MAX_DEFAULT = 500;
-const VIEWER_STREAM_MAX_FLOOR = 200;
-
-function parseExactInt(value: string | undefined, fallback: number): number {
-  if (!value) return fallback;
-  const trimmed = value.trim();
-  if (!/^-?\d+$/.test(trimmed)) return fallback;
-  const parsed = Number(trimmed);
-  return Number.isSafeInteger(parsed) ? parsed : fallback;
-}
-
-export function getViewerStreamMax(): number {
-  const parsed = parseExactInt(
-    getMergedEnv()["AGENTMEMORY_VIEWER_STREAM_MAX"],
-    VIEWER_STREAM_MAX_DEFAULT,
-  );
-  if (parsed < 0) return VIEWER_STREAM_MAX_DEFAULT;
-  return Math.max(parsed, VIEWER_STREAM_MAX_FLOOR);
-}
-
 export function isConsolidationEnabled(): boolean {
   const env = getMergedEnv();
+  if (isLocalQwenProfile(env)) return false;
   const explicit = env["CONSOLIDATION_ENABLED"];
   if (explicit === "false" || explicit === "0") return false;
   if (explicit === "true" || explicit === "1") return true;
@@ -522,7 +662,8 @@ export function hasLLMProviderConfigured(env = getMergedEnv()): boolean {
 // ~/.agentmemory/.env — but should expect their Claude API token usage to
 // climb proportionally with session tool-use frequency.
 export function isAutoCompressEnabled(): boolean {
-  return getMergedEnv()["AGENTMEMORY_AUTO_COMPRESS"] === "true";
+  const env = getMergedEnv();
+  return !isLocalQwenProfile(env) && env["AGENTMEMORY_AUTO_COMPRESS"] === "true";
 }
 
 // Hook-level context injection into Claude Code's conversation is OFF by
@@ -543,6 +684,35 @@ export const CONSOLIDATION_INTERVAL_DEFAULT_MS = 7200000;
 export function getConsolidationIntervalMs(): number {
   const raw = parseInt(process.env.CONSOLIDATION_INTERVAL_MS || String(CONSOLIDATION_INTERVAL_DEFAULT_MS), 10);
   return Number.isFinite(raw) && raw > 0 ? raw : CONSOLIDATION_INTERVAL_DEFAULT_MS;
+}
+
+// Time the scheduled consolidation gives reflect for its LLM calls. Reflect
+// stops starting clusters when the next call no longer fits and leaves the
+// rest for the next run, so a slow provider spreads the work over runs.
+// Budgets below the floor are raised to it, so reflect can always start at
+// least one call.
+export const REFLECT_BUDGET_DEFAULT_MS = 600_000;
+export const REFLECT_BUDGET_MIN_MS = 60_000;
+
+export function getReflectBudgetMs(): number {
+  const parsed = safeParseInt(getMergedEnv()["AGENTMEMORY_REFLECT_BUDGET_MS"], REFLECT_BUDGET_DEFAULT_MS);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return REFLECT_BUDGET_DEFAULT_MS;
+  return Math.max(parsed, REFLECT_BUDGET_MIN_MS);
+}
+
+export const AUTO_FORGET_INTERVAL_DEFAULT_MS = 3600000;
+export const AUTO_FORGET_INTERVAL_MIN_MS = 60000;
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+export function getAutoForgetIntervalMs(): number {
+  const raw = getMergedEnv()["AUTO_FORGET_INTERVAL_MS"]?.trim();
+  if (!raw) return AUTO_FORGET_INTERVAL_DEFAULT_MS;
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= AUTO_FORGET_INTERVAL_MIN_MS && parsed <= MAX_TIMER_DELAY_MS) return Math.floor(parsed);
+  process.stderr.write(
+    `[agentmemory] AUTO_FORGET_INTERVAL_MS=${JSON.stringify(raw)} is not a number of milliseconds between ${AUTO_FORGET_INTERVAL_MIN_MS} and ${MAX_TIMER_DELAY_MS}; using ${AUTO_FORGET_INTERVAL_DEFAULT_MS}.\n`,
+  );
+  return AUTO_FORGET_INTERVAL_DEFAULT_MS;
 }
 
 export function getConsolidationDecayDays(): number {
@@ -574,9 +744,18 @@ export function getIndexSaveIntervalMs(): number {
   return raw > 0 ? raw : INDEX_SAVE_INTERVAL_DEFAULT_MS;
 }
 
-export function getStateSaveIntervalMs(): number | undefined {
-  const raw = safeParseInt(getMergedEnv()["AGENTMEMORY_STATE_SAVE_INTERVAL_MS"], 0);
-  return raw > 0 ? raw : undefined;
+export const STATE_SAVE_INTERVAL_DEFAULT_MS = 2000;
+export const STATE_SAVE_INTERVAL_MIN_MS = 100;
+export const STATE_SAVE_INTERVAL_MAX_MS = 3_600_000;
+
+export function getStateSaveIntervalMs(): number {
+  const value = getMergedEnv()["AGENTMEMORY_STATE_SAVE_INTERVAL_MS"];
+  if (value === undefined || value.trim() === "") return STATE_SAVE_INTERVAL_DEFAULT_MS;
+  if (!/^\d+$/.test(value.trim())) return STATE_SAVE_INTERVAL_DEFAULT_MS;
+  const raw = Number(value);
+  return Number.isSafeInteger(raw) && raw >= STATE_SAVE_INTERVAL_MIN_MS && raw <= STATE_SAVE_INTERVAL_MAX_MS
+    ? raw
+    : STATE_SAVE_INTERVAL_DEFAULT_MS;
 }
 
 export const VECTOR_BUCKET_SIZE_DEFAULT = 500;
@@ -620,6 +799,7 @@ const VALID_PROVIDERS = new Set([
 
 export function loadFallbackConfig(): FallbackConfig {
   const env = getMergedEnv();
+  if (isLocalQwenProfile(env)) return { providers: [] };
   const raw = env["FALLBACK_PROVIDERS"] || "";
   const allowAgentSdk = env["AGENTMEMORY_ALLOW_AGENT_SDK"] === "true";
   const providers = raw

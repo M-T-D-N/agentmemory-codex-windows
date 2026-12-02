@@ -8,6 +8,8 @@ import { createSearchCandidateSelection } from "../src/functions/search-candidat
 import { withObservationWrite } from "../src/state/observation-write.js";
 import type { ArchiveRequest } from "../src/functions/archive.js";
 import { registerSmartSearchFunction } from "../src/functions/smart-search.js";
+import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
+import { indexObservationSession } from "../src/state/obs-index.js";
 import { GraphRetrieval } from "../src/functions/graph-retrieval.js";
 
 async function fixture() {
@@ -16,6 +18,7 @@ async function fixture() {
   const sdk = { async trigger({ function_id, payload }: any): Promise<any> {
     if (function_id === "state::list_groups") return { groups: [...backing.store.keys()] };
     if (function_id === "state::get") return structuredClone(await backing.get(payload.scope, payload.key));
+    if (function_id === "state::list_keys") return { keys: await backing.listKeys(payload.scope) };
     if (function_id === "state::list") return structuredClone(await backing.list(payload.scope));
     if (function_id === "state::set") {
       const value = await backing.set(payload.scope, payload.key, structuredClone(payload.value));
@@ -47,11 +50,13 @@ describe("canonical reversible archive lifecycle", () => {
   it("hides archived graph nodes without removing their relationships or source records", async () => {
     const f = await fixture();
     const node = { id: "node", project: "p", name: "Known", type: "concept", sourceObservationIds: ["o"], sourceSessionIds: ["s"], properties: {}, createdAt: f.session.startedAt };
-    await f.backing.set(KV.graphNodes, node.id, node);
-    await f.backing.set(KV.graphNodes, "neighbor", { ...node, id: "neighbor", name: "Neighbor", sourceObservationIds: [] });
+    await indexObservationSession(f.kv, "o", "s");
+    await initializeGraphIndex(f.kv, { status: "ready" });
+    await f.kv.set(KV.graphNodes, node.id, node);
+    await f.kv.set(KV.graphNodes, "neighbor", { ...node, id: "neighbor", name: "Neighbor", sourceObservationIds: [] });
     const edge = { id: "link", project: "p", sourceNodeId: node.id, targetNodeId: "neighbor", type: "related_to", weight: 1,
       sourceObservationIds: ["o"], sourceSessionIds: ["s"], createdAt: node.createdAt };
-    await f.backing.set(KV.graphEdges, edge.id, edge);
+    await f.kv.set(KV.graphEdges, edge.id, edge);
     const retrieval = new GraphRetrieval(f.kv);
     expect((await retrieval.searchByEntities(["Known"]))).toHaveLength(1);
     await apply(f.kv, { ...request, target: { kind: "graph_node", id: node.id } });
@@ -76,7 +81,7 @@ describe("canonical reversible archive lifecycle", () => {
     expect(first.result).toMatchObject({ changed: 1, archive: { state: "archived", revision: 1 } });
     expect((await expand()).results).toHaveLength(0);
     const candidates = [{ obsId: "m", sessionId: "s" }, { obsId: "o", sessionId: "s" }];
-    expect(await createSearchCandidateSelection(f.kv, { project: "p" }).select(candidates, 10)).toEqual([candidates[1]]);
+    expect(await createSearchCandidateSelection(f.kv, { project: "p" }).select(candidates, 10)).toEqual([{ ...candidates[1], layer: "observation" }]);
     expect(await changeArchiveState(f.kv, first.accepted)).toMatchObject({ changed: 0 });
     expect(await f.kv.get(KV.memories, "m")).toEqual(f.memory);
     expect(await f.kv.get(KV.observations("s"), "o")).toEqual(f.observation);
@@ -84,7 +89,9 @@ describe("canonical reversible archive lifecycle", () => {
     const restored = await apply(f.kv, { ...request, action: "restore" });
     expect(restored.result).toMatchObject({ changed: 1, archive: { state: "restored", revision: 2 } });
     expect((await expand()).results).toHaveLength(1);
-    expect(await createSearchCandidateSelection(f.kv, { project: "p" }).select(candidates, 10)).toEqual(candidates);
+    expect(await createSearchCandidateSelection(f.kv, { project: "p" }).select(candidates, 10)).toEqual([
+      { ...candidates[0], layer: "memory" }, { ...candidates[1], layer: "observation" },
+    ]);
     expect(((await queryAudit(f.kv as never)).entries).length).toBe(2);
   });
 

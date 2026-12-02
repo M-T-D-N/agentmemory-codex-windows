@@ -1,7 +1,7 @@
 {
   "name": "agentmemory",
-  "version": "0.9.30",
-  "description": "Upstream-compatible AgentMemory plugin bundled with the independent Windows/Codex downstream. 12 hooks, 58 MCP tools, 17 skills, real-time viewer.",
+  "version": "0.9.34",
+  "description": "Upstream-compatible plugin bundled with AgentMemory for Codex on Windows. Includes 58 MCP tools, 17 skills and the local viewer.",
   "author": {
     "name": "M-T-D-N",
     "url": "https://github.com/M-T-D-N"

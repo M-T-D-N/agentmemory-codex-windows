@@ -1,3 +1,4 @@
+import { listenForFetch } from "./helpers/http-port.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -31,7 +32,7 @@ describe("bundled Antigravity bridge", () => {
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ context: "Synthetic recalled decision" }));
     });
-    await new Promise<void>((done) => server!.listen(0, "127.0.0.1", done));
+    await listenForFetch(server);
     const port = (server.address() as { port: number }).port;
     const transcriptPath = join(root, "transcript.jsonl");
     writeFileSync(

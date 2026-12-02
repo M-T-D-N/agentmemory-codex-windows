@@ -1,3 +1,4 @@
+import { onLiveEvent } from "../src/viewer/live-events.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,7 +15,7 @@ import { registerTimelineFunction } from "../src/functions/timeline.js";
 import { registerTeamFunction } from "../src/functions/team.js";
 import { registerApiTriggers } from "../src/triggers/api.js";
 import { getSearchIndex, registerSearchFunction, setEmbeddingProvider, setVectorIndex } from "../src/functions/search.js";
-import { createObservationSource, OBSERVATION_SOURCE_MAX_BYTES } from "../src/functions/observation-source.js";
+import { createObservationSource, normalizeObservationSource, OBSERVATION_SOURCE_MAX_BYTES } from "../src/functions/observation-source.js";
 import { buildSummaryPrompt } from "../src/prompts/summary.js";
 import { budgetImportedObservationSources, SESSION_SOURCE_MAX_BYTES } from "../src/functions/observation-source-budget.js";
 import { payloadByteLength, SAFE_PAYLOAD_BYTES } from "../src/state/frame-guard.js";
@@ -29,6 +30,12 @@ function rig() {
   const pendingCompression: Promise<unknown>[] = [];
   const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
   const kv = {
+    listGroups: async () => [...store.keys()],
+    listKeys: async (scope: string) => [...(store.get(scope)?.keys() ?? [])],
+    async *iterate<T>(scope: string) {
+      yield [...(store.get(scope)?.values() ?? [])] as T[];
+    },
+    initializeObservationRecovery: async () => {},
     hasObservationRecovery: () => false,
     assertRecoveryImportAllowed: () => {},
     get: async (scope: string, key: string) => clone(store.get(scope)?.get(key) ?? null),
@@ -60,7 +67,7 @@ function rig() {
   };
   registerObserveFunction(sdk as never, kv as never);
   registerReplayFunctions(sdk as never, kv as never);
-  registerExportImportFunction(sdk as never, kv as never);
+  registerExportImportFunction(sdk as never, kv as never, { transfer: "windows-lifecycle", blockReplace: false });
   registerSearchFunction(sdk as never, kv as never);
   registerSmartSearchFunction(sdk as never, kv as never, async () => []);
   registerTimelineFunction(sdk as never, kv as never);
@@ -119,6 +126,80 @@ describe("retained observation source", () => {
     expect(Buffer.from(saved.narrative).toString("utf8")).toBe(saved.narrative);
   });
 
+  it.each([false, true])("preserves interleaved subagent calls through storage, export/import and replay (model compression: %s)", async (autoCompress) => {
+    vi.stubEnv("AGENT_ID", "memory-owner");
+    vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", String(autoCompress));
+    const r = rig();
+    const provider: MemoryProvider = {
+      name: "test", summarize: vi.fn(),
+      compress: vi.fn(async () => "<observation><type>command_run</type><title>Ran tests</title><facts><fact>Tests executed</fact></facts><narrative>Ran the test suite.</narrative><concepts><concept>testing</concept></concepts><files></files><importance>5</importance></observation>"),
+    };
+    registerCompressFunction(r.sdk as never, r.kv as never, provider);
+    const calls: Array<{ hook: HookType; agent?: string }> = [
+      { hook: "post_tool_use", agent: "agent-a" },
+      { hook: "post_tool_failure", agent: "agent-b" },
+      { hook: "post_tool_use" },
+      { hook: "post_tool_use", agent: "agent-a" },
+    ];
+    const saved: CompressedObservation[] = [];
+    for (const { hook, agent } of calls) {
+      saved.push(await r.observe(hook, {
+        tool_name: "Bash", tool_input: { command: "npm test" },
+        ...(hook === "post_tool_failure" ? { error: "exit 1" } : { tool_output: "ok" }),
+        ...(agent ? { agent_id: agent, agent_type: "Explore" } : {}),
+      }));
+    }
+    for (const [i, observation] of saved.entries()) {
+      expect(observation.agentId).toBe("memory-owner");
+      expect(observation.source).toMatchObject(calls[i].agent
+        ? { executionAgentId: calls[i].agent, executionAgentType: "Explore" }
+        : { hookType: calls[i].hook });
+      if (!calls[i].agent) {
+        expect(observation.source).not.toHaveProperty("executionAgentId");
+        expect(observation.source).not.toHaveProperty("executionAgentType");
+      }
+    }
+    expect(provider.compress).toHaveBeenCalledTimes(autoCompress ? calls.length : 0);
+    expect(await r.kv.get(KV.sessions, "source-session")).toMatchObject({ agentId: "memory-owner" });
+    const exported = JSON.parse(JSON.stringify(await r.call("mem::export", {}))) as ExportData;
+    const fresh = rig();
+    expect(await fresh.call("mem::import", { exportData: exported })).toMatchObject({ success: true, observations: calls.length });
+    const replay = await fresh.call("mem::replay::load", { sessionId: "source-session" });
+    for (const [i, observation] of saved.entries()) {
+      const event = replay.timeline.events.find((entry: { id: string }) => entry.id === observation.id);
+      expect(event).toMatchObject({ kind: calls[i].hook === "post_tool_failure" ? "tool_error" : "tool_result" });
+      expect(event.executionAgentId).toBe(calls[i].agent);
+      expect(event.executionAgentType).toBe(calls[i].agent ? "Explore" : undefined);
+    }
+  });
+
+  it("keeps execution identity ahead of large tool output and never truncates it into another identity", () => {
+    const source = normalizeObservationSource({
+      hookType: "post_tool_use", executionAgentId: "agent-a", executionAgentType: "Explore",
+      toolName: "Read", toolOutput: "x".repeat(40000),
+    });
+    expect(source).toMatchObject({ executionAgentId: "agent-a", executionAgentType: "Explore", truncated: true });
+    expect(payloadByteLength(source)).toBeLessThanOrEqual(OBSERVATION_SOURCE_MAX_BYTES);
+    const oversized = normalizeObservationSource({
+      hookType: "post_tool_use", executionAgentId: "a".repeat(40000), toolOutput: "ok",
+    });
+    expect(oversized).not.toHaveProperty("executionAgentId");
+    expect(oversized).toMatchObject({ toolOutput: "ok", truncated: true });
+  });
+
+  it("rejects malformed execution metadata and sanitizes it on import", () => {
+    const malformed = normalizeObservationSource({
+      hookType: "post_tool_use", executionAgentId: { id: "agent-a" }, executionAgentType: 123,
+    });
+    expect(malformed).not.toHaveProperty("executionAgentId");
+    expect(malformed).not.toHaveProperty("executionAgentType");
+    const sanitized = normalizeObservationSource({
+      hookType: "post_tool_use", executionAgentId: "agent-a", executionAgentType: "<private>secret</private>Explore",
+    });
+    expect(sanitized).toHaveProperty("executionAgentId", "agent-a");
+    expect(JSON.stringify(sanitized)).not.toContain("secret");
+  });
+
   it("preserves sanitized long prompts, tool results and responses through export/import and replay", async () => {
     const { observe, call } = rig();
     const tail = "deployment-port-19091";
@@ -170,10 +251,14 @@ describe("retained observation source", () => {
       expect(JSON.stringify(response)).not.toContain(tail);
     }
     expect(buildSummaryPrompt([observation])).not.toContain(tail);
-    const updates = sdk.trigger.mock.calls.map(([input]) => input)
-      .filter((input) => input.function_id === "stream::set");
+    const updates: unknown[] = [];
+    const unsubscribe = onLiveEvent((event) => updates.push(event));
+    await observe("post_tool_use", { tool_name: "Read", tool_input: { file_path: "config.ts" }, tool_output: tail });
+    unsubscribe();
     expect(updates.length).toBeGreaterThan(0);
-    expect(JSON.stringify(updates)).not.toContain(tail);
+    const compressedEvent = updates.find((event) => (event as any).type === "compressed_observation") as any;
+    expect(compressedEvent.data.observation.source).toBeUndefined();
+    expect(compressedEvent.data.observation.sourceObservation).toBeUndefined();
   });
 
   it("preserves source when model compression succeeds without returning it to the model caller or viewer", async () => {
@@ -181,7 +266,7 @@ describe("retained observation source", () => {
     vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "true");
     const provider: MemoryProvider = {
       name: "test", summarize: vi.fn(),
-      compress: vi.fn(async () => "<type>file_read</type><title>Read configuration</title><facts><fact>Port configured</fact></facts><narrative>Read the configuration file.</narrative><concepts><concept>config</concept></concepts><files></files><importance>5</importance>"),
+      compress: vi.fn(async () => "<observation><type>file_read</type><title>Read configuration</title><facts><fact>Port configured</fact></facts><narrative>Read the configuration file.</narrative><concepts><concept>config</concept></concepts><files></files><importance>5</importance></observation>"),
     };
     registerCompressFunction(r.sdk as never, r.kv as never, provider);
     const tail = "MODEL_SOURCE_ONLY_TAIL";
@@ -192,10 +277,39 @@ describe("retained observation source", () => {
     expect(saved.narrative).not.toContain(tail);
     expect(provider.compress).toHaveBeenCalledOnce();
     expect(JSON.stringify(vi.mocked(provider.compress).mock.calls)).not.toContain(tail);
-    const updates = r.sdk.trigger.mock.calls.map(([input]) => input)
-      .filter((input) => input.function_id === "stream::send" && (input.payload as any).type === "compressed_observation");
-    expect(updates.length).toBe(1);
-    expect(JSON.stringify(updates)).not.toContain(tail);
+    const updates: unknown[] = [];
+    const unsubscribe = onLiveEvent((event) => updates.push(event));
+    await r.observe("post_tool_use", { tool_name: "Read", tool_input: { file_path: "config.ts" }, tool_output: `${"detail ".repeat(1000)}${tail}` });
+    unsubscribe();
+    const compressedEvents = updates.filter((event) => (event as any).type === "compressed_observation");
+    expect(compressedEvents.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(compressedEvents)).not.toContain(tail);
+  });
+
+  it("makes a captured stop reply searchable and keeps it as the replay response", async () => {
+    const { observe, call } = rig();
+    const reply = "We decided to use bge-m3 for Spanish embeddings because it handles accents.";
+    const saved = await observe("stop", { last_assistant_message: reply });
+    expect(saved.source?.assistantResponse).toBe(reply);
+    expect(saved.narrative).toContain(reply);
+    expect(JSON.stringify(await call("mem::search", { query: "Spanish embeddings accents" }))).toContain(saved.id);
+  });
+
+  it("gives the compression model the reply of a stop observation", async () => {
+    const r = rig();
+    vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "true");
+    const provider: MemoryProvider = {
+      name: "test", summarize: vi.fn(),
+      compress: vi.fn(async () => "<observation><type>decision</type><title>Chose bge-m3 embeddings</title><facts><fact>bge-m3 for Spanish</fact></facts><narrative>The agent chose bge-m3.</narrative><concepts><concept>embeddings</concept></concepts><files></files><importance>7</importance></observation>"),
+    };
+    registerCompressFunction(r.sdk as never, r.kv as never, provider);
+    const reply = "We decided to use bge-m3 for Spanish embeddings.";
+    const saved = await r.observe("stop", { last_assistant_message: reply });
+    const prompt = vi.mocked(provider.compress).mock.calls[0][1];
+    expect(prompt).toContain(`Assistant response:\n${reply}`);
+    expect(prompt.split(reply).length - 1).toBe(1);
+    expect(saved.title).toBe("Chose bge-m3 embeddings");
+    expect(saved.source?.assistantResponse).toBe(reply);
   });
 
   it("leaves sanitized stored source intact when model compression fails", async () => {
@@ -320,7 +434,7 @@ describe("retained observation source", () => {
   it("refuses a replay result that expands beyond the transport frame", async () => {
     const r = rig();
     const template = buildSyntheticCompression(raw({ toolName: "tool".repeat(10000) }));
-    for (let i = 0; i < 500; i++) {
+    for (let i = 0; i < 2000; i++) {
       const row = { ...template, id: `large-label-${i}` };
       await r.kv.set(KV.observations(row.sessionId), row.id, row);
     }

@@ -103,6 +103,28 @@ describe("mem::observe auto-compress gate (#138)", () => {
     expect(compressCalls).toHaveLength(0);
   });
 
+  it("AGENTMEMORY_RELEASE_GATE_FAIL_OBSERVE__ rejects only captures that contain the marker", async () => {
+    process.env["AGENTMEMORY_RELEASE_GATE_FAIL_OBSERVE__"] = "gate-marker-x";
+    try {
+      const { registerObserveFunction } = await import("../src/functions/observe.js");
+      const sdk = mockSdk();
+      const kv = mockKV();
+      registerObserveFunction(sdk as never, kv as never);
+      const rejected = await sdk.trigger("mem::observe", validPayload({ data: { tool_name: "Bash", tool_output: "ran gate-marker-x" } }));
+      expect(rejected).toMatchObject({ success: false });
+      expect(kv.store.get("mem:obs:ses_test")?.size ?? 0).toBe(0);
+      const kept = (await sdk.trigger("mem::observe", validPayload())) as { observationId?: string };
+      expect(kept.observationId).toMatch(/^obs_/);
+
+      const managed = mockSdk();
+      registerObserveFunction(managed as never, Object.assign(mockKV(), { usesManagedState: true }) as never);
+      const managedEvent = await managed.trigger("mem::observe", validPayload({ data: { tool_name: "Bash", tool_output: "ran gate-marker-x" } }));
+      expect(managedEvent).toMatchObject({ observationId: expect.stringMatching(/^obs_/) });
+    } finally {
+      delete process.env["AGENTMEMORY_RELEASE_GATE_FAIL_OBSERVE__"];
+    }
+  });
+
   it("default: stores a synthetic CompressedObservation with the raw-derived fields", async () => {
     const { registerObserveFunction } = await import(
       "../src/functions/observe.js"
@@ -260,6 +282,36 @@ describe("buildSyntheticCompression", () => {
     expect(assistant.narrative).toBe(response);
   });
 
+  it("puts the assistant reply of a stop observation into the narrative", async () => {
+    const { buildSyntheticCompression } = await import(
+      "../src/functions/compress-synthetic.js"
+    );
+    const synth = buildSyntheticCompression({
+      id: "obs_5",
+      sessionId: "ses_1",
+      timestamp: new Date().toISOString(),
+      hookType: "stop",
+      assistantResponse: "We decided to use bge-m3 for Spanish embeddings.",
+      raw: {},
+    });
+    expect(synth.narrative).toBe("We decided to use bge-m3 for Spanish embeddings.");
+  });
+
+  it("keeps the opening and the end of a long reply without splitting a character", async () => {
+    const { buildSyntheticCompression } = await import(
+      "../src/functions/compress-synthetic.js"
+    );
+    const synth = buildSyntheticCompression({
+      id: "obs_6",
+      sessionId: "ses_1",
+      timestamp: new Date().toISOString(),
+      hookType: "stop",
+      assistantResponse: "a".repeat(199) + "😀" + "b".repeat(3000) + "😀" + "c".repeat(198),
+      raw: {},
+    });
+    expect(synth.narrative).toBe("a".repeat(199) + "…" + "c".repeat(198));
+  });
+
   it("maps post_tool_failure to the error type even with no tool name", async () => {
     const { buildSyntheticCompression } = await import(
       "../src/functions/compress-synthetic.js"
@@ -272,5 +324,17 @@ describe("buildSyntheticCompression", () => {
       raw: {},
     });
     expect(synth.type).toBe("error");
+  });
+});
+
+describe("buildCompressionPrompt", () => {
+  it("gives the model the assistant reply of a stop observation", async () => {
+    const { buildCompressionPrompt } = await import("../src/prompts/compression.js");
+    const prompt = buildCompressionPrompt({
+      hookType: "stop",
+      assistantResponse: "We decided to use bge-m3 for Spanish embeddings.",
+      timestamp: "2026-10-03T15:23:24.000Z",
+    });
+    expect(prompt).toContain("Assistant response:\nWe decided to use bge-m3 for Spanish embeddings.");
   });
 });

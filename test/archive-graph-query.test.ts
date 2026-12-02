@@ -3,6 +3,8 @@ import { mockKV, mockSdk } from "./helpers/mocks.js";
 import { KV } from "../src/state/schema.js";
 import { registerGraphFunction } from "../src/functions/graph.js";
 import { changeArchiveState } from "../src/functions/archive.js";
+import { GraphIndexMigrationController } from "../src/state/graph-index-migration.js";
+import { indexObservationSession } from "../src/state/obs-index.js";
 import { GraphRetrieval } from "../src/functions/graph-retrieval.js";
 import type { ArchiveTarget, GraphQueryResult } from "../src/types.js";
 
@@ -28,6 +30,59 @@ async function fixture() {
 }
 
 describe("archive-aware graph query and traversal", () => {
+  it("binds page and node reads to a maintained index publication and archive revision", async () => {
+    const f = await fixture();
+    const project = "p";
+    const page = await f.query({ project, limit: 1 });
+    const point = await f.query({ project, startNodeId: "c", limit: 1 });
+    expect(page.graphRevision).toMatch(/^[0-9a-f]{64}$/);
+    expect(point.graphRevision).toBe(page.graphRevision);
+    expect((await f.query({ project: "unrelated" })).graphRevision).not.toBe(page.graphRevision);
+    await f.change({ kind: "graph_node", id: "a" });
+    const archived = await f.query({ project });
+    expect(archived.graphRevision).toMatch(/^[0-9a-f]{64}$/);
+    expect(archived.graphRevision).not.toBe(page.graphRevision);
+    expect(archived.graphEpoch).toBe(page.graphEpoch);
+  });
+  it("cannot combine disjoint nodes from two equal-count index publications in the same epoch", async () => {
+    const f = await fixture();
+    const project = "p";
+    const before = await f.query({ project });
+    const oldNode = before.nodes.find(n => n.id === "a")!;
+    expect((await f.query({ project, startNodeId: oldNode.id })).graphRevision).toBe(before.graphRevision);
+    expect(before.nodes.map(n => n.id)).not.toContain("replacement");
+    await f.kv.delete(KV.graphNodes, oldNode.id);
+    await f.kv.set(KV.graphNodes, "replacement", { ...oldNode, id: "replacement", name: "Synthetic replacement" });
+    await f.sdk.trigger("mem::graph-snapshot-rebuild", { force: true });
+    const after = await f.query({ project });
+    expect(after.totalNodes).toBe(before.totalNodes);
+    expect(after.graphEpoch).toBe(before.graphEpoch);
+    expect(after.graphRevision).toMatch(/^[0-9a-f]{64}$/);
+    expect(after.graphRevision).not.toBe(before.graphRevision);
+    expect(after.nodes.map(n => n.id)).not.toContain(oldNode.id);
+    const point = await f.query({ project, startNodeId: "replacement" });
+    expect(point.nodes.map(n => n.id)).toContain("replacement");
+    expect(point.graphRevision).toBe(after.graphRevision);
+  });
+  it("withholds the revision for a legacy unbound manifest and for unstable source visibility", async () => {
+    const f = await fixture();
+    const project = "p";
+    const manifest = await f.kv.get<Record<string, unknown>>(KV.graphQueryManifest, "current");
+    const { publicationId, ...legacy } = manifest!;
+    expect(publicationId).toBeTruthy();
+    await f.kv.set(KV.graphQueryManifest, "current", legacy);
+    expect((await f.query({ project })).graphRevision).toBeUndefined();
+    await f.kv.set(KV.graphQueryManifest, "current", manifest);
+    const originalGet = f.kv.get;
+    let reads = 0;
+    f.kv.get = async (scope, key) => {
+      if (scope === KV.sessions && key === "s" && ++reads > 1) return { id: "s", captureExcluded: true } as any;
+      return originalGet(scope, key);
+    };
+    const unstable = await f.query({ project, startNodeId: "a", limit: 1 });
+    expect(unstable).toMatchObject({ nodes: [], edges: [], totalsExact: false });
+    expect(unstable.graphRevision).toBeUndefined();
+  });
   it("bounds a high-degree walk before hydration and never labels its inventory complete", async () => {
     const f = await fixture();
     for (let i = 0; i < 180; i++) {
@@ -82,6 +137,16 @@ describe("archive-aware graph query and traversal", () => {
   });
   it("excludes archived edges from indexed and temporal paths and changes the inventory revision on restore", async () => {
     const f = await fixture();
+    const stamp = "2026-09-13T00:00:00Z";
+    await f.kv.set(KV.sessions, "s", { id: "s", project: "p", cwd: "/p", status: "completed", startedAt: stamp, observationCount: 1 });
+    await f.kv.set(KV.observations("s"), "o", { id: "o", sessionId: "s", project: "p", type: "decision", title: "Synthetic source", timestamp: stamp });
+    await indexObservationSession(f.kv as never, "o", "s");
+    const migration = new GraphIndexMigrationController(f.kv as never);
+    await migration.start({ allowLegacyScan: true });
+    await migration.waitForIdle();
+    expect(await migration.status()).toMatchObject({ ready: true });
+    const temporal = new GraphRetrieval(f.kv as never);
+    expect((await temporal.temporalQuery("Concept a")).currentState.map(edge => edge.id)).toEqual(["ab"]);
     const before = await f.query({ project: "p", edgeLimit: 1 });
     await f.change({ kind: "graph_edge", id: "ab" });
     const hidden = await f.query({ project: "p", edgeLimit: 1 });
@@ -89,7 +154,6 @@ describe("archive-aware graph query and traversal", () => {
     expect(hidden).toMatchObject({ totalEdges: 1, edgeTruncated: false, edgeInventoryExact: true });
     expect(hidden.edgeInventoryRevision).not.toEqual(before.edgeInventoryRevision);
     expect((await f.query({ startNodeId: "a" })).nodes.map(row => row.id)).toEqual(["a"]);
-    const temporal = new GraphRetrieval(f.kv as never);
     expect(await temporal.temporalQuery("Concept a")).toMatchObject({ currentState: [], history: [] });
     await f.change({ kind: "graph_edge", id: "ab" }, "restore");
     expect((await temporal.temporalQuery("Concept a")).currentState).toHaveLength(1);
@@ -135,12 +199,12 @@ describe("archive-aware graph query and traversal", () => {
     f.kv.list = async scope => { if (scope === KV.archiveStates) throw Error("Archive unavailable"); return list(scope); };
     await expect(f.query()).rejects.toThrow("Archive unavailable");
   });
-  it("reads lifecycle metadata once per query and once more only for exact edge stability", async () => {
+  it("reads archive metadata again before returning exact scoped results or exact edge pages", async () => {
     const f = await fixture(), list = f.kv.list;
     const scopes: string[] = [];
     f.kv.list = async scope => { scopes.push(scope); return list(scope); };
     await f.query({ project: "p" });
-    expect(scopes).toEqual([KV.archiveStates]);
+    expect(scopes).toEqual([KV.archiveStates, KV.archiveStates]);
     scopes.length = 0;
     await f.query({ project: "p", edgeLimit: 1 });
     expect(scopes).toEqual([KV.archiveStates, KV.archiveStates]);

@@ -6,8 +6,9 @@ import type {
   Memory,
   MemoryProvider,
 } from "../types.js";
-import { KV, generateId } from "../state/schema.js";
+import { KV, generateId, jaccardSimilarity } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
+import { collectAll } from "../state/kv.js";
 import {
   SEMANTIC_MERGE_SYSTEM,
   buildSemanticMergePrompt,
@@ -15,9 +16,13 @@ import {
   buildProceduralExtractionPrompt,
 } from "../prompts/consolidation.js";
 import { recordAudit } from "./audit.js";
-import { CONSOLIDATION_LAST_RUN_KEY } from "./consolidation-status.js";
-import { getConsolidationDecayDays, isConsolidationEnabled } from "../config.js";
+import { CONSOLIDATION_LAST_RUN_KEY, PROCEDURAL_MIN_SESSIONS_PER_PATTERN, patternFrequency } from "./consolidation-status.js";
+import { getConsolidationDecayDays, getReflectBudgetMs, isConsolidationEnabled } from "../config.js";
 import { logger } from "../logger.js";
+import { REFLECT_CALL_GRACE_MS } from "./reflect.js";
+
+// Covers reflect's reads and writes around its LLM calls.
+const REFLECT_TRIGGER_HEADROOM_MS = 60_000;
 
 function applyDecay(
   items: Array<{
@@ -50,6 +55,50 @@ function applyDecay(
 }
 
 const DECAY_STRENGTH_EPSILON = 1e-9;
+const KNOWN_FACTS_IN_PROMPT = 40;
+const SEMANTIC_DUPLICATE_SIMILARITY = 0.8;
+
+const MEANING_WORDS = new Set(["not", "no", "never", "none", "neither", "nor", "without", "cannot", "except", "unless", "only"]);
+
+function factWords(text: string): string[] {
+  return text.normalize("NFC").toLowerCase().split(/[^\p{L}\p{N}']+/u).filter(Boolean);
+}
+
+function changesMeaning(word: string): boolean {
+  return /\p{N}/u.test(word) || MEANING_WORDS.has(word) || word.endsWith("n't");
+}
+
+export function isRestatement(a: string, b: string): boolean {
+  const wordsA = factWords(a);
+  const wordsB = factWords(b);
+  const [short, long] = wordsA.length <= wordsB.length ? [wordsA, wordsB] : [wordsB, wordsA];
+  let matched = 0;
+  const added: string[] = [];
+  for (const word of long) {
+    if (matched < short.length && word === short[matched]) matched++;
+    else added.push(word);
+  }
+  return matched === short.length && !added.some(changesMeaning);
+}
+
+export function matchSemanticFact(existing: SemanticMemory[], fact: string, ref?: string): SemanticMemory | undefined {
+  const referenced = ref ? existing.find((s) => s.id === ref) : undefined;
+  if (referenced) return referenced;
+  const lower = fact.toLowerCase();
+  let best: SemanticMemory | undefined;
+  let bestScore = SEMANTIC_DUPLICATE_SIMILARITY;
+  for (const s of existing) {
+    if (typeof s.fact !== "string") continue;
+    const candidate = s.fact.toLowerCase();
+    if (candidate === lower) return s;
+    const score = jaccardSimilarity(candidate, lower);
+    if (score >= bestScore && isRestatement(candidate, lower)) {
+      best = s;
+      bestScore = score;
+    }
+  }
+  return best;
+}
 
 function strengthChanged(before: number, after: number): boolean {
   return Math.abs(after - before) > DECAY_STRENGTH_EPSILON;
@@ -86,7 +135,7 @@ export function registerConsolidationPipelineFunction(
   sdk.registerFunction("mem::consolidate-pipeline", 
     async (data?: { tier?: string; force?: boolean; project?: string }) => {
       if (!data?.force && !isConsolidationEnabled()) {
-        return { success: false, skipped: true, reason: "Consolidation disabled: set CONSOLIDATION_ENABLED=true or configure an LLM provider (ANTHROPIC_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY / MINIMAX_API_KEY, or AGENTMEMORY_ALLOW_AGENT_SDK=true). OPENAI_BASE_URL alone only points an OpenAI key at another server; it is not a provider." };
+        return { success: false, skipped: true, reason: "Consolidation disabled: set CONSOLIDATION_ENABLED=true or choose an LLM provider (AGENTMEMORY_LLM_PROVIDER=anthropic, openai, gemini, openrouter or minimax with that provider's key, or AGENTMEMORY_ALLOW_AGENT_SDK=true). A provider key alone does not turn on LLM use." };
       }
       const tier = data?.tier || "all";
       const decayDays = getConsolidationDecayDays();
@@ -94,7 +143,7 @@ export function registerConsolidationPipelineFunction(
 
       if (tier === "all" || tier === "semantic") {
         const summaries = await kv.list<SessionSummary>(KV.summaries);
-        const existingSemantic = await kv.list<SemanticMemory>(KV.semantic);
+        const existingSemantic = await collectAll<SemanticMemory>(kv, KV.semantic);
 
         if (summaries.length >= 5) {
           const recentSummaries = summaries
@@ -105,12 +154,18 @@ export function registerConsolidationPipelineFunction(
             )
             .slice(0, 20);
 
+          const known = existingSemantic
+            .filter((s) => s && typeof s.id === "string" && typeof s.fact === "string")
+            .sort((a, b) => (b.strength ?? 0) - (a.strength ?? 0) || (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""))
+            .slice(0, KNOWN_FACTS_IN_PROMPT)
+            .map((s) => ({ id: s.id, fact: s.fact.slice(0, 300) }));
           const prompt = buildSemanticMergePrompt(
             recentSummaries.map((s) => ({
               title: s.title,
               narrative: s.narrative,
               concepts: s.concepts,
             })),
+            known,
           );
 
           try {
@@ -119,19 +174,19 @@ export function registerConsolidationPipelineFunction(
               prompt,
             );
 
-            const factRegex = /<fact\s+confidence="([^"]+)">([^<]+)<\/fact>/g;
+            const factRegex = /<fact\b([^>]*)>([^<]+)<\/fact>/g;
             let match;
             let newFacts = 0;
             const now = new Date().toISOString();
 
             while ((match = factRegex.exec(response)) !== null) {
-              const parsedConf = parseFloat(match[1]);
-              const confidence = Number.isNaN(parsedConf) ? 0.5 : parsedConf;
+              const attrs = match[1];
+              const parsedConf = parseFloat(/confidence="([^"]*)"/.exec(attrs)?.[1] ?? "");
+              const confidence = Number.isNaN(parsedConf) ? 0.5 : Math.min(1, Math.max(0, parsedConf));
               const fact = match[2].trim();
+              if (!fact) continue;
 
-              const existing = existingSemantic.find(
-                (s) => s.fact.toLowerCase() === fact.toLowerCase(),
-              );
+              const existing = matchSemanticFact(existingSemantic, fact, /ref="([^"]*)"/.exec(attrs)?.[1]);
               if (existing) {
                 existing.accessCount++;
                 existing.lastAccessedAt = now;
@@ -152,6 +207,7 @@ export function registerConsolidationPipelineFunction(
                   updatedAt: now,
                 };
                 await kv.set(KV.semantic, sem.id, sem);
+                existingSemantic.push(sem);
                 newFacts++;
               }
             }
@@ -171,10 +227,23 @@ export function registerConsolidationPipelineFunction(
 
       if (tier === "all" || tier === "reflect") {
         try {
-          const reflectResult = await sdk.trigger({ function_id: "mem::reflect", payload: {
-            maxClusters: 10,
-            project: data?.project,
-          } });
+          // Reflect makes one LLM call per cluster, one after another. It
+          // stops starting calls when its budget runs short and skips clusters
+          // whose evidence has not changed, so a slow provider finishes the
+          // work over several runs. The wait covers the budget and the grace
+          // a call started within it may use, so the pipeline never gives up
+          // on a reflect that is still running.
+          const budgetMs = getReflectBudgetMs();
+          const reflectResult = await sdk.trigger({
+            function_id: "mem::reflect",
+            payload: {
+              maxClusters: 10,
+              project: data?.project,
+              budgetMs,
+              skipUnchanged: true,
+            },
+            timeoutMs: budgetMs + REFLECT_CALL_GRACE_MS + REFLECT_TRIGGER_HEADROOM_MS,
+          });
           results.reflect = reflectResult;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -184,14 +253,14 @@ export function registerConsolidationPipelineFunction(
       }
 
       if (tier === "all" || tier === "procedural") {
-        const memories = await kv.list<Memory>(KV.memories);
+        const memories = await collectAll<Memory>(kv, KV.memories);
         const patterns = memories
           .filter((m) => m.isLatest && m.type === "pattern")
           .map((m) => ({
             content: m.content,
-            frequency: m.sessionIds.length || 1,
+            frequency: patternFrequency(m),
           }))
-          .filter((p) => p.frequency >= 2);
+          .filter((p) => p.frequency >= PROCEDURAL_MIN_SESSIONS_PER_PATTERN);
 
         if (patterns.length >= 2) {
           const prompt = buildProceduralExtractionPrompt(patterns);
@@ -207,8 +276,8 @@ export function registerConsolidationPipelineFunction(
             let match;
             let newProcs = 0;
             const now = new Date().toISOString();
-            const existingProcs = await kv.list<ProceduralMemory>(
-              KV.procedural,
+            const existingProcs = await collectAll<ProceduralMemory>(
+              kv, KV.procedural,
             );
 
             while ((match = procRegex.exec(response)) !== null) {
@@ -265,8 +334,8 @@ export function registerConsolidationPipelineFunction(
       }
 
       if (tier === "all" || tier === "decay") {
-        const semantic = await kv.list<SemanticMemory>(KV.semantic);
-        const procedural = await kv.list<ProceduralMemory>(KV.procedural);
+        const semantic = await collectAll<SemanticMemory>(kv, KV.semantic);
+        const procedural = await collectAll<ProceduralMemory>(kv, KV.procedural);
 
         const semanticResult = await decayAndWriteChanged(
           kv,

@@ -1,8 +1,9 @@
+import { requestSummaryRefresh } from "./summary-state.js";
 import { getSessionSweepStaleHours } from "../config.js";
 import type { Session } from "../types.js";
 import { KV } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
-import { withKeyedLock } from "../state/keyed-mutex.js";
+import { isKeyedLockHeld, withKeyedLock } from "../state/keyed-mutex.js";
 
 export interface SessionStartInput {
   sessionId: string;
@@ -65,7 +66,7 @@ export function advanceSessionActivity(
   return { ...session, lastActivityAt: timestamp };
 }
 
-function isCompleteSessionRecord(
+export function isCompleteSessionRecord(
   value: Session | null,
   sessionId: string,
 ): value is Session {
@@ -93,24 +94,28 @@ export function completeExistingSession(
   kv: StateKV,
   sessionId: string,
   now = new Date().toISOString(),
+  options: { refreshSummary?: boolean } = {},
 ): Promise<SessionEndResult> {
   if (typeof sessionId !== "string" || !sessionId.trim()) {
     return Promise.resolve({ success: false, error: "session_not_found" });
   }
-  return withKeyedLock(sessionLifecycleLockKey(sessionId), async () => {
+  const key = sessionLifecycleLockKey(sessionId);
+  const finish = async (): Promise<SessionEndResult> => {
     const existing = await kv.get<Session>(KV.sessions, sessionId);
     if (!existing) return { success: false, error: "session_not_found" };
     if (!isCompleteSessionRecord(existing, sessionId)) {
       return { success: false, error: "session_invalid" };
     }
     if (existing.status === "completed") return { success: false, error: "already_completed" };
+    if (options.refreshSummary) await requestSummaryRefresh(kv, sessionId);
     const session = await kv.update<Session>(KV.sessions, sessionId, [
       { type: "set", path: "endedAt", value: now },
       { type: "set", path: "updatedAt", value: now },
       { type: "set", path: "status", value: "completed" },
     ]);
     return { success: true, session };
-  });
+  };
+  return isKeyedLockHeld(key) ? finish() : withKeyedLock(key, finish);
 }
 
 /**

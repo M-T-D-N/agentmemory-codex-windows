@@ -1,19 +1,18 @@
 {
   "schema_version": 1,
   "repository": "https://github.com/rohitg00/agentmemory",
-  "tag": "v0.9.30",
-  "tag_object": "8bf0c827aaaada297896b2b6efe2a64651ae9389",
-  "commit": "8bf0c827aaaada297896b2b6efe2a64651ae9389",
-  "tree": "ec1dd3c7e304d6aba618234b9d063c04757a4b6a",
+  "tag": "v0.9.34",
+  "tag_object": "edc8b497cbe5ff33bb6d411af77f0ee90d243751",
+  "commit": "edc8b497cbe5ff33bb6d411af77f0ee90d243751",
+  "tree": "22cc07aa505c180035bb8583190799b89537bb00",
   "npm_artifact": {
-    "filename": "agentmemory-0.9.30.tgz",
-    "size_bytes": 1906357,
-    "sha256": "414EC52A18A468A0DD7AD36D1A6DE8B00BFB35E1CEFAAE437EB74ABDE026735F",
-    "sha1": "70174C0713AF4C9377972FA14A29BF4156F4AFB3",
-    "integrity": "sha512-GEXVzYGPmVcOeJwA1GPHZiYhOWdjfBSfWWN9cBEHBSyRxTUGwMr67FVhzVRSKPNpa7SuN9HhNajw+bv0QeqxJQ=="
-  },
-  "build_runtime": {
-    "node": "24.19.0",
-    "package_manager": "pnpm@11.19.0"
+    "filename": "agentmemory-0.9.34.tgz",
+    "size_bytes": 2736159,
+    "sha256": "C1F71FA486913587307FE0271AA6A496A89D9D9BFF1C2681F46720712C9D827D",
+    "sha1": "FB6910571D95ABA4EC8437026720159A57EE72E4",
+    "integrity": "sha512-W6ViIUXbOMLOyJKvX9yx/8bjkR8F3TyYh2APR7bE9KrmWQN7YQ+aiT7evTZm30+84YGxH587VLSxkk/T9u5rwg==",
+    "file_count": 378,
+    "unpacked_bytes": 12201611,
+    "registry_gitHead": null
   }
 }

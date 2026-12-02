@@ -5,6 +5,8 @@
   "packaging": [
     "packaging/windows-codex/tests/synthetic-fixed-copy-failure.test.mjs",
     "packaging/windows-codex/tests/synthetic-native-source-evidence.test.mjs",
+    "packaging/windows-codex/tests/synthetic-native-binaries.test.mjs",
+    "packaging/windows-codex/tests/managed-services.test.mjs",
     "packaging/windows-codex/tests/optional-sdk-bundle.test.mjs",
     "packaging/windows-codex/tests/synthetic-launcher-contracts.test.mjs",
     "packaging/windows-codex/tests/synthetic-receipt-contracts.test.mjs",
@@ -21,6 +23,9 @@
     "packaging/windows-codex/tests/synthetic-windows-process-clock.test.mjs",
     "packaging/windows-codex/tests/synthetic-windows-resume.test.mjs",
     "packaging/windows-codex/tests/synthetic-owned-terminal.test.mjs",
-    "packaging/windows-codex/tests/synthetic-active-timeout.test.mjs"
+    "packaging/windows-codex/tests/synthetic-active-timeout.test.mjs",
+    "packaging/windows-codex/tests/synthetic-native-dispatch-budget.test.mjs",
+    "packaging/windows-codex/tests/synthetic-native-fixture-integration.test.mjs",
+    "packaging/windows-codex/tests/synthetic-preview-qualification.test.mjs"
   ]
 }

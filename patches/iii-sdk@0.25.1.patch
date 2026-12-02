@@ -1,0 +1,38 @@
+diff --git a/dist/index.cjs b/dist/index.cjs
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -2773,7 +2773,14 @@
+ 	stopMetricsReporting() {
+ 		(0, _iii_dev_helpers_observability.stopWorkerGauges)();
+ 	}
+-	onSocketClose() {
++	onSocketClose(code) {
++		const interrupted = new Set(this.invocations.keys());
++		if (!this.isShuttingDown) console.warn("[iii] Worker connection closed", { code, pendingInvocations: interrupted.size });
++		for (const invocation of this.invocations.values()) {
++			invocation.reject(new Error("iii connection closed; invocation outcome is unknown"));
++		}
++		this.invocations.clear();
++		this.messagesToSend = this.messagesToSend.filter(message => !interrupted.has(message.invocation_id));
+ 		this.stopHeartbeat();
+ 		this.ws?.removeAllListeners();
+ 		this.ws?.terminate();
+diff --git a/dist/index.mjs b/dist/index.mjs
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -2769,7 +2769,14 @@
+ 	stopMetricsReporting() {
+ 		stopWorkerGauges();
+ 	}
+-	onSocketClose() {
++	onSocketClose(code) {
++		const interrupted = new Set(this.invocations.keys());
++		if (!this.isShuttingDown) console.warn("[iii] Worker connection closed", { code, pendingInvocations: interrupted.size });
++		for (const invocation of this.invocations.values()) {
++			invocation.reject(new Error("iii connection closed; invocation outcome is unknown"));
++		}
++		this.invocations.clear();
++		this.messagesToSend = this.messagesToSend.filter(message => !interrupted.has(message.invocation_id));
+ 		this.stopHeartbeat();
+ 		this.ws?.removeAllListeners();
+ 		this.ws?.terminate();

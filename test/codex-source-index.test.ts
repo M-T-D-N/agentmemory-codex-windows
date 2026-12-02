@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { readCodexThreadIndex } from "../src/functions/codex-source-index.js";
 import { readCodexSourceIdentity } from "../src/functions/codex-source-identity.js";
+import * as physicalSources from "../src/functions/codex-source-identity.js";
 import { registerCodexSourceBacklog } from "../src/functions/codex-source-backlog.js";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 
@@ -22,7 +24,7 @@ afterEach(async () => {
 });
 
 async function fixture(rows: Array<Record<string, unknown>> = [{}]) {
-  const scratch = resolve(".tmp"); await mkdir(scratch, { recursive: true });
+  const scratch = tmpdir(); await mkdir(scratch, { recursive: true });
   const parent = await realpath(scratch);
   const root = await mkdtemp(join(parent, "codex-index-")); roots.push({ path: root, parent });
   const path = join(root, "state_5.sqlite");
@@ -42,6 +44,35 @@ async function fixture(rows: Array<Record<string, unknown>> = [{}]) {
 }
 
 describe.skipIf(!sqlite)("read-only Codex source index adapter", () => {
+  it("does not classify unconsumed native headers again after a discovery time slice", async () => {
+    const { root } = await fixture(Array.from({ length: 20 }, (_, i) => ({
+      id: `row${String(i).padStart(3, "0")}`, source: "unknown", thread_source: null,
+    })));
+    await mkdir(join(root, "sessions"));
+    for (let i = 0; i < 20; i++) await writeFile(join(root, "sessions", `rollout-original_${i}.jsonl`),
+      JSON.stringify({ type: "session_meta", payload: { id: `row${String(i).padStart(3, "0")}`,
+        cwd: root, source: "vscode", thread_source: "subagent", timestamp: "1970-01-01T00:00:01.000Z" } }) + "\n");
+    vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", root);
+    vi.stubEnv("AGENTMEMORY_WORKSPACE_ROOT", root);
+    vi.stubEnv("AGENTMEMORY_PROJECT_REGISTRY", join(root, "unused-registry.json"));
+    let time = Date.now(); const observed: string[] = [];
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => time);
+    const actual = physicalSources.withReadOnlyCodexPhysicalSource;
+    const reader = vi.spyOn(physicalSources, "withReadOnlyCodexPhysicalSource").mockImplementation(async (...args) => {
+      observed.push(args[2]); time += 150;
+      return actual(...args);
+    });
+    try {
+      const sdk = mockSdk(); registerCodexSourceBacklog(sdk as never, mockKV() as never, () => "mine");
+      let complete = false, scanned = 0;
+      for (let i = 0; i < 30 && !complete; i++) {
+        const result = await sdk.trigger("mem::codex-source-discover", {}) as { cycleComplete: boolean; scanned: number };
+        complete = result.cycleComplete; scanned += result.scanned;
+      }
+      expect(complete).toBe(true); expect(scanned).toBe(20);
+      expect(observed).toHaveLength(20); expect(new Set(observed).size).toBe(20);
+    } finally { reader.mockRestore(); clock.mockRestore(); }
+  });
   it("follows the indexed path, retains the indexed ID, and does not read titles or write the index", async () => {
     const { root, path } = await fixture([{ id: "s1" }]);
     const before = await readFile(path);

@@ -153,6 +153,23 @@ namespace AgentMemoryCodex
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        {
+            public long TotalUserTime;
+            public long TotalKernelTime;
+            public long ThisPeriodTotalUserTime;
+            public long ThisPeriodTotalKernelTime;
+            public uint TotalPageFaultCount;
+            public uint TotalProcesses;
+            public uint ActiveProcesses;
+            public uint TotalTerminatedProcesses;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool QueryInformationJobObject(IntPtr job, int informationClass, out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION information, int informationLength, IntPtr returnLength);
+
+
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern uint ResumeThread(IntPtr thread);
 
@@ -423,19 +440,16 @@ namespace AgentMemoryCodex
             }
             finally
             {
-                if (child.hThread != IntPtr.Zero) CloseHandle(child.hThread);
                 if (childCreated && !childResumed && child.hProcess != IntPtr.Zero)
                 {
-                    // This is the exact suspended process returned by CreateProcessW; it has not executed user code.
-                    TerminateProcess(child.hProcess, 1);
-                    WaitForSingleObject(child.hProcess, 5000);
+                    // Existing pre-start cleanup is limited to this exact, never-resumed suspended process.
+                    try { TerminateProcess(child.hProcess, 1); } catch { }
                 }
+                if (childCreated && child.hProcess != IntPtr.Zero) WaitForConfirmedChildExit(child.hProcess);
+                if (job != IntPtr.Zero) WaitForConfirmedEmptyJob(job);
+                if (child.hThread != IntPtr.Zero) CloseHandle(child.hThread);
                 if (child.hProcess != IntPtr.Zero) CloseHandle(child.hProcess);
-                if (job != IntPtr.Zero)
-                {
-                    // If the launcher is interrupted, closing this handle terminates only its assigned child tree.
-                    CloseHandle(job);
-                }
+                if (job != IntPtr.Zero) CloseHandle(job);
                 if (handleList != IntPtr.Zero) Marshal.FreeHGlobal(handleList);
                 if (childEnvironment != null) childEnvironment.Dispose();
                 ClearChars(environmentCharacters);
@@ -450,6 +464,41 @@ namespace AgentMemoryCodex
                 CloseIfValid(stderr);
                 GC.KeepAlive(childAssigned);
             }
+        }
+
+        private static void WaitForConfirmedChildExit(IntPtr process)
+        {
+            bool warned = false;
+            while (true)
+            {
+                try { if (WaitForSingleObject(process, INFINITE) == 0) return; }
+                catch { }
+                if (!warned) { WarnPreservedObservation("child-exit"); warned = true; }
+                Thread.Sleep(250);
+            }
+        }
+
+        private static void WaitForConfirmedEmptyJob(IntPtr job)
+        {
+            bool warned = false;
+            while (true)
+            {
+                try
+                {
+                    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION information;
+                    if (QueryInformationJobObject(job, 1, out information,
+                        Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), IntPtr.Zero) && information.ActiveProcesses == 0) return;
+                }
+                catch { }
+                if (!warned) { WarnPreservedObservation("job-empty"); warned = true; }
+                Thread.Sleep(250);
+            }
+        }
+
+        private static void WarnPreservedObservation(string operation)
+        {
+            try { Console.Error.WriteLine("AgentMemory child observation unavailable (" + operation + "); preserving the launcher and Job until completion is confirmed."); }
+            catch { }
         }
 
         private static IntPtr CreateKillOnCloseJob()

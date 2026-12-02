@@ -101,7 +101,10 @@ describe("archive visibility in ordinary context, lesson and session readers", (
     expect((await f.context({ sessionId: "current", project: "p" })).context).not.toContain("canonical archive decision");
   });
   it("fails closed on unreadable archive state instead of silently injecting or recalling hidden content", async () => {
-    const f = await fixture(), list = f.kv.list;
+    const f = await fixture(), list = f.kv.list, get = f.kv.get;
+    await f.kv.set(KV.semantic, "fact", { id: "fact", project: "p" });
+    await f.kv.set(KV.procedural, "rule", { id: "rule", project: "p" });
+    f.kv.get = async (scope, key) => { if (scope === KV.archiveStates) throw Error("archive state unavailable"); return get(scope, key); };
     f.kv.list = async scope => { if (scope === KV.archiveStates) throw Error("archive state unavailable"); return list(scope); };
     await expect(f.context({ sessionId: "current", project: "p" })).rejects.toThrow("archive state unavailable");
     await expect(f.sdk.trigger("mem::lesson-list", {})).rejects.toThrow("archive state unavailable");

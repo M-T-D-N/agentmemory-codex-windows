@@ -1,4 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { registerApiTriggers } from "../src/triggers/api.js";
+import { mockKV, mockSdk } from "./helpers/mocks.js";
 import { readFileSync } from "node:fs";
 
 // /memories and /export must support count + pagination so the
@@ -25,14 +27,16 @@ describe("memories + export pagination (#544)", () => {
     expect(api).toMatch(/Math\.min\(parsedLimit,\s*5000\)/);
   });
 
-  it("api::export passes through maxSessions + offset query params", () => {
-    expect(api).toMatch(/query_params\?\.\["maxSessions"\]/);
-    expect(api).toMatch(/query_params\?\.\["offset"\]/);
-    // The payload object is named `payload` in our handler; assert it is
-    // forwarded to mem::export rather than the previous empty object.
-    expect(api).toMatch(
-      /sdk\.trigger\(\{\s*function_id:\s*"mem::export",\s*payload,/m,
-    );
+  it("api::export passes through validated session pagination and rejects invalid input before dispatch", async () => {
+    const sdk = mockSdk();
+    registerApiTriggers(sdk as never, mockKV() as never, "test-auth");
+    const exported = vi.fn(async () => ({ success: true }));
+    sdk.registerFunction("mem::export", exported);
+    const headers = { authorization: "Bearer test-auth" };
+    expect(await sdk.trigger("api::export", { headers, query_params: { maxSessions: "2", offset: "3" } })).toMatchObject({ status_code: 200 });
+    expect(exported).toHaveBeenCalledExactlyOnceWith({ maxSessions: 2, offset: 3 });
+    expect(await sdk.trigger("api::export", { headers, query_params: { maxSessions: "0", offset: "-1" } })).toMatchObject({ status_code: 400 });
+    expect(exported).toHaveBeenCalledTimes(1);
   });
 
   it("viewer dashboard caps memories?latest fetch with limit", () => {

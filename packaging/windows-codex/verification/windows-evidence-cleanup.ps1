@@ -92,7 +92,11 @@ function Get-RecordedProcess($Record,[string]$Role,$C) {
         if ($null -eq $actual -or $process.HasExited) { throw 'Process changed during ownership observation.' }
         Assert-ProcessCreationIdentity ([DateTimeOffset]$created) ([DateTimeOffset]$Record.creation_date) $actual.CreationDate
         if (-not (Same-Path ([string]$actual.ExecutablePath) ([string]$Record.executable_path)) -or [int]$actual.ParentProcessId -ne [int]$Record.parent_pid) { throw 'Recorded executable/parent differs.' }
-        if ($Role -in @('engine','worker')) {
+        if ($Role -in @('state_worker','http_worker')) {
+            $binary=if ($Role -eq 'state_worker') {'iii-state.exe'} else {'iii-http.exe'}
+            Assert-SameManagedPathIdentity ([string]$actual.ExecutablePath) (Join-Path $C.install_root ('bin\'+$binary))
+        }
+        if ($Role -in @('engine','worker','state_worker','http_worker')) {
             if ($null -ne $Record.PSObject.Properties['command_line']) {
                 if (-not $Record.command_line -or [string]$actual.CommandLine -cne [string]$Record.command_line) { throw 'Recorded command differs.' }
             } elseif ($null -eq $Record.PSObject.Properties['command_sha256'] -or (Text-Hash ([string]$actual.CommandLine)) -cne $Record.command_sha256) { throw 'Previously observed command differs.' }
@@ -104,15 +108,22 @@ function Get-RecordedProcess($Record,[string]$Role,$C) {
         return [ordered]@{role=$Role;pid=[int]$Record.pid;state='present';creation_date=$created;parent_pid=[int]$actual.ParentProcessId;executable_path=[string]$actual.ExecutablePath;command_sha256=(Text-Hash ([string]$actual.CommandLine))}
     } finally { if ($null -ne $process) {$process.Dispose()} }
 }
+function Get-QualificationRuntimeRoles($Hashes) {
+    $parts=@('bin\iii-state.exe','bin\iii-http.exe','bin\agentmemory-native-worker.exe')
+    $count=@($parts | Where-Object { $null -ne $Hashes.PSObject.Properties[$_] }).Count
+    if ($count -ne 0 -and $count -ne $parts.Count) { throw 'Incomplete managed native worker inventory.' }
+    'daemon'; 'engine'; 'worker'
+    if ($count -eq $parts.Count) { 'state_worker'; 'http_worker' }
+}
 function Observe-RecordedProcesses($Records,$Previous,$C) {
     $current=@{};$observed=@{}
     foreach($entry in $Records) {
-        if ($entry.role -notin @('daemon','engine','worker','watchdog') -or $current.ContainsKey($entry.role) -or $null -eq $entry.record) {throw 'Unknown/duplicate process role.'}
+        if ($entry.role -notin @('daemon','engine','worker','state_worker','http_worker','watchdog') -or $current.ContainsKey($entry.role) -or $null -eq $entry.record) {throw 'Unknown/duplicate process role.'}
         $current[$entry.role]=$entry.record
     }
     if ($null -ne $Previous) {
         foreach($old in $Previous.processes) {
-            if ($old.role -notin @('daemon','engine','worker','watchdog') -or $observed.ContainsKey($old.role)) {throw 'Unknown/duplicate prior process role.'}
+            if ($old.role -notin @('daemon','engine','worker','state_worker','http_worker','watchdog') -or $observed.ContainsKey($old.role)) {throw 'Unknown/duplicate prior process role.'}
             # Re-observe every prior PID even when runtime state no longer mentions it.
             $seen=Get-RecordedProcess $old $old.role $C
             if ($seen.state -notin @('present','absent')) {throw 'Prior process outcome unknown.'}
@@ -128,12 +139,28 @@ function Observe-RecordedProcesses($Records,$Previous,$C) {
     }
     return @($observed.Keys | Sort-Object | ForEach-Object {$observed[$_]})
 }
+function Assert-RuntimeProcessSet($Processes,$RequiredRoles,[bool]$Active) {
+    $liveIds=[Collections.Generic.HashSet[int]]::new()
+    foreach ($proc in $Processes) {
+        if ($Active -and $proc.role -ne 'watchdog' -and $proc.role -notin $RequiredRoles) { throw 'Unexpected process role for the active installation.' }
+        if ($proc.state -ne 'present') { continue }
+        if (!$liveIds.Add([int]$proc.pid)) { throw 'Repeated live process identity.' }
+        if ($proc.role -in @('state_worker','http_worker') -and @($Processes | Where-Object {$_.role -eq 'daemon' -and $_.pid -eq $proc.parent_pid}).Count -ne 1) { throw 'Native worker parent differs from recorded daemon.' }
+    }
+    if ($Active) {
+        foreach ($role in $RequiredRoles) {
+            if (@($Processes | Where-Object {$_.role -ceq $role -and $_.state -ceq 'present'}).Count -ne 1) { throw 'Active runtime process is not present.' }
+        }
+    }
+}
 function Observe-Owned($C) {
     Assert-Contract $C
     $owner=Read-Object (Join-Path $C.install_root '.agentmemory-install-owner.json');$installed=Read-Object (Join-Path $C.install_root 'config\install-manifest.json')
     if (-not (Same-Path $owner.intended_root $C.install_root) -or -not (Same-Path $installed.install_root $C.install_root) -or $owner.install_nonce -cne $C.install_nonce -or $installed.install_nonce -cne $C.install_nonce -or $installed.owner_sid -cne $C.owner_sid) { throw 'Root/nonce/owner mismatch.' }
     if ($installed.release_manifest_sha256 -ine $C.candidate_manifest_sha256 -and $installed.release_manifest_sha256 -ine $C.predecessor_manifest_sha256) { throw 'Unknown installed candidate.' }
     Assert-InstalledScripts $C $installed
+    $hashes=if ($installed.release_manifest_sha256 -ieq $C.candidate_manifest_sha256) {$C.candidate_hashes} else {$C.predecessor_hashes}
+    $requiredRoles=@(Get-QualificationRuntimeRoles $hashes)
     $cfg=Read-Object (Join-Path $C.install_root 'config\codex-workspace.json');if ([int]$cfg.service_ports.rest -ne [int]$C.expected_rest_port) {throw 'Installation port changed.'}
     $tasks=@();$taskObjects=@()
     foreach($pair in @(@('daemon','task-registration.json'),@('watchdog','watchdog-task-registration.json'))) {
@@ -147,7 +174,7 @@ function Observe-Owned($C) {
     $runtimePath=Join-Path $C.install_root 'data\runtime-state.json'
     if (Has-Path $runtimePath) {
         $runtime=Read-Object $runtimePath;if (-not (Same-Path $runtime.root $C.install_root) -or -not $runtime.run_id -or $runtime.status -notin @('active','inactive','failed')) {throw 'Unknown runtime state.'}
-        foreach($role in @('daemon','engine','worker')) {if ($null -ne $runtime.PSObject.Properties[$role] -and $null -ne $runtime.$role) {$records+=@([pscustomobject]@{role=$role;record=$runtime.$role})}}
+        foreach($role in @('daemon','engine','worker','state_worker','http_worker')) {if ($null -ne $runtime.PSObject.Properties[$role] -and $null -ne $runtime.$role) {$records+=@([pscustomobject]@{role=$role;record=$runtime.$role})}}
     } elseif ($installed.installation_status -ne 'prepared') {throw 'Missing runtime evidence.'}
     $watchPath=Join-Path $C.install_root 'data\watchdog-state.json'
     if (Has-Path $watchPath) {
@@ -165,12 +192,13 @@ function Observe-Owned($C) {
         $records+=@([pscustomobject]@{role='watchdog';record=$watchRecord})
     }
     $processes=@(Observe-RecordedProcesses $records $C.previous $C)
-    if ($null -ne $runtime -and $runtime.status -eq 'active') {foreach($role in @('daemon','engine','worker')) {if (@($processes | Where-Object {$_.role -ceq $role -and $_.state -ceq 'present'}).Count -ne 1) {throw 'Active runtime process is not present.'}}}
+    Assert-RuntimeProcessSet $processes $requiredRoles ($null -ne $runtime -and $runtime.status -eq 'active')
     $model='other';if ($null -ne $cfg.PSObject.Properties['local_qwen'] -and $null -ne $cfg.local_qwen.PSObject.Properties['base_url'] -and $cfg.local_qwen.base_url -ceq 'http://127.0.0.1:1/v1' -and $null -eq $cfg.local_qwen.PSObject.Properties['lifecycle_script']) {$model='http://127.0.0.1:1/v1'}
-    return [pscustomobject]@{proof=[ordered]@{execution_id=$C.execution_id;installation_id=$C.installation_id;install_root=$C.install_root;owner_sid=$C.owner_sid;install_nonce=$C.install_nonce;operation=$Operation;observed_at_utc=[DateTime]::UtcNow.ToString('o');status=$(if($null -ne $runtime){$runtime.status}else{'prepared'});model_origin=$model;watchdog_active=$watchdogActive;installed_manifest_sha256=$installed.release_manifest_sha256;tasks=@($tasks);processes=@($processes)};task_objects=@($taskObjects)}
+    return [pscustomobject]@{proof=[ordered]@{execution_id=$C.execution_id;installation_id=$C.installation_id;install_root=$C.install_root;owner_sid=$C.owner_sid;install_nonce=$C.install_nonce;operation=$Operation;observed_at_utc=[DateTime]::UtcNow.ToString('o');status=$(if($null -ne $runtime){$runtime.status}else{'prepared'});model_origin=$model;watchdog_active=$watchdogActive;installed_manifest_sha256=([string]$installed.release_manifest_sha256).ToLowerInvariant();tasks=@($tasks);processes=@($processes)};task_objects=@($taskObjects)}
 }
 function Assert-Previous($Previous,$Current) {
     if ($null -eq $Previous -or $Previous.execution_id -cne $Current.execution_id -or $Previous.installation_id -cne $Current.installation_id -or $Previous.install_nonce -cne $Current.install_nonce -or -not (Same-Path $Previous.install_root $Current.install_root)) {throw 'Missing owned prior observation.'}
+    if ($Previous.installed_manifest_sha256 -notmatch '^[a-fA-F0-9]{64}$' -or $Previous.installed_manifest_sha256 -ine $Current.installed_manifest_sha256) { throw 'Installed manifest changed before cleanup.' }
     if (@($Previous.tasks).Count -ne @($Current.tasks).Count -or @($Previous.processes).Count -ne @($Current.processes).Count) {throw 'Prior role/task coverage changed.'}
     foreach($old in $Previous.processes) {if (@($Current.processes | Where-Object {$_.role -ceq $old.role -and $_.pid -eq $old.pid}).Count -ne 1) {throw 'Prior process was not re-observed.'}}
     foreach($task in $Current.tasks) {$old=@($Previous.tasks | Where-Object {$_.name -ceq $task.name});if($old.Count -ne 1 -or $old[0].identity_sha256 -cne $task.identity_sha256){throw 'Task identity changed.'}}

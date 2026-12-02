@@ -70,7 +70,7 @@ describe("REST exact-project and provenance boundaries", () => {
   it("carries explicit session and observation provenance through REST remember", async () => {
     const sources = [{ sessionId: "source-session", observationIds: ["source-observation"] }];
     expect(await sdk.trigger("api::remember", { body: { project: "project-a", content: "Preserve the decision's original evidence", sources, ignored: "drop" } })).toMatchObject({ status_code: 201 });
-    expect(sdk.downstream.at(-1)).toEqual({ functionId: "mem::remember", payload: { project: "project-a", content: "Preserve the decision's original evidence", sources } });
+    expect(sdk.downstream.at(-1)).toEqual({ functionId: "mem::remember", payload: { project: "project-a", content: "Preserve the decision's original evidence", concepts: [], files: [], sources } });
   });
 
   it("preserves the official non-reinforcing search option and rejects non-boolean values", async () => {

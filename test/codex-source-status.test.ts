@@ -4,7 +4,7 @@ import { KV } from "../src/state/schema.js";
 import type { CompressedObservation, Session } from "../src/types.js";
 import { changeArchiveState } from "../src/functions/archive.js";
 import { unresolvedCodexCapture } from "../src/replay/codex-unresolved-capture.js";
-import { readCodexSourceStatus } from "../src/functions/codex-source-status.js";
+import { attachCodexCaptureBatch, readCodexSourceStatus } from "../src/functions/codex-source-status.js";
 
 const session = (id: string, extra = {}): Session => ({ id, project: "p", agentId: "mine", cwd: "C:/source",
   startedAt: "2026-01-01T00:00:00Z", observationCount: 1, status: "active", codexNativeCapture: {
@@ -29,6 +29,37 @@ async function closed(kv: ReturnType<typeof mockKV>, id: string) {
   return observation;
 }
 describe("read-only native capture reporting", () => {
+  it("keeps pending metadata reconciliation visible even for an otherwise caught-up session", async () => {
+    const kv = mockKV(), row = session("pending-metadata");
+    row.codexNativeCapture!.metadataIntent = { version: 99 } as never;
+    await kv.set(KV.sessions, row.id, row);
+    const before = structuredClone(kv.store), result = await readCodexSourceStatus(kv as never, "mine");
+    expect(result.issues).toContainEqual(expect.objectContaining({ sessionId: row.id,
+      category: "requires_reconciliation", reason: "native_source_metadata_outcome_unknown" }));
+    expect(kv.store).toEqual(before);
+  });
+  it("passes only fixed discovery reasons through the final status projection", async () => {
+    const kv = mockKV(), before = structuredClone(kv.store);
+    const base = await readCodexSourceStatus(kv as never, "mine");
+    const keys = ["version", "hold_mode", "file_identity", "source_identity", "byte_offset", "ordinal", "anchor", "parser"];
+    const safe = [...keys.map(reason => `native_source_cursor_invalid_${reason}`), "native_source_missing"];
+    const project = (reasons: unknown[]) => attachCodexCaptureBatch(base, { pipeline: {
+      scope: "server_discovery_and_graph", discoveryIssues: reasons.length, schedulerFailures: 0, graphFailures: 0,
+      observedAt: "2026-01-01T00:00:00Z", discoveryCycleCompletedAt: "2026-01-01T00:00:00Z",
+      discoveryIssueCount: reasons.length, discoveryTargetCount: reasons.length, discoveryDetailsComplete: true,
+      discoveryRecords: reasons.map((reason, i) => ({ sessionId: `s${i}`, category: "discovery_unknown", reason,
+        observedAt: "2026-01-01T00:00:00Z", path: "private/path", error: "private original" })), nextOffset: null,
+    } });
+    const allowed = project(safe);
+    expect(allowed.pipeline!.discoveryRecords.map(row => row.reason)).toEqual(safe);
+    expect(allowed.pipeline!.discoveryDetailsComplete).toBe(true);
+    const rejected = project([...safe, "private_source_secret", "__proto__", "constructor", ["native_source_missing"], null]);
+    expect(rejected.pipeline!.discoveryRecords.slice(safe.length).every(row => row.reason === "discovery_issue_unclassified")).toBe(true);
+    expect(rejected.pipeline!.discoveryDetailsComplete).toBe(false);
+    expect(project(["native_source_discovery_failed"]).pipeline!.discoveryDetailsComplete).toBe(false);
+    expect(JSON.stringify([allowed, rejected])).not.toMatch(/private|secret|original|__proto__|constructor/);
+    expect(kv.store).toEqual(before);
+  });
   it("reports exact numeric read budgets without private values or guessing a legacy reason", async () => {
     const kv = mockKV(), row = session("budget-stop");
     const usage = { physicalBytes: 10942208, decodedBytes: 0, elapsedMilliseconds: 30003,

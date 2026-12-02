@@ -5,6 +5,12 @@ param(
     [Parameter(ParameterSetName = 'Release')][switch]$PinPrivateInstallCandidate,
     [Parameter(Mandatory = $true, ParameterSetName = 'Release')]
     [Parameter(Mandatory = $true, ParameterSetName = 'Diagnostic')][string]$IiiEnginePath,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Release')]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Diagnostic')][string]$IiiStatePath,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Release')]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Diagnostic')][string]$IiiHttpPath,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Release')]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Diagnostic')][string]$IiiSourceMaterial,
     [string]$NodePath = '',
     [string]$ScratchDirectory = '',
     [string]$ReleaseRevision = 'r32',
@@ -178,34 +184,29 @@ if ($pnpmVersion -cne $expectedPnpmVersion) {
 }
 
 if (-not $ValidationOnly) {
-$thirdParty = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $PSScriptRoot 'config\third-party-inputs.json') | ConvertFrom-Json
-$stateDurability = $thirdParty.iii_engine.PSObject.Properties['state_durability']
-if ($null -eq $stateDurability -or [string]$stateDurability.Value -ne 'file-flush-v1') {
-    throw 'The pinned engine has not been qualified for the required StateModule durability barrier.'
-}
-$enginePatch = Join-Path $PSScriptRoot ([string]$thirdParty.iii_engine.patch)
-if ([string]$thirdParty.iii_engine.source_commit -notmatch '^[a-f0-9]{40}$' -or
-    [string]$thirdParty.iii_engine.patch_sha256 -notmatch '^[A-Fa-f0-9]{64}$' -or
-    (Get-NormalizedTextSha256 -Path $enginePatch) -ne [string]$thirdParty.iii_engine.patch_sha256 -or
-    [string]$thirdParty.iii_engine.build_profile -ne 'release') {
-    throw 'Patched engine source, patch hash and release build provenance are required.'
-}
-$engineLock = $null
-if ($thirdParty.iii_engine.PSObject.Properties['cargo_lock_file']) {
-    $engineLock = Join-Path $PSScriptRoot ([string]$thirdParty.iii_engine.cargo_lock_file)
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $engineLock).Hash -ne [string]$thirdParty.iii_engine.cargo_lock_sha256) {
-        throw 'Qualified engine Cargo lock identity mismatch.'
+    $thirdParty = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $PSScriptRoot 'config\third-party-inputs.json') | ConvertFrom-Json
+    . (Join-Path $PSScriptRoot 'build\windows-native-inputs.ps1')
+    $statePatch = Join-Path $PSScriptRoot $thirdParty.iii_state.patch
+    if ($thirdParty.iii_state.state_durability -ne 'file-flush-v1' -or $thirdParty.iii_state.build_profile -ne 'release' -or
+        (Get-NormalizedTextSha256 -Path $statePatch) -ne $thirdParty.iii_state.patch_sha256) {
+        throw 'State worker release provenance or durability patch mismatch.'
     }
-}
-    $iii = [IO.Path]::GetFullPath($IiiEnginePath)
-    if (-not (Test-Path -LiteralPath $iii -PathType Leaf)) { throw 'Required iii-engine input is missing.' }
-$iiiHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $iii).Hash
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $PSScriptRoot 'licenses\iii-LICENSE_ELv2')).Hash -ne [string]$thirdParty.iii_engine.license_sha256) {
-    throw 'iii-engine license hash mismatch.'
-}
-if ($iiiHash -ne [string]$thirdParty.iii_engine.sha256) {
-    throw "iii-engine hash mismatch: expected $($thirdParty.iii_engine.sha256), got $iiiHash"
-}
+    $nativeInputs = @(
+        @{ path = $IiiEnginePath; hash = $thirdParty.iii_engine.sha256; target = 'payload\bin\iii.exe' }
+        @{ path = $IiiStatePath; hash = $thirdParty.iii_state.sha256; target = 'payload\bin\iii-state.exe' }
+        @{ path = $IiiHttpPath; hash = $thirdParty.iii_http.sha256; target = 'payload\bin\iii-http.exe' }
+        @{ path = $IiiSourceMaterial; hash = $thirdParty.iii_sources.sha256; target = 'III-WINDOWS-SOURCES.zip' }
+    )
+    foreach ($inputRow in $nativeInputs) {
+        Assert-PhysicalDirectoryPath -Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($inputRow.path)))
+        Read-AgentMemoryNativeInput -Path $inputRow.path -ExpectedSha256 $inputRow.hash
+    }
+    foreach ($notice in @(@{ file='iii-LICENSE_ELv2'; hash=$thirdParty.iii_engine.license_sha256 },
+                            @{ file='iii-workers-LICENSE'; hash=$thirdParty.iii_state.license_sha256 })) {
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $PSScriptRoot ('licenses\' + $notice.file))).Hash -ne $notice.hash) {
+            throw "Native component license mismatch: $($notice.file)"
+        }
+    }
 }
 
 $version = [string]$packageJson.version
@@ -263,24 +264,28 @@ if ($buildKind -eq 'release_candidate') { $sourceInputBefore = Get-BuildSourceSn
 $suiteProofs = [ordered]@{}
 $userLibraryBinding = $null
 
+$pnpmLayout = '--config.node-linker=hoisted'
+$priorDepsCheck = $env:pnpm_config_verify_deps_before_run
 Push-Location $sourceRoot
 try {
+    # pnpm reads this child-process setting after CLI options (including inside a parent pnpm script).
+    $env:pnpm_config_verify_deps_before_run = 'error'
     [string[]]$networkArguments = if ($Offline) { @('--offline') } else { @() }
-    & $pnpm --config.confirmModulesPurge=false --config.node-linker=hoisted install --frozen-lockfile @networkArguments
+    & $pnpm --config.confirmModulesPurge=false $pnpmLayout install --frozen-lockfile @networkArguments
     if ($LASTEXITCODE -ne 0) { throw "pnpm install failed with exit code $LASTEXITCODE" }
 
-    & $pnpm run skills:check
+    & $pnpm $pnpmLayout run skills:check
     if ($LASTEXITCODE -ne 0) { throw "skills check failed with exit code $LASTEXITCODE" }
 
-    & $pnpm run typecheck
+    & $pnpm $pnpmLayout run typecheck
     if ($LASTEXITCODE -ne 0) { throw "typecheck failed with exit code $LASTEXITCODE" }
 
-    & $pnpm run build
+    & $pnpm $pnpmLayout run build
     if ($LASTEXITCODE -ne 0) { throw "build failed with exit code $LASTEXITCODE" }
 
     if (-not $SkipTests) {
         $testSuites = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $PSScriptRoot 'test-suites.json') | ConvertFrom-Json
-        & $pnpm test | Tee-Object -Variable sourceTestLines | Out-Host
+        & $pnpm $pnpmLayout test | Tee-Object -Variable sourceTestLines | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "test suite failed with exit code $LASTEXITCODE" }
         $suiteProofs.source = Get-BuildTestProof -Name source -Lines $sourceTestLines
         & $node --test --test-reporter=tap @($testSuites.adapter) | Tee-Object -Variable adapterTestLines | Out-Host
@@ -292,7 +297,7 @@ try {
     }
 
     if (-not $ValidationOnly) {
-    & $pnpm --config.inject-workspace-packages=true --config.node-linker=hoisted --filter '@agentmemory/agentmemory' deploy @networkArguments --prod $runtimePackageRoot
+    & $pnpm --config.inject-workspace-packages=true $pnpmLayout --filter '@agentmemory/agentmemory' deploy @networkArguments --prod $runtimePackageRoot
     if ($LASTEXITCODE -ne 0) { throw "pnpm deploy failed with exit code $LASTEXITCODE" }
     Get-ChildItem -Recurse -Directory -Filter '.bin' -LiteralPath (Join-Path $runtimePackageRoot 'node_modules') |
         Sort-Object { $_.FullName.Length } -Descending |
@@ -318,6 +323,7 @@ try {
     }
 }
 finally {
+    $env:pnpm_config_verify_deps_before_run = $priorDepsCheck
     Pop-Location
 }
 
@@ -341,27 +347,31 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'hooks\codex-project.mjs') -Dest
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'hooks\codex-recall-evidence.mjs') -Destination $scriptsOut
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'hooks\codex-recall-scope.mjs') -Destination $scriptsOut
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'node\agentmemory-worker.mjs') -Destination $binOut
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'node\managed-services.mjs') -Destination $binOut
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'node\read-compose-source.mjs') -Destination $binOut
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'config\iii-config.yaml') -Destination $configOut
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'config\hook-spec.json') -Destination $configOut
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'config\third-party-inputs.json') -Destination $configOut
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'config\mcp-launcher-environment.json') -Destination $configOut
 Copy-Item -LiteralPath (Join-Path $sourceRoot 'upstream-source.json') -Destination $configOut
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'launcher\AgentMemoryHiddenLauncher.cs') -Destination $srcOut
-Copy-Item -LiteralPath $enginePatch -Destination $srcOut
-if ($engineLock) { Copy-Item -LiteralPath $engineLock -Destination $srcOut }
-Copy-Item -LiteralPath $iii -Destination (Join-Path $binOut 'iii.exe')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'launcher\AgentMemoryNativeWorker.cs') -Destination $srcOut
+Copy-Item -LiteralPath $statePatch -Destination $srcOut
+foreach ($inputRow in $nativeInputs) {
+    Read-AgentMemoryNativeInput -Path $inputRow.path -ExpectedSha256 $inputRow.hash -Destination (Join-Path $releaseRoot $inputRow.target)
+}
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-WindowsCodex.ps1') -Destination $releaseRoot
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Initialize-WindowsCodex.ps1') -Destination $releaseRoot
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Adopt-WindowsCodex.ps1') -Destination $releaseRoot
 foreach ($name in @('LICENSE', 'NOTICE')) { Copy-Item -LiteralPath (Join-Path $sourceRoot $name) -Destination $releaseRoot }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'licenses\iii-LICENSE_ELv2') -Destination (Join-Path $releaseRoot 'iii-LICENSE_ELv2')
-foreach ($name in @('iii-NOTICE', 'iii-PATENTS')) {
+foreach ($name in @('iii-NOTICE', 'iii-PATENTS', 'iii-workers-LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "licenses\$name") -Destination (Join-Path $releaseRoot $name)
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'licenses\THIRD-PARTY-NOTICES.md') -Destination $releaseRoot
 $licensesOut = Join-Path $payloadRoot 'licenses'
 [void][IO.Directory]::CreateDirectory($licensesOut)
-foreach ($name in @('LICENSE', 'NOTICE', 'iii-LICENSE_ELv2', 'iii-NOTICE', 'iii-PATENTS', 'THIRD-PARTY-NOTICES.md')) {
+foreach ($name in @('LICENSE', 'NOTICE', 'iii-LICENSE_ELv2', 'iii-NOTICE', 'iii-PATENTS', 'iii-workers-LICENSE', 'THIRD-PARTY-NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $releaseRoot $name) -Destination $licensesOut
 }
 
@@ -384,6 +394,12 @@ $compilerOut = if ($DiagnosticOnly) { Join-Path $scratchRoot 'launcher.exe' } el
 & $csc /nologo /target:winexe /optimize+ /r:System.Security.dll /r:System.Runtime.Serialization.dll "/out:$compilerOut" (Join-Path $PSScriptRoot 'launcher\AgentMemoryHiddenLauncher.cs')
 if ($LASTEXITCODE -ne 0) { throw "launcher compilation failed with exit code $LASTEXITCODE" }
 if ($DiagnosticOnly) { Copy-Item -LiteralPath $compilerOut -Destination $launcherOut }
+
+$nativeWorkerOut = Join-Path $binOut 'agentmemory-native-worker.exe'
+$nativeCompilerOut = if ($DiagnosticOnly) { Join-Path $scratchRoot 'native-worker.exe' } else { $nativeWorkerOut }
+& $csc /nologo /target:winexe /optimize+ "/out:$nativeCompilerOut" (Join-Path $PSScriptRoot 'launcher\AgentMemoryNativeWorker.cs')
+if ($LASTEXITCODE -ne 0) { throw "Native worker supervisor compilation failed with exit code $LASTEXITCODE" }
+if ($DiagnosticOnly) { Copy-Item -LiteralPath $nativeCompilerOut -Destination $nativeWorkerOut }
 
 $unexpectedBackups = @(Get-ChildItem -Recurse -File -LiteralPath $payloadRoot | Where-Object { $_.Name -match '\.bak(?:-|$)' })
 if ($unexpectedBackups.Count -gt 0) {
@@ -439,9 +455,13 @@ $manifest = [ordered]@{
         pnpm = $pnpmVersion
         iii = [string]$thirdParty.iii_engine.version
         iii_source_commit = [string]$thirdParty.iii_engine.source_commit
-        iii_patch_sha256 = [string]$thirdParty.iii_engine.patch_sha256
-        iii_state_durability = [string]$thirdParty.iii_engine.state_durability
-        iii_build_profile = [string]$thirdParty.iii_engine.build_profile
+        iii_http = [string]$thirdParty.iii_http.version
+        iii_state = [string]$thirdParty.iii_state.version
+        iii_workers_source_commit = [string]$thirdParty.iii_state.source_commit
+        iii_state_patch_sha256 = [string]$thirdParty.iii_state.patch_sha256
+        iii_state_durability = [string]$thirdParty.iii_state.state_durability
+        iii_state_build_profile = [string]$thirdParty.iii_state.build_profile
+        iii_sources_sha256 = [string]$thirdParty.iii_sources.sha256
     }
     adapter_source_hashes = [ordered]@{
         hidden_launcher = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $PSScriptRoot 'launcher\AgentMemoryHiddenLauncher.cs')).Hash

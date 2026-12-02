@@ -21,7 +21,7 @@ describe("api::session::end → event::session::stopped (#666)", () => {
 
   it("api::session::end fires event::session::stopped after validated completion", () => {
     expect(api).toMatch(
-      /api::session::end[\s\S]*?completeExistingSession\(kv, sessionId\)[\s\S]*?function_id:\s*"event::session::stopped"/,
+      /api::session::end[\s\S]*?finishHookSession\(kv, sessionId\)[\s\S]*?function_id:\s*"event::session::stopped"/,
     );
   });
 
@@ -111,6 +111,8 @@ describe("agentmemory status through the CLI", () => {
         } else {
           result = variant === "zero" ? { latestCount: 0, total: 0 } : { latestCount: 7, total: 11 };
         }
+      } else if (url.pathname === "/agentmemory/status") {
+        result = { problems: [{ code: "no-hook-capture" }] };
       } else if (url.pathname === "/agentmemory/health") {
         result = { status: "healthy", version: "fixture", circuitBreaker: { state: "closed" },
           health: { memory: { heapUsed: 0 }, uptimeSeconds: 0 } };
@@ -161,9 +163,12 @@ describe("agentmemory status through the CLI", () => {
           expect(output).toContain("unavailable: no searches yet");
           expect(output).not.toContain("(0%)");
           expect(output).not.toContain("Token savings");
+          expect(output.includes("No capture has been observed yet")).toBe(sample === "zero");
           const reads = requests.filter(({ url }) =>
             url.pathname === "/agentmemory/sessions" || url.pathname === "/agentmemory/memories");
-          expect(reads).toHaveLength(2);
+          expect(reads.map(({ url }) => url.pathname + url.search).sort()).toEqual([
+            "/agentmemory/memories?count=true&project=*", "/agentmemory/sessions?project=*",
+          ]);
           for (const { url, authorization } of reads) {
             expect(url.searchParams.get("project")).toBe("*");
             expect(url.searchParams.has("agentId")).toBe(false);

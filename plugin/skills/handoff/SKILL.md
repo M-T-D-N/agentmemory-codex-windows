@@ -10,11 +10,12 @@ The user wants to resume work. Optional cwd override: $ARGUMENTS
 ## Quick start
 
 ```json
-memory_sessions { "project": "my-project", "limit": 20 }
+memory_sessions { "project": "<current-project-id>", "limit": 20 }
 ```
 
 Pick the most recent session whose `cwd` matches this project, then:
-`memory_recall { "project": "my-project", "query": "<session top concepts>", "limit": 10 }`.
+`memory_recall { "query": "<session top concepts>", "project": "<current-project-id>", "limit": 10 }`.
+When an agent is requested, pass the same `agentId` to both calls.
 
 Expected output:
 
@@ -33,8 +34,7 @@ gets mistaken for this one. Never invent observations for an empty session.
 
 1. Resolve the project path: if `$ARGUMENTS` is given, normalize it to absolute
    (`path.resolve(process.cwd(), $ARGUMENTS)`); else use the cwd.
-2. Resolve the exact registered project and call `memory_sessions` with it. Pick
-   the most recent session whose normalized `cwd`
+2. Resolve the exact registered project. Call `memory_sessions` with that project and the requested `agentId`. Follow `nextCursor` with the same filters until the requested directory matches or pagination ends. If the project cannot be resolved, ask for its identifier before reading sessions. Pick the most recent session whose normalized `cwd`
    matches by directory boundary: equality, OR `cwd.startsWith(projectPath + sep)`,
    OR `projectPath.startsWith(cwd + sep)`. Prefer `completed` over `abandoned`.
    No match: report that the project has no matching session. Do not silently
@@ -43,7 +43,9 @@ gets mistaken for this one. Never invent observations for an empty session.
    Look in `summary` or recent `conversation` observations whose `narrative`
    ends in `?`.
 4. Summarize: title/summary, key files, key decisions or errors, using
-   `memory_recall` on the top concepts, limit 10.
+   `memory_recall` on the top concepts, limit 10, preserving the chosen project
+   and agent scope. Check each result's session or
+   project provenance before including it; a query alone does not enforce scope.
 5. End with one concrete "next step?" pointer.
 
 ## Anti-patterns
@@ -67,4 +69,4 @@ a directory-boundary check that cannot cross sibling repos.
 
 ## Troubleshooting
 
-See ../_shared/TROUBLESHOOTING.md if `memory_sessions` or `memory_recall` is not available.
+See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) if `memory_sessions` or `memory_recall` is not available.

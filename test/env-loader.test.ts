@@ -103,7 +103,7 @@ describe("loadEnvFile", () => {
     expect(cfg.isDropStaleIndexEnabled()).toBe(true);
   });
 
-  it("loads local Qwen as an auto-discovered graph provider without a key", async () => {
+  it("loads the local Qwen graph profile without enabling a general-purpose model", async () => {
     writeEnv([
       "AGENTMEMORY_PROVIDER=local-qwen",
       "AGENTMEMORY_LOCAL_QWEN_BASE_URL=http://127.0.0.1:8000",
@@ -111,12 +111,11 @@ describe("loadEnvFile", () => {
       "AGENTMEMORY_LOCAL_QWEN_MAX_OUTPUT_TOKENS=2048",
     ].join("\n"));
     const cfg = await freshConfig();
-    expect(cfg.loadConfig().provider).toEqual({
-      provider: "local-qwen",
-      model: "auto",
-      maxTokens: 2048,
-      baseURL: "http://127.0.0.1:8000",
-    });
+    expect(cfg.isLocalQwenProfile()).toBe(true);
+    expect(cfg.loadConfig().provider.provider).toBe("noop");
+    expect(cfg.getEnvVar("AGENTMEMORY_LOCAL_QWEN_BASE_URL")).toBe("http://127.0.0.1:8000");
+    expect(cfg.getEnvVar("AGENTMEMORY_LOCAL_QWEN_MODEL")).toBe("auto");
+    expect(cfg.getEnvVar("AGENTMEMORY_LOCAL_QWEN_MAX_OUTPUT_TOKENS")).toBe("2048");
   });
 });
 
@@ -153,6 +152,16 @@ describe("hydrateProcessEnvFromFile", () => {
     const cfg = await freshConfig();
     cfg.hydrateProcessEnvFromFile();
     expect(process.env["HYDRATE_WINS"]).toBe("from-process");
+  });
+
+  it("returns process.env as it was before the file was copied in", async () => {
+    writeEnv("HYDRATE_ONLY=from-file\nHYDRATE_WINS=from-file");
+    process.env["HYDRATE_WINS"] = "from-process";
+    const cfg = await freshConfig();
+    const before = cfg.hydrateProcessEnvFromFile();
+    expect(process.env["HYDRATE_ONLY"]).toBe("from-file");
+    expect(before["HYDRATE_ONLY"]).toBeUndefined();
+    expect(before["HYDRATE_WINS"]).toBe("from-process");
   });
 
   it("exposes a .env-only key via getEnvVar and, after hydrate, via raw process.env", async () => {

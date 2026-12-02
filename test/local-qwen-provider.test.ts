@@ -228,6 +228,28 @@ describe("LocalQwenProvider", { concurrent: false }, () => {
     });
   }));
 
+  it("reports a failed completion by status without reading the response body", inFixture(async () => {
+    const mock = installFetchMock();
+    const normal = mock.getMockImplementation()!;
+    const rejected = new Response("synthetic diagnostic text", { status: 503 });
+    const read = vi.spyOn(rejected, "text");
+    mock.mockImplementation((url, init) => String(url).endsWith("/chat/completions")
+      ? Promise.resolve(rejected) : normal(url, init));
+    const provider = createProvider("auto", 2048, "http://127.0.0.1:8000");
+    await expect(provider.compress("synthetic system", "synthetic input")).rejects.toMatchObject({
+      message: "local_qwen_http_503",
+    });
+    expect(read).not.toHaveBeenCalled();
+    expect(rejected.bodyUsed).toBe(false);
+    expect(existsSync(join(coordinationDir, "qwen-use.lock"))).toBe(false);
+  }), QWEN_PROCESS_TEST_MS);
+
+  it("keeps malformed discovery response content out of errors", inFixture(async () => {
+    globalThis.fetch = vi.fn(async () => new Response("synthetic invalid JSON"));
+    const provider = createProvider("auto", 2048, "http://127.0.0.1:8000");
+    await expect(provider.probe()).rejects.toMatchObject({ message: "local_qwen_invalid_json" });
+  }));
+
   it("reports generation connection loss and releases the background lease", inFixture(async () => {
     const mock = installFetchMock();
     const implementation = mock.getMockImplementation()!;

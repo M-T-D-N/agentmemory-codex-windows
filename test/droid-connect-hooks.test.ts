@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import {
   buildMergedHooks,
   findPluginRoot,
@@ -15,7 +15,7 @@ describe("buildMergedHooks (Droid manifest)", () => {
       for (const entry of entries) {
         for (const handler of entry.hooks) {
           expect(handler.command).not.toContain("${CLAUDE_PLUGIN_ROOT}");
-          expect(handler.command).toContain(`${PLUGIN_ROOT}/scripts/`);
+          expect(handler.command).toContain(`${PLUGIN_ROOT.split(sep).join("/")}/scripts/`);
         }
       }
     }

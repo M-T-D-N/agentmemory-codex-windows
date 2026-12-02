@@ -3,7 +3,7 @@ import { logger } from "../src/logger.js";
 import { createLocalQwenLifecycle, localQwenChildEnvironment, localQwenBackgroundDeferral } from "../src/providers/local-qwen-lifecycle.js";
 
 const config = {
-  platform: "win32", script: "D:\\Workspace\\projects\\local-ai\\scripts\\Invoke-LocalAI.ps1",
+  platform: "win32", script: "X:\\qwen-host-fixture\\scripts\\Invoke-LocalAI.ps1",
   powershell: "C:\\Program Files\\PowerShell\\7\\pwsh.exe", exists: () => true,
 };
 const token = "1234567890abcdef1234567890abcdef";
@@ -84,7 +84,7 @@ describe("host Qwen lifecycle", () => {
 describe("read-only host background admission", () => {
   it("reads only the host config and follows its strict boolean contract", () => {
     for (const value of [false, undefined, "true", 1]) expect(localQwenBackgroundDeferral({script:config.script,
-      read: path => { expect(path).toBe("D:\\Workspace\\projects\\local-ai\\config.json"); return JSON.stringify({qwen:{background_start_enabled:value}}); }
+      read: path => { expect(path).toBe("X:\\qwen-host-fixture\\config.json"); return JSON.stringify({qwen:{background_start_enabled:value}}); }
     })).toBe("background_held");
     expect(localQwenBackgroundDeferral({script:config.script,read:()=>'{"qwen":{"background_start_enabled":true}}'})).toBeUndefined();
     expect(localQwenBackgroundDeferral({script:config.script,read:()=>{throw Error("read failed");}})).toBe("background_policy_unknown");

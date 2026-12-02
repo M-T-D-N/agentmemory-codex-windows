@@ -1,44 +1,44 @@
 {
   "schema_version": 1,
   "iii_engine": {
-    "version": "0.22.1",
-    "source": "https://github.com/iii-hq/iii/tree/e7de3820d1e558f3762edf95e4440552444d48d3",
-    "source_commit": "e7de3820d1e558f3762edf95e4440552444d48d3",
-    "sha256": "33E897D106EC2B0112F348507163E90C9905909FAACB4AE1A43FBBFE6DD0FA60",
-    "upstream_binary_sha256": "C7A1BE88F1BFCA9E92015C8742C4B2E9859F466DD1EFDAB838594C25FEB02722",
-    "state_durability": "file-flush-v1",
-    "patch": "patches/iii-0.22.1-state-flush.patch",
-    "patch_sha256": "57761FBBBA9E964584B2B26B3A9875788F564AD07316A7BB8E86711C30CAE4A9",
-    "cargo_lock_sha256": "E0653533C4C4197EBB2956E394B1075168EBB972348C53BF2BD4221F2801EC0D",
-    "build_profile": "release",
-    "build_target": "x86_64-pc-windows-msvc",
-    "rust_version": "1.98.0",
-    "cargo_version": "1.98.0",
-    "msvc_version": "14.51.36231",
-    "windows_sdk_version": "10.0.26100.0",
+    "version": "0.25.1",
+    "source_commit": "11db7541099b9f4873f77f15090b65b754c0eedb",
+    "release": "https://github.com/iii-hq/iii/releases/tag/iii/v0.25.1",
+    "upstream_zip_sha256": "a4648976760d76a8c7c457b36256d3381cd4a0332c288f2b434fe2b2d02d746a",
+    "sha256": "189f36af189b76954291bea0c3a03ee4abc57a77ee3ce1296101883cbd681804",
     "license": "Elastic-2.0",
-    "license_source": "https://github.com/iii-hq/iii/blob/iii/v0.22.1/engine/LICENSE",
-    "license_sha256": "AA94DB7315D297192247F2254026CACBDB433A7742D841F27506A4D974C42C85",
-    "cargo_lock_file": "patches/iii-0.22.1-Cargo.lock",
-    "upstream_cargo_lock_sha256": "3C2BC7F7F980D876E408442DD4812808D6A05FE39F47E8F85307074B2B5494F5",
-    "native_compiler": "clang-cl 22.1.8",
-    "native_compiler_sha256": "8BBE086DFB0F9543A41EC470EEFFFE42FE15A29D40E88D4BA5DD068B0A05C63D",
-    "path_remapping": {
-      "native_option": "/clang:-ffile-prefix-map",
-      "assertions": "unchanged",
-      "rust": [
-        "engine-source=/src/iii",
-        "scratch=/build/agentmemory",
-        "cargo-home=/cargo",
-        "rust-sysroot=/rust/toolchain",
-        "user-profile=/user"
-      ],
-      "native": [
-        "same source prefixes as Rust",
-        "MSVC-toolchain-parent=/msvc",
-        "LLVM-root=/llvm"
-      ]
-    }
+    "license_sha256": "aa94db7315d297192247f2254026cacbdb433a7742d841f27506a4d974c42c85"
+  },
+  "iii_state": {
+    "version": "0.22.22",
+    "source_commit": "a8ed4889f54cb34cb9ffdb6e44190484d90ba950",
+    "release": "https://github.com/iii-hq/workers/releases/tag/state/v0.22.22",
+    "upstream_zip_sha256": "0e675806b329f8cfa8a86b08059055fc8069e162cffda1b8205abd2f726e00de",
+    "sha256": "022ca47ce7e20e474670ff984a71a2a4c23eefebccb5bd4cfdba82a1ec0ff763",
+    "license": "Apache-2.0",
+    "license_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "upstream_binary_sha256": "a66e22d6d154e915426d9faf13c6d7461816b66f028869651e5284c5771a3f07",
+    "cargo_package_version": "0.22.21",
+    "state_durability": "file-flush-v1",
+    "patch": "patches/iii-state-0.22.22-windows.patch",
+    "patch_sha256": "08df589a874a7b11ba468dca9a1df4ca7e4d9f8a2a5d061ca89894e846df56b6",
+    "cargo_lock_sha256": "0b4bb4fc9f6af418deb7e8cdc987479bfb8d889cd77857c254a2077fd0762bb9",
+    "build_profile": "release",
+    "build_target": "x86_64-pc-windows-msvc"
+  },
+  "iii_http": {
+    "version": "0.22.8",
+    "source_commit": "a8ed4889f54cb34cb9ffdb6e44190484d90ba950",
+    "release": "https://github.com/iii-hq/workers/releases/tag/http/v0.22.8",
+    "upstream_zip_sha256": "62d312f467a89f1daac8552840063d5fe6e2be6ca9ffa22a44b4aeb94aacc78d",
+    "sha256": "96ebfaa191ece8fc60f3dff3fa796a284dd8c6eb449397e0b2b049987407e370",
+    "license": "Apache-2.0",
+    "license_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+  },
+  "iii_sources": {
+    "filename": "III-WINDOWS-SOURCES.zip",
+    "sha256": "cba1ee9e2da97d2016df8f8ba11e4a84accb3913a6d35848844fa7224dae7ed2",
+    "bytes": 269793263
   },
   "supported_localai_lifecycle": {
     "api": "localai-owned-qwen-v1",

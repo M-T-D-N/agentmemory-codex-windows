@@ -18,6 +18,8 @@ jobs:
   verify:
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      pnpm_config_verify_deps_before_run: error
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -35,6 +37,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run skills:check
       - run: pnpm run typecheck
+      - run: pnpm run typecheck:hooks
+      - run: pnpm exec tsc --noEmit --project tsconfig.eval.json
       - run: pnpm run build
       - run: pnpm test
       - name: Codex adapter synthetic regressions (Windows PowerShell 5.1)

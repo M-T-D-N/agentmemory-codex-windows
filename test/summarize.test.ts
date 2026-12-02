@@ -4,14 +4,7 @@ vi.mock("../src/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-vi.mock("../src/state/schema.js", () => ({
-  KV: {
-    sessions: "sessions",
-    summaries: "summaries",
-    observations: (sessionId: string) => `obs:${sessionId}`,
-    audit: "audit",
-  },
-}));
+import { KV } from "../src/state/schema.js";
 
 vi.mock("../src/eval/schemas.js", () => ({
   SummaryOutputSchema: {},
@@ -137,10 +130,10 @@ async function setupHandler(opts: {
     status: "completed",
     observationCount: opts.obsCount,
   };
-  await kv.set("sessions", opts.sessionId, session);
+  await kv.set(KV.sessions, opts.sessionId, session);
   for (let i = 0; i < opts.obsCount; i++) {
     const o = makeObs(i, opts.sessionId);
-    await kv.set(`obs:${opts.sessionId}`, o.id, o);
+    await kv.set(KV.observations(opts.sessionId), o.id, o);
   }
   registerSummarizeFunction(sdk as any, kv as any, opts.provider, opts.metricsStore as any);
   const handler = sdk.functions.get("mem::summarize")!;
@@ -198,7 +191,7 @@ describe("mem::summarize chunking", () => {
     expect(result.success).toBe(true);
     expect(provider.calls).toHaveLength(1);
     expect(provider.calls[0].user).toContain("Session observations (10 total)");
-    const stored: any = await kv.get("summaries", "ses_small");
+    const stored: any = await kv.get(KV.summaries, "ses_small");
     expect(stored?.title).toBe("Small session");
   });
 
@@ -234,7 +227,7 @@ describe("mem::summarize chunking", () => {
     expect(provider.calls[3].user).toContain("Chunk 1 of 3");
     expect(provider.calls[3].user).toContain("Chunk 3 of 3");
 
-    const stored: any = await kv.get("summaries", "ses_large");
+    const stored: any = await kv.get(KV.summaries, "ses_large");
     expect(stored?.title).toBe("Merged");
     // observationCount on the persisted summary should reflect the full session,
     // not just the final chunk.
@@ -286,7 +279,7 @@ describe("mem::summarize chunking", () => {
     expect(result.success).toBe(true);
     // 3 chunks × 1 attempt + 1 retry on chunk 2 + 1 reduce = 5 calls.
     expect(provider.calls).toHaveLength(5);
-    const stored: any = await kv.get("summaries", "ses_flaky");
+    const stored: any = await kv.get(KV.summaries, "ses_flaky");
     expect(stored?.title).toBe("merged");
   });
 
@@ -318,7 +311,7 @@ describe("mem::summarize chunking", () => {
     expect(reduceCall.user).toContain("Chunk 2 of 2");
     expect(reduceCall.user).toContain("obs 1-100");        // first surviving chunk
     expect(reduceCall.user).toContain("obs 201-250");      // third surviving chunk (was idx 2, range 201-250)
-    const stored: any = await kv.get("summaries", "ses_skip");
+    const stored: any = await kv.get(KV.summaries, "ses_skip");
     expect(stored?.title).toBe("merged-with-skip");
   });
 
@@ -372,7 +365,7 @@ describe("mem::summarize chunking", () => {
     expect(result.success).toBe(true);
     // 1 ok + 2 fail + 1 ok + 1 reduce = 5 calls.
     expect((provider as any).calls.length).toBe(5);
-    const stored: any = await kv.get("summaries", "ses_net");
+    const stored: any = await kv.get(KV.summaries, "ses_net");
     expect(stored?.title).toBe("merged-with-skip");
   });
 
@@ -454,7 +447,7 @@ describe("mem::summarize chunking", () => {
 
     expect(result.success).toBe(true);
     expect(result.summary.title).toBe("wrapped");
-    const stored = await kv.get("summaries", "ses_md");
+    const stored = await kv.get(KV.summaries, "ses_md");
     expect((stored as any).title).toBe("wrapped");
   });
 
@@ -513,5 +506,70 @@ describe("mem::summarize without an LLM provider", () => {
 
     expect(result).toMatchObject({ success: false, error: "no_provider" });
     expect(record).not.toHaveBeenCalled();
+  });
+});
+
+describe("mem::summarize deadline", () => {
+  const ORIGINAL_ENV = { ...process.env };
+
+  beforeEach(() => {
+    delete process.env.SUMMARIZE_CHUNK_SIZE;
+    delete process.env.SUMMARIZE_CHUNK_CONCURRENCY;
+    delete process.env.AGENTMEMORY_SUMMARY_TIMEOUT_MS;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    process.env = { ...ORIGINAL_ENV };
+  });
+
+  function slowProvider(delayMs: number, responses: string[]) {
+    const provider = makeProvider(responses);
+    const inner = provider.summarize;
+    provider.summarize = async (system: string, user: string) => {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      return inner(system, user);
+    };
+    return provider;
+  }
+
+  async function runChunked(delayMs: number) {
+    process.env.SUMMARIZE_CHUNK_SIZE = "10";
+    process.env.SUMMARIZE_CHUNK_CONCURRENCY = "1";
+    const responses = [
+      ...Array.from({ length: 4 }, (_, i) => summaryXml({ title: `chunk ${i}` })),
+      summaryXml({ title: "merged" }),
+    ];
+    const provider = slowProvider(delayMs, responses);
+    const { handler } = await setupHandler({ sessionId: "ses_slow", obsCount: 40, provider });
+    vi.useFakeTimers();
+    const pending = handler({ sessionId: "ses_slow" }) as Promise<any>;
+    await vi.advanceTimersByTimeAsync(10 * delayMs);
+    return { result: await pending, provider };
+  }
+
+  it("keeps the default 120 s budget for a multi-chunk session", async () => {
+    const { result } = await runChunked(30_000);
+    expect(result).toMatchObject({ success: false });
+    expect(result.error).toMatch(/summary_timeout|too_many_chunks_skipped/);
+  });
+
+  it("AGENTMEMORY_SUMMARY_TIMEOUT_MS extends the budget so slow chunked sessions finish", async () => {
+    process.env.AGENTMEMORY_SUMMARY_TIMEOUT_MS = "600000";
+    const { result, provider } = await runChunked(30_000);
+    expect(result).toMatchObject({ success: true });
+    expect(result.summary.title).toBe("merged");
+    expect(provider.calls).toHaveLength(5);
+  });
+
+  it("ignores an invalid AGENTMEMORY_SUMMARY_TIMEOUT_MS", async () => {
+    const { getSummaryTimeoutMs, getSummaryTriggerTimeoutMs } = await import("../src/functions/summary-state.js");
+    for (const bad of ["nope", "600s", "1e6", "0.5", "0", "2592000000"]) {
+      process.env.AGENTMEMORY_SUMMARY_TIMEOUT_MS = bad;
+      expect(getSummaryTimeoutMs()).toBe(120_000);
+    }
+    process.env.AGENTMEMORY_SUMMARY_TIMEOUT_MS = "300000";
+    expect(getSummaryTimeoutMs()).toBe(300_000);
+    expect(getSummaryTriggerTimeoutMs()).toBeGreaterThan(300_000);
   });
 });

@@ -28,7 +28,7 @@ describe("upstream snapshot write safety (#1384)", () => {
     });
     const writes = vi.spyOn(kv, "set");
     await expect(persistGraphDelta(kv as never, [node("new")], [], [])).rejects.toThrow("state::get timeout");
-    expect(get).toHaveBeenCalledTimes(2);
+    expect(get.mock.calls.filter(([scope, key]) => scope === KV.graphSnapshot && key === "current")).toHaveLength(2);
     expect(writes).not.toHaveBeenCalled();
     expect(kv.store.get(KV.graphSnapshot)?.get("current")).toEqual(original);
     expect(kv.store.get(KV.graphNodes)).toBeUndefined();

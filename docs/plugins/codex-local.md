@@ -1,6 +1,6 @@
 # Local Codex plugin and the managed Windows installer
 
-This downstream targets AgentMemory 0.9.30, Node.js 24+, and the qualified patched iii 0.22.1 engine. The single Windows installation entry in [the operating guide](../../packaging/windows-codex/README.md#one-installation-entry) owns new installation, managed updates and qualified upstream adoption. The managed service provides 58 MCP tools with exact-project recall and full graph provenance.
+The 0.9.33 integration uses the iii 0.25.1 SDK. Windows installer qualification and the portable plugin archive are tested separately. Versioned installation instructions apply to their named release.
 
 The portable plugin ZIP is a separate compatibility artifact. Build it with the repository's pinned package manager:
 

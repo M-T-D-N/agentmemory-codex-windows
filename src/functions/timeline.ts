@@ -1,4 +1,4 @@
-import { withoutObservationSource } from "./observation-source.js";
+import { publicObservation } from "./observation-source.js";
 import { readArchiveVisibility } from "./archive.js";
 import { resolveReadAgentId } from "./read-agent-scope.js";
 import { createHash } from "node:crypto";
@@ -296,7 +296,7 @@ export function registerTimelineFunction(sdk: IIIClient, kv: StateKV): void {
         throw new Error("Timeline selected observation changed: " + ref.sessionId + "/" + ref.id);
       }
       const entry: TimelineEntry = {
-        observation: withoutObservationSource(observation),
+        observation: publicObservation(observation),
         sessionId: ref.sessionId,
         relativePosition: start + nextIndex - anchorIndex,
       };

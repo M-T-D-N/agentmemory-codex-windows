@@ -1,13 +1,25 @@
 #!/usr/bin/env node
+import { hookAuthHeaders, reportBlockedTransport, resolveHookEndpoint } from "./_endpoint.js";
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { hookCwd } from "./_project.js";
-import { REST_URL, authHeaders, isSdkChildContext } from "./_runtime.js";
 
 const exec = promisify(execFile);
 
+function isSdkChildContext(payload: unknown): boolean {
+  if (process.env["AGENTMEMORY_SDK_CHILD"] === "1") return true;
+  if (!payload || typeof payload !== "object") return false;
+  return (payload as { entrypoint?: unknown }).entrypoint === "sdk-ts";
+}
+
+const ENDPOINT = resolveHookEndpoint();
+const REST_URL = ENDPOINT.url;
 const TIMEOUT_MS = 1500;
+
+function authHeaders(): Record<string, string> {
+  return hookAuthHeaders(ENDPOINT);
+}
 
 async function git(args: string[], cwd: string): Promise<string | null> {
   try {
@@ -70,9 +82,11 @@ async function main() {
     files,
   };
 
+  if (reportBlockedTransport(ENDPOINT)) return;
   try {
     await fetch(`${REST_URL}/agentmemory/session/commit`, {
       method: "POST",
+      redirect: "error",
       headers: authHeaders(),
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(TIMEOUT_MS),

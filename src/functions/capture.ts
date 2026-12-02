@@ -1,17 +1,18 @@
 import { WorkerMutationLifecycle } from "../worker-lifecycle.js";
 import { resolveStoredNativeCapture, type NativeRecoveryInventories } from "./capture-native-recovery.js";
 import { sessionLifecycleLockKey } from "./session-lifecycle.js";
+import { isDelegatedNativeHook, hasLegacyNativeSessionState, LEGACY_NATIVE_SESSION_HOLD, LEGACY_NATIVE_SESSION_MESSAGE } from "./legacy-native-hold.js";
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import type { IIIClient } from "iii-sdk";
-import type { CompressedObservation, HookPayload } from "../types.js";
+import type { CompressedObservation, HookPayload, Session } from "../types.js";
 import { KV, generateId } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { getEnvVar, getStateBackend } from "../config.js";
 import { logger } from "../logger.js";
+import { makeLogicalBodyBinding, sameLogicalBodyBinding, readObservationBodyBinding, type LogicalBodyBinding } from "../capture/body-binding.js";
+import { createCaptureReceiptIssuer, type DurableCaptureReceipt } from "../capture/durable-receipt.js";
 import { isValidEventId } from "../capture/event-id.js";
 import {
   EVENT_SHARD_CHARS,
@@ -29,10 +30,15 @@ import {
   reconcileSent,
   retainSent,
   spoolDir,
+  spoolReadDirs,
   spoolPolicy,
+  spoolHasRecords,
   spoolSummary,
   type DrainResult,
-  type SendOutcome,
+  type DrainSendOutcome,
+  confirmedCaptureStore,
+  confirmRetainedSpool,
+  type RetainedCursor,
   type SentMark,
   type SpoolRecord,
   type SpoolSummary,
@@ -56,16 +62,24 @@ export interface InboxRecord {
   deadAt?: string;
   lastError?: string;
   payload: HookPayload;
+  logicalBodyBinding?: LogicalBodyBinding;
 }
 
 export type { CompletedEvent } from "../capture/event-record.js";
 export { captureEventShard } from "../capture/event-record.js";
 
+type CaptureInput = { payload: HookPayload; eventId?: string; expectedStoreId?: string };
+
+type CompletedReceipts = {
+  captureReceipt?: DurableCaptureReceipt;
+  dispositionReceipt?: DurableCaptureReceipt & { disposition: "native_source_managed" };
+};
+
 export type CaptureResult =
-  | { status: "accepted"; state: "completed"; eventId: string; observationId: string; attempts: number; skipped?: true; reason?: string }
+  | CompletedReceipts & { status: "accepted"; state: "completed"; eventId: string; observationId: string; attempts: number; skipped?: true; reason?: string }
   | { status: "accepted"; state: "retrying"; eventId: string; observationId: string; attempts: number; nextAttemptAt: string; error: string }
-  | { status: "duplicate"; state: "completed" | InboxState; eventId: string; observationId?: string; deduplicated: true }
-  | { status: "rejected"; eventId: string; error: string; retryable: boolean; observationId?: string };
+  | CompletedReceipts & { status: "duplicate"; state: "completed" | InboxState; eventId: string; observationId?: string; deduplicated: true; skipped?: true; reason?: string }
+  | { status: "rejected"; eventId: string; error: string; retryable: boolean; observationId?: string; code?: typeof LEGACY_NATIVE_SESSION_HOLD };
 
 export interface CapturePolicy {
   maxAttempts: number;
@@ -98,6 +112,7 @@ export interface CaptureStatus {
   };
   lastSweepAt: string | null;
   lastPruneAt: string | null;
+  lastPruneEvidence: { completedHeld: number; deadHeld: number; scanFailures: number; deleteFailures: number; changedSkipped: number } | null;
   lastBootDrain: (DrainResult & { at: string }) | null;
   spool: SpoolSummary[];
 }
@@ -150,7 +165,7 @@ function serverSpoolTargets(restPort: number): string[] {
   const dirs = new Set<string>([spoolDir()]);
   try {
     const { AGENTMEMORY_DATA_DIR: _workerDataDir, AGENTMEMORY_CAPTURE_SPOOL_DIR: _spoolDir, ...hookEnv } = process.env;
-    dirs.add(spoolDir(hookEnv));
+    for (const dir of spoolReadDirs(hookEnv)) dirs.add(dir);
   } catch {}
   return [...dirs].map((dir) => `${url}|${dir}`);
 }
@@ -160,6 +175,24 @@ function splitTarget(target: string): { url: string; dir: string } {
   return { url: target.slice(0, at), dir: target.slice(at + 1) };
 }
 
+type SpoolTarget = { url: string; dir: string };
+export const SPOOL_STORE_BINDING_SCOPE = "mem:capture:private-store-binding";
+export const SPOOL_STORE_BINDING_KEY = "identity-v1";
+
+export function physicalSpoolKey({ url, dir }: SpoolTarget): string | null {
+  try {
+    const s = statSync(realpathSync.native(dir), { bigint: true });
+    if (!s.isDirectory() || s.ino === 0n) return null;
+    return JSON.stringify([url, String(s.dev), String(s.ino)]);
+  } catch {
+    return null;
+  }
+}
+
+/** Verify that the physical qualification key is in the actual startup drain set. */
+export function hasServerSpoolTarget(restPort: number, key: string): boolean {
+  return serverSpoolTargets(restPort).some((raw) => physicalSpoolKey(splitTarget(raw)) === key);
+}
 export function serverDurableAfterMs(): number {
   let backend: "file" | "redis" = "file";
   try {
@@ -168,7 +201,7 @@ export function serverDurableAfterMs(): number {
   const configTexts: string[] = [];
   const dataDir = getEnvVar("AGENTMEMORY_DATA_DIR");
   if (dataDir) {
-    for (const path of engineStateConfigPaths(join(homedir(), ".agentmemory"), runtimeConfigPath(dataDir))) {
+    for (const path of engineStateConfigPaths(dataDir, runtimeConfigPath(dataDir))) {
       try {
         configTexts.push(readFileSync(path, "utf-8"));
       } catch {}
@@ -183,26 +216,40 @@ export function getCaptureController(): CaptureController | null {
   return activeController;
 }
 
+export type ManagedCaptureClose =
+  | Readonly<{ kind: "capture_callbacks_drained" }>
+  | Readonly<{ kind: "hold"; reason: "not_managed" | "invalid_deadline" | "observe_fanout_unqualified" }>
+  | Readonly<{ kind: "unknown"; reason: "deadline" | "capture_effect_unconfirmed" }>;
+
+const MANAGED_CAPTURE_REFUSED = "MANAGED_CAPTURE_NOT_ADMITTED";
+const MANAGED_CAPTURE_UNKNOWN = "MANAGED_CAPTURE_EFFECT_UNCONFIRMED";
+
+
 export interface CaptureController {
   sweep(): Promise<{ processed: number; recovered: number; deadLettered: number }>;
   prune(): Promise<number>;
   drainLocalSpool(): Promise<DrainResult[]>;
   status(): Promise<CaptureStatus>;
-  durability(): SentMark;
+  durability(): SentMark | null;
   start(): void;
   stop(): Promise<void>;
+  stopForManagedClose(deadline: number): Promise<ManagedCaptureClose>;
 }
 
 export function registerCaptureFunctions(
   sdk: IIIClient,
   kv: StateKV,
-  options: { restPort?: number; durableAfterMs?: number; lifecycle?: WorkerMutationLifecycle } = {},
+  options: { lifecycle?: WorkerMutationLifecycle; verifiedSpoolKeys?: ReadonlySet<string>; verifiedSpoolStoreId?: string; restPort?: number; durableAfterMs?: number; managedClose?: true; captureLocal?: (payload: HookPayload, binding: LogicalBodyBinding) => Promise<unknown> } = {},
 ): CaptureController {
+  const { confirm: confirmReceipt, matchesStore } = createCaptureReceiptIssuer(sdk, kv,
+    options.verifiedSpoolStoreId === undefined && options.verifiedSpoolKeys === undefined ? undefined : {
+      scope: SPOOL_STORE_BINDING_SCOPE, key: SPOOL_STORE_BINDING_KEY, storeId: options.verifiedSpoolStoreId ?? "",
+    });
   const lifecycle = options.lifecycle ?? new WorkerMutationLifecycle();
   const policy = capturePolicy();
   const mark: SentMark = {
     bootId: randomBytes(12).toString("hex"),
-    durableAfterMs: options.durableAfterMs ?? serverDurableAfterMs(),
+    durableAfterMs: options.durableAfterMs ?? (options.managedClose === true ? 0 : serverDurableAfterMs()),
   };
   const counters: CaptureStatus["sinceStart"] = {
     accepted: 0,
@@ -216,22 +263,100 @@ export function registerCaptureFunctions(
   };
   let lastSweepAt: string | null = null;
   let lastPruneAt: string | null = null;
+  let lastPruneEvidence: CaptureStatus["lastPruneEvidence"] = null;
   let lastBootDrain: CaptureStatus["lastBootDrain"] = null;
   let sweeping: Promise<{ processed: number; recovered: number; deadLettered: number }> | null = null;
   let inboxSize: number | null = null;
   const timers: Array<ReturnType<typeof setInterval>> = [];
-  const capture = (input: Parameters<typeof captureAccepted>[0]) => lifecycle.run(() => captureAccepted(input));
-  const prune = () => lifecycle.run(() => pruneAccepted());
-  const settleRetained = () => lifecycle.run(() => settleRetainedAccepted());
-  const drainLocalSpool = () => lifecycle.run(() => drainLocalSpoolAccepted());
-  const spoolTargets = options.restPort ? serverSpoolTargets(options.restPort) : [];
+
+  // Only a future private app owner may opt into the lane. No environment,
+  // SDK input, stock entrypoint or fallback turns it on.
+  const managed = options.managedClose === true;
+  let sealed = false;
+  let deadline: number | undefined;
+  let closeResult: Promise<ManagedCaptureClose> | null = null;
+  let unknown: Extract<ManagedCaptureClose, { kind: "unknown" }>["reason"] | undefined;
+  let issuedObserve = false;
+  const active = new Set<Promise<CaptureResult>>();
+
+  function stopTimers() {
+    for (const t of timers.splice(0)) clearInterval(t);
+  }
+  function latch(reason: NonNullable<typeof unknown>) {
+    unknown ??= reason;
+    sealed = true;
+    stopTimers();
+  }
+  function beforeEffect() {
+    if (!managed) return;
+    if (deadline !== undefined && !(performance.now() < deadline)) latch("deadline");
+    if (unknown) throw new Error(MANAGED_CAPTURE_UNKNOWN);
+  }
+  function rejectManaged(eventId: unknown, error: string): CaptureResult {
+    return { status: "rejected", eventId: isValidEventId(eventId) ? eventId : "", error, retryable: false };
+  }
+  function captureIngress(input: CaptureInput): Promise<CaptureResult> {
+    if (!managed) return lifecycle.run(() => capture(input));
+    if (sealed) return Promise.resolve(rejectManaged(input?.eventId, unknown ? MANAGED_CAPTURE_UNKNOWN : MANAGED_CAPTURE_REFUSED));
+    const p = input?.payload;
+    if (!p || ![p.sessionId, p.project, p.hookType, p.timestamp].every(v => typeof v === "string" && v.length > 0)) {
+      return Promise.resolve(rejectManaged(input?.eventId, MANAGED_CAPTURE_REFUSED));
+    }
+    // Enrol synchronously before the callback or key-lock waiter can run.
+    const work = Promise.resolve().then(async () => {
+      beforeEffect();
+      return capture(input);
+    }).catch(() => {
+      latch("capture_effect_unconfirmed");
+      return rejectManaged(input.eventId, MANAGED_CAPTURE_UNKNOWN);
+    }).finally(() => active.delete(work));
+    active.add(work);
+    return work;
+  }
+
+  function stopForManagedClose(until: number): Promise<ManagedCaptureClose> {
+    if (!managed) return Promise.resolve({ kind: "hold", reason: "not_managed" });
+    if (closeResult) return closeResult;
+    sealed = true;
+    stopTimers();
+    const remaining = until - performance.now();
+    if (!Number.isFinite(remaining) || remaining > 60_000) {
+      latch("capture_effect_unconfirmed");
+      return closeResult = Promise.resolve({ kind: "hold", reason: "invalid_deadline" });
+    }
+    deadline = until;
+    const accepted = [...active];
+    closeResult = (async (): Promise<ManagedCaptureClose> => {
+      if (!(performance.now() < until)) latch("deadline");
+      if (unknown) return { kind: "unknown", reason: unknown };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const cutoff = new Promise<false>(resolve => {
+          timer = setTimeout(() => resolve(false), Math.max(0, Math.ceil(until - performance.now())));
+        });
+        const drained = await Promise.race([Promise.all(accepted).then(() => true), cutoff]);
+        if (!drained || !(performance.now() < until)) latch("deadline");
+        if (unknown) return { kind: "unknown", reason: unknown };
+        // observe.ts can issue detached void work. A returned ID is not a fence.
+        if (issuedObserve) return { kind: "hold", reason: "observe_fanout_unqualified" };
+        return { kind: "capture_callbacks_drained" };
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    })();
+    return closeResult;
+  }
+
+
+  // Unqualified filesystem and replay lanes remain explicitly disabled in this mode.
+  const spoolTargets = !managed && options.restPort ? serverSpoolTargets(options.restPort) : [];
 
   async function currentInboxSize(): Promise<number> {
     if (inboxSize === null) inboxSize = (await kv.list<InboxRecord>(KV.captureInbox)).length;
     return inboxSize;
   }
 
-  async function complete(rec: InboxRecord, observationId: string, recovery?: CompletedEvent["nativeSourceRecovery"]): Promise<void> {
+  async function complete(rec: InboxRecord, observationId: string, recovery?: CompletedEvent["nativeSourceRecovery"], disposition?: CompletedEvent["disposition"], nativeOwner?: string): Promise<void> {
     const done: CompletedEvent = {
       key: rec.key,
       eventId: rec.eventId,
@@ -241,10 +366,17 @@ export function registerCaptureFunctions(
       acceptedAt: rec.acceptedAt,
       completedAt: new Date().toISOString(),
       attempts: rec.attempts,
+      ...(rec.logicalBodyBinding ? { logicalBodyBinding: rec.logicalBodyBinding } : {}),
       ...(recovery ? { nativeSourceRecovery: recovery } : {}),
+      ...(disposition ? { disposition, ...(nativeOwner ? { nativeDispositionOwner: nativeOwner } : {}) } : {}),
     };
-    if (rec.eventSource === "client" || recovery) await kv.set(eventScope(rec.key), rec.key, done);
+    if (rec.eventSource === "client" || recovery) {
+      beforeEffect();
+      await kv.set(eventScope(rec.key), rec.key, done);
+    }
+    beforeEffect();
     await kv.delete(KV.captureInbox, rec.key);
+    beforeEffect();
     if (inboxSize !== null) inboxSize = Math.max(0, inboxSize - 1);
     counters.completed++;
   }
@@ -254,26 +386,43 @@ export function registerCaptureFunctions(
     try {
       return (await kv.get<CompressedObservation>(KV.observations(done.sessionId), done.observationId)) ?? null;
     } catch {
+      if (managed) throw new Error(MANAGED_CAPTURE_UNKNOWN);
       return undefined;
     }
   }
 
   async function attempt(rec: InboxRecord): Promise<CaptureResult> {
     rec.attempts++;
-    type ObserveResult = { observationId?: string; deduplicated?: boolean; success?: boolean; error?: string; skipped?: boolean; nativeSourceManaged?: boolean; captureExcluded?: boolean; reason?: string };
+    type ObserveResult = { observationId?: string; deduplicated?: boolean; success?: boolean; error?: string; code?: string; retryable?: boolean; captureBindingMatched?: boolean; skipped?: boolean; nativeSourceManaged?: boolean; nativeOwner?: string; captureExcluded?: boolean; reason?: string };
     let result = null as ObserveResult | null;
     let failure: string | null = null;
+    const capacityHold = (response: ObserveResult | null) => response?.success === false &&
+      response.code === "SESSION_CAP_PRESERVATION_HOLD" && response.retryable === true;
+    beforeEffect();
+    if (managed) issuedObserve = true;
     try {
-      result = (await sdk.trigger({
-        function_id: "mem::observe",
-        payload: {
-          ...rec.payload,
-          ...(rec.eventSource === "client" ? { eventId: rec.eventId, captureKey: rec.key } : {}),
-          observationId: rec.observationId,
-        },
-      })) as ObserveResult | null;
+      const observationPayload = {
+        ...rec.payload,
+        ...(rec.eventSource === "client" ? { eventId: rec.eventId, captureKey: rec.key } : {}),
+        observationId: rec.observationId,
+      };
+      if (rec.logicalBodyBinding) {
+        if (managed || !options.captureLocal) throw new Error("Local capture binding unavailable");
+        result = (await options.captureLocal(observationPayload, rec.logicalBodyBinding)) as ObserveResult | null;
+        const delegated = result?.success === true && result.skipped === true && result.nativeSourceManaged === true;
+        if (!capacityHold(result) && (result?.success === false || result?.captureBindingMatched !== true || (!delegated && result.observationId !== rec.observationId))) {
+          throw new Error("Capture binding effect could not be verified");
+        }
+      } else {
+        result = (await sdk.trigger({ function_id: "mem::observe", payload: observationPayload })) as ObserveResult | null;
+      }
     } catch (err) {
-      failure = errorText(err);
+      failure = managed ? MANAGED_CAPTURE_UNKNOWN : errorText(err);
+    }
+    beforeEffect();
+    if (managed && (failure || result?.success === false || result?.observationId !== rec.observationId)) {
+      latch("capture_effect_unconfirmed");
+      return rejectManaged(rec.eventId, MANAGED_CAPTURE_UNKNOWN);
     }
     const now = new Date();
     if (!failure && result && typeof result.observationId === "string") {
@@ -286,14 +435,15 @@ export function registerCaptureFunctions(
       counters.duplicates++;
       return { status: "duplicate", state: "completed", eventId: rec.eventId, deduplicated: true };
     }
-    if (!failure && result?.success === true && result.skipped === true) {
-      await complete(rec, "");
+    if (!managed && !failure && result?.success === true && result.skipped === true &&
+        (!rec.logicalBodyBinding || (result.nativeSourceManaged && result.captureBindingMatched))) {
+      await complete(rec, "", undefined, result.nativeSourceManaged ? "native_source_managed" : undefined, result.nativeOwner);
       return { status: "accepted", state: "completed", eventId: rec.eventId, observationId: "", attempts: rec.attempts,
         skipped: true, reason: result.nativeSourceManaged ? "native_source_managed" : result.captureExcluded ? "capture_excluded" : result.reason ?? "observation_skipped" };
     }
     const permanent = !failure;
     const message = failure ?? (result && typeof result.error === "string" ? result.error : "mem::observe returned no observation");
-    if (permanent || rec.attempts >= policy.maxAttempts) {
+    if (!capacityHold(result) && (permanent || rec.attempts >= policy.maxAttempts)) {
       const dead: InboxRecord = { ...rec, status: "dead", updatedAt: now.toISOString(), deadAt: now.toISOString(), lastError: message };
       delete dead.nextAttemptAt;
       await kv.set(KV.captureInbox, rec.key, dead);
@@ -309,12 +459,22 @@ export function registerCaptureFunctions(
     return { status: "accepted", state: "retrying", eventId: rec.eventId, observationId: rec.observationId, attempts: rec.attempts, nextAttemptAt, error: message };
   }
 
-  async function captureAccepted(input: { payload: HookPayload; eventId?: string }): Promise<CaptureResult> {
+  async function capture(input: CaptureInput): Promise<CaptureResult> {
     const payload = input.payload;
     const clientEventId = isValidEventId(input.eventId) ? input.eventId : undefined;
     const eventId = clientEventId ?? generateId("evs");
     const key = captureKey(payload.project, payload.sessionId, eventId);
+    const { eventId: _ignoredEventId, observationId: _ignoredObservationId, captureKey: _ignoredCaptureKey, ...cleanPayload } = payload;
+    const normalized = { ...cleanPayload, data: scrubRecord(cleanPayload.data) };
+    const binding = clientEventId && !managed && options.captureLocal ? makeLogicalBodyBinding(normalized, clientEventId) : undefined;
     return withKeyedLock(`capture:${key}`, async () => {
+      if (input.expectedStoreId !== undefined && !(await matchesStore(input.expectedStoreId))) {
+        return { status: "rejected", eventId, error: "Capture store identity is unconfirmed", retryable: true };
+      }
+      const session = await kv.get<Session>(KV.sessions, payload.sessionId);
+      if (hasLegacyNativeSessionState(session) && (managed || !isDelegatedNativeHook(session, payload))) {
+        return { status: "rejected", eventId, code: LEGACY_NATIVE_SESSION_HOLD, error: LEGACY_NATIVE_SESSION_MESSAGE, retryable: false };
+      }
       let storedObservationId: string | undefined;
       if (clientEventId) {
         const done = await kv.get<CompletedEvent>(eventScope(key), key);
@@ -323,12 +483,33 @@ export function registerCaptureFunctions(
           return { status: "duplicate", state: "completed", eventId, observationId: done.observationId, deduplicated: true };
         }
         if (done) {
-          const stored = await storedObservation(done);
-          if (stored !== null) {
-            if (stored) await restoreIndexEntries(stored).catch(() => {});
-            counters.duplicates++;
-            return { status: "duplicate", state: "completed", eventId, observationId: done.observationId, deduplicated: true };
+          if (done.logicalBodyBinding && !sameLogicalBodyBinding(done.logicalBodyBinding, binding)) {
+            return { status: "rejected", eventId, error: "Capture body identity mismatch", retryable: true };
           }
+          if (done.disposition === "native_source_managed" && done.observationId === "" &&
+              done.key === key && done.project === payload.project && done.sessionId === payload.sessionId && done.eventId === eventId) {
+            counters.duplicates++;
+            return confirmReceipt({ status: "duplicate", state: "completed", eventId, observationId: "", deduplicated: true,
+              skipped: true, reason: "native_source_managed" }, payload, binding);
+          }
+          const stored = await storedObservation(done);
+          if (stored === undefined && done.observationId) {
+            counters.rejected++;
+            return {
+              status: "rejected", eventId, observationId: done.observationId, retryable: true,
+              error: "Completed capture observation could not be verified",
+            };
+          }
+          if (done.logicalBodyBinding && (!stored || stored.id !== done.observationId || stored.captureKey !== key ||
+              !sameLogicalBodyBinding(readObservationBodyBinding(stored), done.logicalBodyBinding))) {
+            return { status: "rejected", eventId, error: "Stored capture binding unverified", retryable: true };
+          }
+          if (stored !== null) {
+            if (stored && !managed) await restoreIndexEntries(stored).catch(() => {});
+            counters.duplicates++;
+            return confirmReceipt({ status: "duplicate", state: "completed", eventId, observationId: done.observationId, deduplicated: true }, payload, binding);
+          }
+          if (managed) throw new Error(MANAGED_CAPTURE_UNKNOWN);
           storedObservationId = done.observationId;
           logger.warn("capture event was marked stored but its observation is missing, storing it again", {
             eventId,
@@ -338,6 +519,10 @@ export function registerCaptureFunctions(
       }
       const queued = await kv.get<InboxRecord>(KV.captureInbox, key);
       if (queued) {
+        if (queued.logicalBodyBinding && !sameLogicalBodyBinding(queued.logicalBodyBinding, binding)) {
+          return { status: "rejected", eventId, error: "Queued capture body identity mismatch", retryable: true };
+        }
+        if (managed) throw new Error(MANAGED_CAPTURE_UNKNOWN);
         counters.duplicates++;
         return { status: "duplicate", state: queued.status, eventId, observationId: queued.observationId, deduplicated: true };
       }
@@ -346,7 +531,6 @@ export function registerCaptureFunctions(
         return { status: "rejected", eventId, error: `capture inbox is full (${policy.inboxMax} unprocessed events)`, retryable: true };
       }
       const acceptedAt = Date.now();
-      const { eventId: _ignoredEventId, observationId: _ignoredObservationId, captureKey: _ignoredCaptureKey, ...cleanPayload } = payload;
       const rec: InboxRecord = {
         key,
         eventId,
@@ -359,12 +543,15 @@ export function registerCaptureFunctions(
         attempts: 0,
         acceptedAt: new Date(acceptedAt).toISOString(),
         updatedAt: new Date(acceptedAt).toISOString(),
-        payload: { ...cleanPayload, data: scrubRecord(cleanPayload.data) },
+        payload: normalized,
+        ...(binding ? { logicalBodyBinding: binding } : {}),
       };
+      beforeEffect();
       await kv.set(KV.captureInbox, key, rec);
+      beforeEffect();
       if (inboxSize !== null) inboxSize++;
       counters.accepted++;
-      return attempt(rec);
+      return confirmReceipt(await attempt(rec), payload, binding);
     });
   }
 
@@ -372,15 +559,7 @@ export function registerCaptureFunctions(
     return withKeyedLock(`capture:${key}`, async () => {
       const rec = await kv.get<InboxRecord>(KV.captureInbox, key);
       if (!rec) return "gone";
-      if (rec.status === "dead" && !force) return "waiting";
-      if (!force && rec.status === "retrying" && rec.nextAttemptAt && Date.parse(rec.nextAttemptAt) > Date.now()) return "waiting";
-      if (rec.eventSource === "client" && (await kv.get<CompletedEvent>(eventScope(key), key))?.state === "deleted") {
-        await kv.delete(KV.captureInbox, key);
-        if (inboxSize !== null) inboxSize = Math.max(0, inboxSize - 1);
-        counters.duplicates++;
-        return "gone";
-      }
-      if (force && inventories && rec.status === "dead") {
+      if (force && inventories && !rec.logicalBodyBinding && rec.eventSource === "server" && rec.status === "dead") {
         const recovered = await withKeyedLock(sessionLifecycleLockKey(rec.sessionId), async () => {
           let proof;
           try { proof = await resolveStoredNativeCapture(kv, rec, inventories); }
@@ -396,6 +575,17 @@ export function registerCaptureFunctions(
         });
         if (recovered === "unverified") return "dead";
         if (recovered === true) return "recovered";
+      }
+      // Park without dispatching, touching attempts, or deleting the existing inbox row.
+      const session = await kv.get<Session>(KV.sessions, rec.sessionId);
+      if (hasLegacyNativeSessionState(session) && (managed || !isDelegatedNativeHook(session, rec.payload))) return "waiting";
+      if (rec.status === "dead" && !force) return "waiting";
+      if (!force && rec.status === "retrying" && rec.nextAttemptAt && Date.parse(rec.nextAttemptAt) > Date.now()) return "waiting";
+      if (rec.eventSource === "client" && (await kv.get<CompletedEvent>(eventScope(key), key))?.state === "deleted") {
+        await kv.delete(KV.captureInbox, key);
+        if (inboxSize !== null) inboxSize = Math.max(0, inboxSize - 1);
+        counters.duplicates++;
+        return "gone";
       }
       if (force) rec.attempts = 0;
       const outcome = await attempt({ ...rec });
@@ -428,82 +618,171 @@ export function registerCaptureFunctions(
   }
 
   function sweep() {
-    return lifecycle.run(() => sweepAccepted());
+    if (managed) return Promise.reject(new Error(MANAGED_CAPTURE_REFUSED));
+    return lifecycle.run(() => {
+      if (!sweeping) {
+        sweeping = runSweep().finally(() => {
+          sweeping = null;
+        });
+      }
+      return sweeping;
+    });
   }
 
-  function sweepAccepted() {
-    if (!sweeping) {
-      sweeping = lifecycle.run(runSweep).finally(() => {
-        sweeping = null;
-      });
-    }
-    return sweeping;
-  }
-
-  async function pruneAccepted(): Promise<number> {
+  async function prune(): Promise<number> {
+    if (managed) throw new Error(MANAGED_CAPTURE_REFUSED);
     const cutoff = Date.now() - policy.dedupRetentionHours * 3600_000;
     const perShard = Math.max(1, Math.ceil(policy.eventsMax / EVENT_SHARDS));
     let removed = 0;
+    const evidence = { completedHeld: 0, deadHeld: 0, scanFailures: 0, deleteFailures: 0, changedSkipped: 0 };
+    const listForPrune = async <T>(scope: string): Promise<T[]> => {
+      try {
+        const data = await kv.list<T>(scope);
+        if (Array.isArray(data)) return data;
+      } catch {}
+      evidence.scanFailures++;
+      return [];
+    };
+    const pruneUnbound = (scope: string, row: CompletedEvent | InboxRecord, kind: "completedHeld" | "deadHeld") =>
+      withKeyedLock(`capture:${row.key}`, async () => {
+        if (Object.hasOwn(row, "logicalBodyBinding")) { evidence[kind]++; return; }
+        try {
+          const current = await kv.get<CompletedEvent | InboxRecord>(scope, row.key);
+          if (current && Object.hasOwn(current, "logicalBodyBinding")) { evidence[kind]++; return; }
+          if (!current || JSON.stringify(current) !== JSON.stringify(row)) { evidence.changedSkipped++; return; }
+          await kv.delete(scope, row.key);
+          removed++;
+        } catch { evidence.deleteFailures++; }
+      });
     for (let i = 0; i < EVENT_SHARDS; i++) {
       const scope = KV.captureEvents(i.toString(16).padStart(EVENT_SHARD_CHARS, "0"));
-      const events = await kv.list<CompletedEvent>(scope).catch(() => [] as CompletedEvent[]);
+      const events = await listForPrune<CompletedEvent>(scope);
       if (events.length === 0) continue;
       const sorted = events.filter(Boolean).sort((a, b) => b.completedAt.localeCompare(a.completedAt));
       for (let j = 0; j < sorted.length; j++) {
         const ev = sorted[j]!;
         if (j >= perShard || Date.parse(ev.deletedAt ?? ev.completedAt) < cutoff) {
-          await kv.delete(scope, ev.key).catch(() => {});
-          removed++;
+          await pruneUnbound(scope, ev, "completedHeld");
         }
       }
     }
-    const inbox = await kv.list<InboxRecord>(KV.captureInbox).catch(() => [] as InboxRecord[]);
+    const inbox = await listForPrune<InboxRecord>(KV.captureInbox);
     const dead = inbox.filter((r) => r && r.status === "dead").sort((a, b) => (b.deadAt ?? "").localeCompare(a.deadAt ?? ""));
     for (let j = 0; j < dead.length; j++) {
       const rec = dead[j]!;
       if (j >= policy.deadMax || Date.parse(rec.deadAt ?? rec.updatedAt) < cutoff) {
-        await kv.delete(KV.captureInbox, rec.key).catch(() => {});
-        removed++;
+        await pruneUnbound(KV.captureInbox, rec, "deadHeld");
       }
     }
     removed += await prunePromptLedgers(kv, cutoff, policy.eventsMax);
     inboxSize = null;
     counters.pruned += removed;
     lastPruneAt = new Date().toISOString();
+    lastPruneEvidence = evidence;
     return removed;
   }
 
-  function spoolSender(url: string, dir: string) {
-    return async (record: SpoolRecord): Promise<SendOutcome> => {
+  // Prototype opt-in only. The caller must supply independently verified
+  // bindings for this private State store. Path identity alone is not proof.
+  const verifiedSpoolKeys = options.verifiedSpoolKeys === undefined
+    ? undefined : new Set(options.verifiedSpoolKeys);
+  const verifiedSpoolStoreId = options.verifiedSpoolStoreId;
+  async function isVerifiedSpoolStore(): Promise<boolean> {
+    if (verifiedSpoolStoreId === undefined || !/^[0-9a-f]{64}$/.test(verifiedSpoolStoreId)) return false;
+    try {
+      const rec = await kv.get<{ schema: number; storeId: string }>(SPOOL_STORE_BINDING_SCOPE, SPOOL_STORE_BINDING_KEY);
+      return rec?.schema === 1 && rec.storeId === verifiedSpoolStoreId;
+    } catch {
+      return false;
+    }
+  }
+  const guardedSpool = verifiedSpoolKeys !== undefined || verifiedSpoolStoreId !== undefined;
+  function isPermittedPhysicalTarget(target: SpoolTarget, seen: Set<string>): boolean {
+    if (!guardedSpool) return true;
+    const key = physicalSpoolKey(target);
+    if (key === null || !verifiedSpoolKeys?.has(key) || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }
+
+  function spoolSender(url: string, dir: string, periodic?: "regular" | "proof") {
+    return async (record: SpoolRecord): Promise<DrainSendOutcome> => {
+      if (periodic && lifecycle.closing) return "stop-before-send";
+      let verifiedQueueKey: string | null = null;
+      if (guardedSpool) {
+        if (!(await isVerifiedSpoolStore())) return "state-binding-changed";
+        if (periodic && lifecycle.closing) return "stop-before-send";
+        verifiedQueueKey = physicalSpoolKey({ url, dir });
+        if (verifiedQueueKey === null || !verifiedSpoolKeys?.has(verifiedQueueKey)) return "state-binding-changed";
+      }
       const body = record.body as Record<string, unknown>;
       const payload = spoolPayload(body);
       if (!payload) return "rejected";
-      const outcome = await capture({ payload, eventId: record.eventId });
-      if (outcome.status === "rejected") return outcome.retryable ? "retry" : "rejected";
-      retainSent(url, record.eventId, body, mark, { dir });
-      return outcome.status === "duplicate" ? "duplicate" : "delivered";
+      const outcome = await captureIngress({ payload, eventId: record.eventId, ...(record.storeId ? { expectedStoreId: record.storeId } : {}) });
+      if (guardedSpool && (
+        !(await isVerifiedSpoolStore()) || physicalSpoolKey({ url, dir }) !== verifiedQueueKey
+      )) return "state-binding-changed";
+      if (outcome.status === "rejected" && record.storeId) return "defer-record";
+      if (outcome.status === "rejected") return outcome.retryable || outcome.code === LEGACY_NATIVE_SESSION_HOLD ? "retry" : "rejected";
+      const accepted = outcome.status === "duplicate" ? "duplicate" : "delivered";
+      const storeId = confirmedCaptureStore({ ...record, storeId: record.storeId ?? verifiedSpoolStoreId }, outcome);
+      if (storeId && (verifiedSpoolStoreId === undefined || verifiedSpoolStoreId === storeId)) return { confirmed: accepted, storeId };
+      if (periodic === "proof" || record.storeId) return "defer-record";
+      if (outcome.eventId !== record.eventId || !retainSent(url, record.eventId, body, mark, { dir })) return "retry";
+      return { retained: accepted };
     };
   }
 
-  async function settleRetainedAccepted(): Promise<number> {
-    let requeued = 0;
-    for (const target of spoolTargets) {
-      const { url, dir } = splitTarget(target);
-      const settled = reconcileSent(url, mark.bootId, { dir });
-      if (settled.requeued > 0) {
-        await drainSpool(url, spoolSender(url, dir), { dir, policy: spoolPolicy() });
-        requeued += settled.requeued;
+  const retainedCursors = new Map<string, RetainedCursor>();
+  const regularRetries = new Map<string, { failures: number; after: number }>();
+  async function settleSpools(): Promise<void> {
+    const queuePolicy = spoolPolicy();
+    if (!queuePolicy.enabled || lifecycle.closing) return;
+    const seen = new Set<string>();
+    for (const raw of spoolTargets) {
+      const target = splitTarget(raw);
+      if (guardedSpool && !(await isVerifiedSpoolStore())) continue;
+      if (!isPermittedPhysicalTarget(target, seen)) continue;
+      const { url, dir } = target;
+      if (lifecycle.closing) return;
+      if (kv.usesManagedState) {
+        const check = await confirmRetainedSpool(url, spoolSender(url, dir, "proof"), {
+          dir, guardPhysicalPath: guardedSpool, cursor: retainedCursors.get(raw),
+        });
+        if (check.cursor) retainedCursors.set(raw, check.cursor);
+      }
+      if (lifecycle.closing) return;
+      reconcileSent(url, mark.bootId, { dir, policy: queuePolicy });
+      const retry = regularRetries.get(raw);
+      if (retry && Date.now() < retry.after) continue;
+      if (!spoolHasRecords(url, dir)) {
+        regularRetries.delete(raw);
+        continue;
+      }
+      const drain = await drainSpool(url, spoolSender(url, dir, "regular"), {
+        dir, policy: queuePolicy, guardPhysicalPath: guardedSpool, maxRecords: 100, deadlineMs: 600,
+      });
+      if (drain.skipped === "locked") continue;
+      if (drain.held || (drain.remaining && !drain.delivered && !drain.duplicates && !drain.rejected && !drain.expired)) {
+        const failures = (retry?.failures ?? 0) + 1;
+        regularRetries.set(raw, { failures, after: Date.now() + backoffMs(failures, policy) });
+      } else {
+        regularRetries.delete(raw);
       }
     }
-    return requeued;
   }
 
-  async function drainLocalSpoolAccepted(): Promise<DrainResult[]> {
+  async function drainLocalSpool(): Promise<DrainResult[]> {
+    if (managed) throw new Error(MANAGED_CAPTURE_REFUSED);
     const results: DrainResult[] = [];
-    for (const target of spoolTargets) {
-      const { url, dir } = splitTarget(target);
+    const seen = new Set<string>();
+    for (const raw of spoolTargets) {
+      const target = splitTarget(raw);
+      if (guardedSpool && !(await isVerifiedSpoolStore())) continue;
+      if (!isPermittedPhysicalTarget(target, seen)) continue;
+      const { url, dir } = target;
       reconcileSent(url, mark.bootId, { dir });
-      results.push(await drainSpool(url, spoolSender(url, dir), { dir, policy: spoolPolicy() }));
+      results.push(await drainSpool(url, spoolSender(url, dir), { dir, policy: spoolPolicy(), guardPhysicalPath: guardedSpool }));
     }
     const total = results.reduce<DrainResult>(
       (acc, r) => ({
@@ -513,10 +792,11 @@ export function registerCaptureFunctions(
         rejected: acc.rejected + r.rejected,
         expired: acc.expired + r.expired,
         corrupt: acc.corrupt + r.corrupt,
+        unreadable: acc.unreadable + r.unreadable,
         remaining: acc.remaining + r.remaining,
         ...(r.error || acc.error ? { error: r.error ?? acc.error } : {}),
       }),
-      { claimed: 0, delivered: 0, duplicates: 0, rejected: 0, expired: 0, corrupt: 0, remaining: 0 },
+      { claimed: 0, delivered: 0, duplicates: 0, rejected: 0, expired: 0, corrupt: 0, unreadable: 0, remaining: 0 },
     );
     lastBootDrain = { ...total, at: new Date().toISOString() };
     return results;
@@ -553,28 +833,34 @@ export function registerCaptureFunctions(
       seen.add(summary.path);
       spool.push(summary);
     }
-    return { policy, inbox, sinceStart: { ...counters }, lastSweepAt, lastPruneAt, lastBootDrain, spool };
+    return { policy, inbox, sinceStart: { ...counters }, lastSweepAt, lastPruneAt, lastPruneEvidence, lastBootDrain, spool };
   }
 
-  sdk.registerFunction("mem::capture", async (input: { payload: HookPayload; eventId?: string }) => capture(input));
+  sdk.registerFunction("mem::capture", (input: CaptureInput | { expectedStoreId: string; capture: CaptureInput }) =>
+    "capture" in input
+      ? captureIngress({ ...input.capture, expectedStoreId: input.expectedStoreId ?? "" })
+      : captureIngress(input));
 
-  sdk.registerFunction("mem::capture-retry", async (input: { eventId?: string; key?: string; all?: boolean } = {}) => lifecycle.run(async () => {
-    const records = (await kv.list<InboxRecord>(KV.captureInbox)).filter(Boolean);
-    const targets = records.filter((r) => {
-      if (input.key) return r.key === input.key;
-      if (input.eventId) return r.eventId === input.eventId;
-      return input.all === true;
+  sdk.registerFunction("mem::capture-retry", async (input: { eventId?: string; key?: string; all?: boolean } = {}) => {
+    if (managed) return { status: "rejected", error: MANAGED_CAPTURE_REFUSED, retryable: false };
+    return lifecycle.run(async () => {
+      const records = (await kv.list<InboxRecord>(KV.captureInbox)).filter(Boolean);
+      const targets = records.filter((r) => {
+        if (input.key) return r.key === input.key;
+        if (input.eventId) return r.eventId === input.eventId;
+        return input.all === true;
+      });
+      const outcomes = { recovered: 0, dead: 0, waiting: 0 };
+      const inventories: NativeRecoveryInventories = new Map();
+      for (const rec of targets) {
+        const outcome = await retryOne(rec.key, true, inventories);
+        if (outcome === "recovered") outcomes.recovered++;
+        else if (outcome === "dead") outcomes.dead++;
+        else if (outcome === "waiting") outcomes.waiting++;
+      }
+      return { matched: targets.length, ...outcomes };
     });
-    const outcomes = { recovered: 0, dead: 0, waiting: 0 };
-    const inventories: NativeRecoveryInventories = new Map();
-    for (const rec of targets) {
-      const outcome = await retryOne(rec.key, true, inventories);
-      if (outcome === "recovered") outcomes.recovered++;
-      else if (outcome === "dead") outcomes.dead++;
-      else if (outcome === "waiting") outcomes.waiting++;
-    }
-    return { matched: targets.length, ...outcomes };
-  }));
+  });
 
   sdk.registerFunction("mem::capture-list", async (input: { status?: InboxState; limit?: number } = {}) => {
     const limit = Math.min(Math.max(1, Number(input.limit) || 50), 500);
@@ -583,7 +869,7 @@ export function registerCaptureFunctions(
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return {
       total: records.length,
-      items: records.slice(0, limit).map(({ payload, ...rest }) => ({
+      items: records.slice(0, limit).map(({ payload, logicalBodyBinding: _binding, ...rest }) => ({
         ...rest,
         preview: previewPayload(payload),
       })),
@@ -591,33 +877,39 @@ export function registerCaptureFunctions(
   });
 
   sdk.registerFunction("mem::capture-drain", async () => {
-    const results = await drainLocalSpool();
+    if (managed) return { status: "rejected", error: MANAGED_CAPTURE_REFUSED, retryable: false };
+    const results = await lifecycle.run(drainLocalSpool);
     return { results };
   });
 
   const controller: CaptureController = {
     sweep,
-    prune,
-    drainLocalSpool,
+    prune: () => lifecycle.run(prune),
+    drainLocalSpool: () => lifecycle.run(drainLocalSpool),
     status,
-    durability: () => ({ ...mark }),
+    durability: () => managed ? null : ({ ...mark }),
     start() {
-      if (timers.length || lifecycle.closing) return;
+      if (managed || timers.length || lifecycle.closing) return;
+      let running = false;
       const sweepTimer = lifecycle.interval(async () => {
-        await sweep();
-        await settleRetained();
+        if (running) return;
+        running = true;
+        try {
+          await sweep();
+          await settleSpools();
+        } finally { running = false; }
       }, policy.retryIntervalMs);
+      const pruneTimer = lifecycle.interval(prune, 60 * 60 * 1000);
       sweepTimer.unref();
-      const pruneTimer = lifecycle.interval(async () => {
-        await prune();
-      }, 60 * 60 * 1000);
       pruneTimer.unref();
       timers.push(sweepTimer, pruneTimer);
     },
     stop() {
-      for (const t of timers.splice(0)) clearInterval(t);
+      stopTimers();
+      if (managed) sealed = true;
       return lifecycle.stop();
     },
+    stopForManagedClose,
   };
   activeController = controller;
   return controller;

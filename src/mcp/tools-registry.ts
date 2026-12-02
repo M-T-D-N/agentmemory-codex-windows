@@ -1,3 +1,10 @@
+export type McpToolAnnotations = {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+};
+
 export type McpToolDef = {
   name: string;
   description: string;
@@ -6,7 +13,66 @@ export type McpToolDef = {
     properties: Record<string, Record<string, unknown>>;
     required?: string[];
   };
+  annotations?: McpToolAnnotations;
 };
+
+export const READ_ONLY_TOOLS = new Set([
+  "memory_recall",
+  "memory_file_history",
+  "memory_patterns",
+  "memory_sessions",
+  "memory_smart_search",
+  "memory_vision_search",
+  "memory_timeline",
+  "memory_export",
+  "memory_relations",
+  "memory_commit_lookup",
+  "memory_commits",
+  "memory_graph_query",
+  "memory_team_feed",
+  "memory_audit",
+  "memory_frontier",
+  "memory_next",
+  "memory_diagnose",
+  "memory_facet_query",
+  "memory_verify",
+  "memory_lesson_recall",
+  "memory_insight_list",
+  "memory_slot_list",
+  "memory_slot_get",
+]);
+
+export const DESTRUCTIVE_TOOLS = new Set([
+  "memory_action_update",
+  "memory_compress_file",
+  "memory_claude_bridge_sync",
+  "memory_governance_delete",
+  "memory_heal",
+  "memory_lesson_delete",
+  "memory_obsidian_export",
+  "memory_slot_replace",
+  "memory_slot_delete",
+]);
+
+const IDEMPOTENT_WRITE_TOOLS = new Set([
+  "memory_governance_delete",
+  "memory_lesson_delete",
+  "memory_slot_replace",
+  "memory_slot_delete",
+  "memory_claude_bridge_sync",
+]);
+
+const OPEN_WORLD_TOOLS = new Set(["memory_mesh_sync"]);
+
+export function toolAnnotations(name: string): McpToolAnnotations {
+  const readOnly = READ_ONLY_TOOLS.has(name);
+  return {
+    readOnlyHint: readOnly,
+    destructiveHint: !readOnly && DESTRUCTIVE_TOOLS.has(name),
+    idempotentHint: readOnly || IDEMPOTENT_WRITE_TOOLS.has(name),
+    openWorldHint: OPEN_WORLD_TOOLS.has(name),
+  };
+}
 
 export const CORE_TOOLS: McpToolDef[] = [
   {
@@ -36,7 +102,7 @@ export const CORE_TOOLS: McpToolDef[] = [
   {
     name: "memory_recall",
     description:
-      "Search project-scoped observations and durable memories before continuing work or checking earlier decisions. Returns ranked results in full or compact form, or narrative text; token_budget can truncate the response. sourceKind filters original user or assistant observations. Use '*' only for deliberate cross-project discovery. Returned items record retention access by default; set trackAccess=false for analysis. Use memory_smart_search for compact search followed by ID expansion.",
+      "Search project-scoped observations and durable memories before continuing work or checking earlier decisions. Returns ranked results in full or compact form, or narrative text; token_budget can truncate the response. sourceKind filters original user or assistant observations. Use '*' only for deliberate cross-project discovery. Returned items record retention access by default; set trackAccess=false for analysis. Use memory_smart_search for compact search followed by ID expansion. For lessons, use memory_lesson_recall or memory_smart_search.",
     inputSchema: {
       type: "object",
       properties: {
@@ -68,13 +134,19 @@ export const CORE_TOOLS: McpToolDef[] = [
         },
         token_budget: {
           type: "number",
-          description: "Optional token budget to trim returned results",
+          description: "Optional estimated content token budget; response includes truncation and recovery metadata",
+        },
+        targetLayer: {
+          type: "string",
+          enum: ["all", "memory", "observation"],
+          description: "Search all indexed layers (default), durable memories, or raw observations before ranking",
         },
         trackAccess: {
           type: "boolean",
           description:
             "Set to false for analytical reads that must not reinforce access-based retention (default true)",
         },
+        cwd: { type: "string", description: "Exact session working directory" },
       },
       required: ["query", "project"],
     },
@@ -117,12 +189,16 @@ export const CORE_TOOLS: McpToolDef[] = [
             "Memory type: pattern, preference, architecture, bug, workflow, or fact",
         },
         concepts: {
-          type: "string",
-          description: "Comma-separated key concepts",
+          anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+          description: "Comma-separated key concepts or an array of strings",
         },
         files: {
-          type: "string",
-          description: "Comma-separated relevant file paths",
+          anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+          description: "Comma-separated relevant file paths or an array of strings",
+        },
+        ttlDays: {
+          type: "number",
+          description: "Forget this memory after this many days. Omit to keep it until it is removed.",
         },
         project: {
           type: "string",
@@ -187,6 +263,7 @@ export const CORE_TOOLS: McpToolDef[] = [
         agentId: { type: "string", description: "Optional agent ID; '*' reads across agents" },
         includeExcluded: { type: "boolean", description: "Inspect an excluded session; requires exact project and sessionId" },
         limit: { type: "integer", minimum: 1, maximum: 500, default: 20 },
+        cursor: { type: "string", description: "Continue after the last session on the preceding page, keeping the same filters" },
         offset: { type: "integer", minimum: 0, default: 0 },
       },
       required: ["project"],
@@ -211,7 +288,7 @@ export const CORE_TOOLS: McpToolDef[] = [
         },
         expandIds: {
           type: "string",
-          description: "Comma-separated observation IDs to expand",
+          description: "Comma-separated memory or observation IDs to expand; query is optional when provided",
         },
         limit: { type: "number", description: "Max results (default 10)" },
         trackAccess: {
@@ -219,6 +296,14 @@ export const CORE_TOOLS: McpToolDef[] = [
           description:
             "Set to false for analytical reads that must not reinforce access-based retention (default true)",
         },
+        targetLayer: {
+          type: "string",
+          enum: ["all", "memory", "observation"],
+          description: "Search all indexed layers (default), durable memories, or raw observations before ranking",
+        },
+        includeLessons: { type: "boolean", description: "Include lesson matches when targetLayer is all (default true)" },
+        sessionId: { type: "string", description: "Limit results to one session" },
+        source: { type: "string", description: "Filter by source" },
       },
       required: ["project"],
     },
@@ -290,7 +375,30 @@ export const CORE_TOOLS: McpToolDef[] = [
   {
     name: "memory_export",
     description: "Return a versioned JSON export of stored AgentMemory data, including sessions, observations, memories, graph and derived collections. Use for backup or transfer; this tool returns data rather than writing an export file. It has no project filter and may expose a large cross-project payload. Oversized responses report a transport-limit error. Use memory_obsidian_export for Markdown files or memory_snapshot_create for a local Git snapshot.",
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: {
+      type: "object",
+      properties: {
+        maxSessions: {
+          type: "number",
+          description: "Sessions per page (with their observations)",
+        },
+        offset: { type: "number", description: "Session offset" },
+        collectionLimit: {
+          type: "number",
+          description:
+            "Rows per page for memories, summaries, graphNodes, lessons and the other top-level collections; access logs follow the memories on the page. Sessions and their observations are paged only by maxSessions and offset, so pass collections to leave them out of each page",
+        },
+        collectionOffset: {
+          type: "number",
+          description: "Row offset for the top-level collections",
+        },
+        collections: {
+          type: "string",
+          description:
+            "Comma-separated collections to return, e.g. memories,lessons. Sessions and their observations come back only when the list names sessions, access logs only together with memories. Unknown names are ignored. Omit for everything. A paged or selected export cannot be imported with strategy replace.",
+        },
+      },
+    },
   },
   {
     name: "memory_relations",
@@ -736,6 +844,7 @@ export const V050_TOOLS: McpToolDef[] = [
           description:
             "Comma-separated action IDs that must complete before this",
         },
+        agentId: { type: "string", description: "Agent creating the action" },
       },
       required: ["title"],
     },
@@ -1130,9 +1239,9 @@ export const V070_TOOLS: McpToolDef[] = [
         project: { type: "string", description: "Project this lesson is about" },
         tags: { type: "string", description: "Comma-separated tags" },
         sourceIds: {
-          type: "string",
+          anyOf: [{ type: "string" }, { type: "array", items: { type: "string" }, maxItems: 50 }],
           description:
-            "Comma-separated official observation IDs from this exact project that support the lesson",
+            "List or comma-separated official observation IDs from this exact project that support the lesson",
         },
         sources: {
           type: "array",
@@ -1331,6 +1440,7 @@ export const ESSENTIAL_TOOLS = new Set([
   "memory_sessions",
   "memory_diagnose",
   "memory_lesson_save",
+  "memory_lesson_recall",
   "memory_reflect",
 ]);
 
@@ -1344,7 +1454,7 @@ export function getAllTools(): McpToolDef[] {
     ...V070_TOOLS,
     ...V073_TOOLS,
     ...V010_SLOTS_TOOLS,
-  ];
+  ].map((tool) => ({ ...tool, annotations: toolAnnotations(tool.name) }));
 }
 
 // Default is the complete registered surface. The lean essentials remain

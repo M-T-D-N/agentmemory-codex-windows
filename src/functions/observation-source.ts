@@ -1,16 +1,7 @@
 import type { CompressedObservation, HookType, ObservationSource, RawObservation } from "../types.js";
-import { stripPrivateData } from "./privacy.js";
+import { scrubRecord, stripPrivateData } from "./privacy.js";
 
 export const OBSERVATION_SOURCE_MAX_BYTES = 16 * 1024;
-
-function sanitize(value: unknown): unknown {
-  if (typeof value === "string") return stripPrivateData(value);
-  if (Array.isArray(value)) return value.map(sanitize);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [stripPrivateData(key), sanitize(entry)]));
-  }
-  return value;
-}
 
 function bytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
@@ -42,10 +33,17 @@ export function createObservationSource(
     assistantResponse: raw.assistantResponse,
   };
   if (preservePayload || Object.values(fields).every((value) => value === undefined)) fields.payload = raw.raw;
-  const retained = sanitize(Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined))) as Record<string, unknown>;
+  const retained = scrubRecord(Object.fromEntries(Object.entries({
+    executionAgentId: typeof raw.executionAgentId === "string" && raw.executionAgentId ? raw.executionAgentId : undefined,
+    executionAgentType: typeof raw.executionAgentType === "string" && raw.executionAgentType ? raw.executionAgentType : undefined,
+    ...fields,
+  }).filter(([, value]) => value !== undefined)), { scrubKeys: true });
   const hookType = prefixWithinBytes(stripPrivateData(raw.hookType), 128) as HookType;
-  const originalBytes = Math.max(bytes({ hookType: raw.hookType, ...retained }), previous?.originalBytes ?? 0);
-  const truncated = previous?.truncated === true || hookType !== raw.hookType;
+  const dropped = raw.assistantResponseBytes === undefined
+    ? 0
+    : Math.max(0, raw.assistantResponseBytes - Buffer.byteLength(raw.assistantResponse ?? "", "utf8"));
+  const originalBytes = Math.max(bytes({ hookType: raw.hookType, ...retained }) + dropped, previous?.originalBytes ?? 0);
+  const truncated = previous?.truncated === true || hookType !== raw.hookType || dropped > 0;
   const full = { hookType, originalBytes, truncated, ...retained };
   if (bytes(full) <= maxBytes) return full;
 
@@ -56,6 +54,8 @@ export function createObservationSource(
       Object.assign(bounded, { [key]: value });
       continue;
     }
+    // A prefix would falsely attribute the event to a different identity.
+    if (key === "executionAgentId" || key === "executionAgentType") continue;
     const budget = maxBytes - bytes({ ...bounded, [key]: "" }) + 2;
     if (budget >= 2) {
       const text = typeof value === "string" ? value : JSON.stringify(value);
@@ -73,6 +73,8 @@ export function normalizeObservationSource(value: unknown, maxBytes = OBSERVATIO
   return createObservationSource({
     id: "", sessionId: "", timestamp: "",
     hookType: source.hookType as HookType,
+    executionAgentId: typeof source.executionAgentId === "string" ? source.executionAgentId : undefined,
+    executionAgentType: typeof source.executionAgentType === "string" ? source.executionAgentType : undefined,
     toolName: typeof source.toolName === "string" ? source.toolName : undefined,
     toolInput: source.toolInput,
     toolOutput: source.toolOutput,
@@ -86,9 +88,33 @@ export function normalizeObservationSource(value: unknown, maxBytes = OBSERVATIO
   }, maxBytes, true);
 }
 
+// Persistence budgeting strips the retained source only. A local binding is
+// part of the persisted frame and must survive source omission.
 export function withoutObservationSource<T extends CompressedObservation>(observation: T): Omit<T, "source"> {
   const { source: _source, ...summary } = observation;
   return summary;
+}
+
+export function withoutObservationBodyBinding<T extends object>(observation: T): Omit<T, "logicalBodyBinding"> {
+  const { logicalBodyBinding: _binding, ...portable } = observation as T & { logicalBodyBinding?: unknown };
+  return portable;
+}
+
+export function publicObservation<T extends CompressedObservation>(observation: T): Omit<T, "source" | "logicalBodyBinding"> {
+  const { source: _source, logicalBodyBinding: _binding, ...summary } = observation as T &
+    { logicalBodyBinding?: unknown };
+  return summary;
+}
+
+export function hasObservationBodyBinding(observation: object): boolean {
+  return Object.hasOwn(observation, "logicalBodyBinding");
+}
+
+export function withLocalObservationBodyBinding<T extends CompressedObservation>(observation: T, current: object): T {
+  const portable = withoutObservationBodyBinding(observation);
+  return (hasObservationBodyBinding(current)
+    ? { ...portable, logicalBodyBinding: (current as { logicalBodyBinding: unknown }).logicalBodyBinding }
+    : portable) as T;
 }
 
 export function rawFromObservationSource(observation: CompressedObservation): RawObservation | null {
@@ -99,6 +125,8 @@ export function rawFromObservationSource(observation: CompressedObservation): Ra
     sessionId: observation.sessionId,
     timestamp: observation.timestamp,
     hookType: source.hookType,
+    executionAgentId: source.executionAgentId,
+    executionAgentType: source.executionAgentType,
     toolName: source.toolName,
     toolInput: source.toolInput,
     toolOutput: source.toolOutput,

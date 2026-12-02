@@ -16,6 +16,7 @@ import {
 import { registerRememberFunction } from "../src/functions/remember.js";
 import { registerLessonsFunctions } from "../src/functions/lessons.js";
 import { registerSlotsFunctions } from "../src/functions/slots.js";
+import { getSearchIndex } from "../src/functions/search.js";
 import { registerMeshFunction } from "../src/functions/mesh.js";
 import { registerCrystallizeFunction } from "../src/functions/crystallize.js";
 import { registerReplayFunctions } from "../src/functions/replay.js";
@@ -218,6 +219,7 @@ describe("write paths store scrubbed text", () => {
     });
     assertClean(allStored(kv));
     expect(await kv.get(KV.memories, "mem_mesh")).not.toBeNull();
+    expect(getSearchIndex().has("mem_mesh")).toBe(true);
   });
 
   it("crystal narratives produced by the provider", async () => {

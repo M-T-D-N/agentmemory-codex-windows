@@ -1,38 +1,14 @@
 # AgentMemory for Codex on Windows
 
-> **Published preview.19/r269.** The [fixed Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) contains four assets whose public downloads were verified by size and SHA-256. Payload build source: `7e66cd75702222aece989ac1c6be4c73aa004e7d`; tag source: `0d9ec592c127eb4c93479452d191b67b0baf3576` with [successful Windows CI](https://github.com/M-T-D-N/agentmemory-codex-windows/actions/runs/41381747290). This subsequent documentation-only main update and its own CI are separate; see the Release for the separate follow-up commit and CI status. The frozen tag and payload are not rebuilt.
+**Windows candidate: preview.21 / r294** (`0.1.0-preview.21`), for upstream AgentMemory 0.9.34 and data contract 5. The versioned Release will identify source, CI and matching assets after publication. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [English overview](../../README.md) · [한국어](../../READMEs/README.ko-KR.md) · [日本語](../../READMEs/README.ja-JP.md)
 
-> **Historical preview.18/r225:** The [fixed Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.18) provides the four verified assets, hashes and installation instructions. Tagged public source: `6359546a`; payload workspace source: `3632849b`. This post-publication main documentation and its CI are separate from the unchanged binary build source. Historical preview.17/r216 remains preserved.
+**For a published installer**, preview.19 / r269 is the latest published Windows preview. Its upstream compatibility is 0.9.30. Use the ZIP, launcher TGZ, descriptor and checksums attached to its fixed Release and the instructions at that tag. Its source, CI and qualification are recorded separately from follow-up documentation. [Published Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [Tagged launcher guide](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md) · [r269 validation and limitations](../../docs/PREVIEW_19.md)
 
-Published preview.19/r269 completed the recorded Windows/native/v2/Qwen/distribution checks, source review, exact-tag-commit CI and public-download hash verification. See [evidence and limits](../../docs/PREVIEW_19.md). Later main documents do not replace frozen assets.
+**For the source under development**, start with the installation guide. An empty managed target uses fresh installation. The direct predecessor is the private managed preview.20 / r293 (0.9.30). Use an ordinary update at its original installation root and schedule large graph reindexing separately. A stopped original upstream file-backed installation needs a separate target, the original package, data and instance configuration. A standalone MCP file alone cannot identify the worker store. Full installation, recovery, real native/Qwen and distribution evidence must be bound to the new source and payload. [Build and install procedure](../../INSTALL_FOR_AGENTS.md) · [Data, ports and auth on adoption](#one-installation-entry-point)
 
-Historical preview.18 qualification and release identities are summarized in [the operating and validation notes](../../docs/PREVIEW_18.md). The detailed lifecycle commands below remain the authority for installation, cutover, data preservation and recovery.
+Earlier preview.18 / r225 and local r288–r292 checkpoints retain their own source, hashes, failures and qualification limits. Earlier operating and Windows results apply to those builds alone. [preview.18](../../docs/PREVIEW_18.md) · [Local historical checkpoints](../../docs/PREVIEW_20.md)
 
-[English](README.md) | [한국어 안내](../../READMEs/README.ko-KR.md) | [日本語案内](../../READMEs/README.ja-JP.md)
-
-> [!IMPORTANT]
-> This is the source and operating guide for independent downstream Technical
-> Preview `0.1.0-preview.19`, based on upstream AgentMemory `v0.9.30`. It is not the
-> official upstream repository, an `@agentmemory/*` npm release, or a promise
-> of upstream support. Use this downstream
-> npm launcher or source builder; an upstream `npx` command installs a different product.
-
-The matching preview.19 tag and four release assets are identified by the [fixed Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19). Historical preview.18 and earlier releases retain their immutable guides and assets. This later main documentation does not replace the preview.19 tag, manifest or payload.
-
-This release version identifies the source and independently packaged downstream launcher. Each generated package and
-installed runtime has its own qualification and installation evidence.
-Use an explicit new `-ReleaseRevision` and the exact source identity for each
-qualified build. Existing versioned installation targets are not replaced.
-
-For prebuilt TGZ installation with npm 12, the [launcher guide](npm/README.md)
-uses command-scoped `--allow-remote=root`; npm 12 otherwise rejects a remote
-tarball URL. This is an installation-command clarification; published package
-hashes and their original source commits remain fixed.
-
-This directory is the source authority for the Windows/Codex adapter around the
-upstream AgentMemory TypeScript package. The adapter keeps iii-engine,
-AgentMemory's official state scopes, and the normal memory, lesson, graph,
-audit, and provenance lifecycles. It introduces no secondary database or queue.
+This directory owns the Windows/Codex adapter for the upstream TypeScript package. The adapter uses the canonical iii state scopes for memory, lessons, graphs, audit and provenance.
 
 The public `r62` baseline and the reconciled source organize supported behavior into
 clearer boundaries without changing the upstream-compatible API or data model:
@@ -124,6 +100,7 @@ values and pass the input directory explicitly:
 & .\packaging\windows-codex\Build-WindowsCodex.ps1 -Offline `
   -OutputDirectory $newOutput -ScratchDirectory $taskScratch `
   -ReleaseRevision $newRevision -IiiEnginePath $pinnedEngine `
+  -IiiStatePath $patchedState -IiiHttpPath $pinnedHttp -IiiSourceMaterial $nativeSources `
   -UserLibvipsInputDirectory $userInputs
 ```
 
@@ -370,8 +347,9 @@ independent third-party code or security audit has been performed.
 
 The current evidence is deliberately narrower than a production guarantee:
 
-- qualification was performed primarily on the owner's Windows 11 and Codex
-  configuration, not every supported Windows release or Codex configuration;
+- the recorded qualification for published preview.19 was performed primarily
+  on the owner's Windows 11 and Codex configuration, not every supported Windows
+  release or Codex configuration;
 - automated tests and selected live flows cover the supported profile, but not
   every destructive, mesh, bridge, import, or export path against real user
   data;
@@ -388,27 +366,11 @@ The current evidence is deliberately narrower than a production guarantee:
 
 ## Upstream update preparation
 
-Before integrating a new upstream release, consult the [fixed main comparison and
-selective backport decisions](UPSTREAM_REVIEW.md). It distinguishes source preparation
-from installed qualification and preserves the current engine/data contracts.
+The current [upstream source identity](../../upstream-source.json) is AgentMemory 0.9.34. The [earlier compatibility review](UPSTREAM_REVIEW.md) records the 0.9.33 integration and predecessor-specific evidence. Use each result with its recorded source, binaries and data contract.
 
 ## Preview scope
 
-The preview is intentionally narrow:
-
-- The public downstream release identity is **AgentMemory for Codex on Windows
-  `0.1.0-preview.19`**; `agentmemory-codex-windows` is the intended repository
-  name.
-- Package, API, export, CLI, and MCP compatibility continue to use upstream
-  AgentMemory `0.9.30` and the `agentmemory` identifier. These are not the
-  downstream release version.
-- `r62` identifies the historical public qualification, not a public version
-  line or the qualification of this checkout. Each new build uses a fresh numeric
-  revision such as `r82`; the builder accepts `r` followed by a positive integer.
-- Public source snapshots and generated release-folder names use the downstream
-  version.
-  The installed runtime directory and CLI still use AgentMemory compatibility
-  version `0.9.30` so existing data and integrations are not relabelled.
+The preview.21 candidate uses downstream version `0.1.0-preview.21`, upstream compatibility `0.9.34`, data contract 5 and runtime revision `r294`. The builder names the output with the downstream version and identifies the runtime separately by compatibility version and revision. Use `-ReleaseRevision r294` for this candidate. The preceding public release is preview.19 / r269. Private preview.20 / r293 identifies the managed predecessor.
 - Native Windows and Codex are the supported downstream host profile.
 - Existing versioned runtime directories are preserved. Build changed contents
   with a fresh internal revision before cutover; the installer refuses a
@@ -446,40 +408,21 @@ installation, security, retention, and rollback commands.
 
 ## Build
 
-Run from Windows PowerShell 5.1 or newer with Node.js 24+ and pnpm 11.25.0,
-matching this downstream's package.json#packageManager and Windows CI.
-The builder checks the selected PATH launcher's actual version before dependency
-installation or creating build output. A mismatch, failed version probe or
-unpinned declaration stops the build. The version probe disables package-manager
-auto-selection; the builder does not install/downgrade pnpm or modify shared
-shims/settings. pnpm 11.19.0 compatibility is unverified. The original
-upstream-source.json#build_runtime is historical upstream provenance, not the
-current downstream build-tool requirement. The output directory must not exist.
+Use Windows PowerShell 5.1 or newer on Windows x64, Node.js 24+, pnpm 11.25.0 and Python 3 for the HTTP checks. The builder checks the selected pnpm against `package.json#packageManager`. It uses a new output directory. Choose verified local paths for the official iii 0.25.1 engine and HTTP 0.22.8 worker, the downstream-patched Windows State 0.22.22 worker and their corresponding source archive. The [input record](config/third-party-inputs.json) pins the executable, archive, patch and lock hashes. [Full source-build instructions](../../INSTALL_FOR_AGENTS.md#3-build-the-candidate)
 
 ```powershell
 & .\packaging\windows-codex\Build-WindowsCodex.ps1 `
-  -OutputDirectory D:\staging\agentmemory-codex `
-  -IiiEnginePath D:\inputs\iii-0.22.1.exe `
-  -ScratchDirectory D:\staging\agentmemory-build-temp `
-  -ReleaseRevision r83
+  -OutputDirectory $NewOutputDirectory -ScratchDirectory $BuildScratch `
+  -ReleaseRevision $UnusedRevision -NodePath $NodeExecutable `
+  -IiiEnginePath $EngineExecutable -IiiStatePath $PatchedStateExecutable `
+  -IiiHttpPath $HttpExecutable -IiiSourceMaterial $CorrespondingSourcesZip
 ```
 
-The normal build uses the pinned `pnpm-lock.yaml`, runs the existing skill
-consistency check, package tests, Codex hook tests, a single TypeScript build,
-`pnpm deploy --prod`, and a public index/CLI/MCP/source-map parity smoke. `-SkipTests` is only for local iteration; it is not a
-release qualification.
-
-Choose an unused runtime revision for every build intended for cutover. If r83
-is already installed, use a new `rN`; do not replace its immutable package. Python
-3 must be on PATH for the HTTP regression tests (public CI uses Python 3.12).
+The normal release build verifies the frozen dependencies, runs the source and adapter checks, builds and deploys the production tree, and smoke-checks the packaged entry points. `-Offline` uses an already populated cache. Only the explicit diagnostic mode permits skipped tests. Its output records those skips and cannot qualify a release.
 
 ## Prebuilt npm distribution and first installation
 
-The [npm guide](npm/README.md) is the user entry point after both artifacts are
-published. A small, dependency-free package contains a fixed-version GitHub URL,
-ZIP size/SHA-256, manifest SHA-256 and exact source commit. It has no install or
-postinstall lifecycle scripts. It never publishes the private root package or
-an upstream-scoped package. Temporary downloads are removed after each command.
+The [launcher guide](npm/README.md) explains how to use matching TGZ and ZIP files from an identified Release. For the published 0.9.30-based preview.19, read its [tagged instructions](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md). Generated launchers read the exact ZIP URL, size, SHA-256, release-manifest hash and source commit from their embedded `release.json`. They have no install/postinstall lifecycle scripts.
 
 `--fresh` (PowerShell `-Fresh`) verifies an empty or absent target;
 `--fresh --execute` copies the verified runtime, DPAPI secret, ownership and
@@ -496,11 +439,21 @@ Publisher workflow: finish source checks, commit the clean release candidate,
 then build once with a fresh, unused numeric revision. From that same clean
 commit run:
 
+The following example and full Windows/native evidence requirements describe the
+default `full` profile. They are not additional prerequisites for the explicitly
+selected [bounded profile](#explicit-bounded-operating-preview-profile). That
+profile retains its own Windows four-scenario and full native not-run fields.
+The fixed r292 build completed its bounded single-event receipt on 2026-11-06 UTC;
+later same-candidate Windows verification and the retained-profile native diagnostic
+are separate [dated evidence](../../docs/PREVIEW_20.md#local-r292-checkpoint-2026-11-06).
+Neither those results nor later documentation commits qualify changed inputs.
+Always choose a fresh, unused output directory.
+
 ```powershell
 & .\packaging\windows-codex\Build-NpmDistribution.ps1 `
-  -ReleaseRoot D:\staging\build\agentmemory-codex-windows-0.1.0-preview.19 `
-  -OutputDirectory D:\staging\npm-preview19 `
-  -QualificationPath D:\staging\build\qualification.json
+  -ReleaseRoot $CandidateReleaseRoot `
+  -OutputDirectory $NewDistributionDirectory `
+  -QualificationPath $MatchingQualificationFile
 ```
 
 The release builder records raw tracked-input digests before and after the build,
@@ -752,12 +705,11 @@ inspects the selected inputs without changing the installation.
 
 | Existing state | Operation |
 |---|---|
-| Empty installation root | Prepare, activate and start the supported runtime; `-Fresh` alone remains preparation-only |
-| Older owned managed installation | Preserve canonical data, authentication, connections and task identity while replacing immutable runtime files |
-| Qualified original upstream 0.9.29 or 0.9.30, file-backed native engine | Stop the verified source, retain its original files and a data copy, then install the supported runtime with the same authentication and listener ports |
-| A newer upstream release | Refuse a silent downgrade and retain the source |
-| Older unqualified state, Redis or Docker data | Retain the source; direct file adoption is not qualified for this storage layout |
-
+| Empty installation root | Prepare, activate and validate the supported runtime. `-Fresh` requests preparation only. |
+| Existing owned Windows managed installation (including r293) | Update the same installation root. The installer validates its owned predecessor and preserves the canonical data, authentication and task identity. A direct r293 → 0.9.34 operating result is pending. |
+| Original upstream file-backed installation, version 0.9.29 through candidate compatibility (0.9.34 here) | Identify the original package, home, runtime and data. Establish quiescence and copy the supported state to a separate managed target. The matching native/Compose configuration must be verifiable. |
+| Source newer than the candidate, Redis, Docker or an unidentified data layout | Keep the original files. Direct file-state adoption cannot proceed for these inputs. |
+| Isolated standalone MCP state | A single `standalone.json` or package directory does not identify a full worker-backed installation. Portable backup requires the worker. |
 For original upstream adoption, provide `-UpstreamPackageRoot`,
 `-UpstreamDataDir`, and the original `.agentmemory` configuration directory as
 `-UpstreamHome`. `-UpstreamRuntimeDir` identifies instance-specific lifecycle
@@ -766,6 +718,16 @@ installation; a globally installed package alone does not identify its data.
 The target `-InstallRoot` must be separate from all source paths. The npm names
 are `--upstream-package-root`, `--upstream-data-dir`, `--upstream-home`, and
 `--upstream-runtime-dir`.
+
+For a supported upstream Windows Compose deployment, stop the original instance and its capture writers before adoption. The installer identifies the generated Compose
+project, its State and HTTP workers, its loopback ports, and the existing
+namespace lock. It supports the generated local-worker and registry layouts
+with the release's pinned Windows binaries. It copies file-backed State,
+pending capture files, snapshots, images and standalone settings into
+independent backup and installation directories. Keep the original instance
+stopped while switching clients. An active or unidentified spool owner or a
+spool configured outside the selected data directory requires attention before
+adoption.
 
 Managed upgrades retain existing operational settings. Original adoption carries
 the documented storage/retention/search settings into `upstream_settings`;
@@ -787,17 +749,14 @@ the service. Use the workspace root from installed `config/codex-workspace.json`
 the directory holding the project registry is not necessarily that root. Existing
 hosts without LocalAI and fresh installations may still omit this integration.
 
-```powershell
-& D:\staging\agentmemory-codex\agentmemory-codex-windows-0.1.0-preview.19\Install-WindowsCodex.ps1 `
-  -ReleaseRoot D:\staging\agentmemory-codex\agentmemory-codex-windows-0.1.0-preview.19 `
-  -InstallRoot D:\services\AgentMemoryCodex `
-  -WorkspaceRoot D:\workspaces\example `
-  -ProjectRegistry D:\workspaces\example\.workspace\config\project-repositories.json `
-  -NodePath C:\path\to\node.exe
-```
+Set the variables below from the candidate output and the existing owned installation. For an in-place r293 update use the same root, workspace and registry. A dry-run reports the inspected current and target identities. It makes no installation changes.
 
-Copy `config/codex-workspace.example.json` and replace its two example paths
-with the same workspace root and project registry passed to the installer.
+```powershell
+& (Join-Path $CandidateReleaseRoot 'Install-WindowsCodex.ps1') `
+  -ReleaseRoot $CandidateReleaseRoot -InstallRoot $OwnedInstallRoot `
+  -WorkspaceRoot $WorkspaceRoot -ProjectRegistry $ProjectRegistryFile `
+  -NodePath $NodeExecutable
+```
 
 Add `-Execute` only for an approved cutover. The installer gracefully stops the
 owned runtime, retains a rollback backup, copies only immutable code/config,
@@ -806,8 +765,38 @@ identity and working directory, restarts the owned tasks, and requires the
 normal status path to become healthy. It never runs a standard reinstall inside
 the live runtime and never migrates or deletes canonical data.
 
-The managed package declares data contract version 5 for the qualified engine
-0.22.1 and SDK 0.22.1 runtime. It retains version 4 paged graph write intents,
+Release backup directories are allocated only after locked metadata and task
+ownership checks and a confirmed normal runtime stop. If allocation fails, the
+installer attempts to restart the unchanged predecessor and checks fresh
+readiness; it still exits with the allocation cause message. An unconfirmed
+restart remains a failure, and any partial allocation is preserved for diagnosis.
+Existing unknown backup entries remain protected; this does not authorize their
+cleanup or reinterpret an earlier failed update as successful.
+
+A watchdog registered for the next logon may not yet have a state file.
+Cutover handles this case only after validating its exact owned registration
+and Ready task, acquiring its existing exclusive watchdog lock, and rechecking
+the task and state before normal daemon stop. A held lock, changed state,
+unready task or unknown ownership preserves the installation. No watchdog state
+is fabricated and no force-stop fallback is added. Active watchdogs still use
+their installed authenticated stop before the same lock is acquired. The outer
+cutover retains that existing mutex through cold backup and code replacement,
+including pre-start rollback; it releases it immediately before controlled task
+start, or in the terminal finally on failure. Cold data snapshots omit only the
+root `startup.lock` and `watchdog.lock` mutex files, so exclusive cutover handles
+remain held during the copy; state files, nested names and other locks are
+preserved. This prevents a normal logon watcher
+from restarting the old daemon during replacement without disabling tasks.
+Readiness compares the expected installed release and Node identity, recorded
+PID/creation/executable identity against live processes, and a start-time bound
+captured after replacement; a different old run ID alone is insufficient. The
+restored predecessor has its own identity and post-restore start bound. JSON
+date strings and typed dates retain UTC and fractional ticks in the polling
+check. These
+checks are not arbitrary-actor source attestation or whole-data equivalence.
+
+The 0.9.30 managed package declared data contract version 5 for its qualified
+0.22.1 engine and SDK. It retains version 4 paged graph write intents,
 version 3 source-linked duplicate captures and partial-forget
 protection, and version 2 native capture, recoverable graph writes and archive lifecycle state. The release and installed
 manifests retain that contract independently of the upstream compatibility version.
@@ -1207,7 +1196,15 @@ two seconds; an in-flight state or source call is allowed to finish. An unfinish
 sweep resumes after a 100 ms yield instead of waiting a minute per batch. Hooks
 updating a source's checked time cannot move it behind the current sweep.
 Sources with a progressing unread tail request another bounded sweep; unchanged
-partial tails and failed reads do not request rapid retries. Discovery is paged
+partial tails and failed reads do not request rapid retries.
+Rapid continuation batches also omit sources already checked without further
+progress while their canonical owner, project, source/cursor identity and outcome
+remain unchanged. New discovery priorities and changed canonical state still run;
+ordinary 60-second or explicit recovery wakes recheck these sources. A regular
+wake arriving during a fast in-flight batch is retained for a serial follow-up.
+This scheduling state is bounded by the eligible session IDs and stays in memory;
+it does not discard canonical failures or create another persistent cache.
+Discovery is paged
 until its current cycle ends, then starts another cycle after the 60-second
 recovery interval, independently of capture-sweep completion. Once there
 is no progressing backlog or unfinished inventory cycle, ordinary 60-second
@@ -1230,11 +1227,33 @@ incompatible schemas or read failures are errors rather than empty coverage.
 Candidates still require original-header, project, inherited-history and existing
 observation checks before registration or capture; listing alone authorizes no writes.
 
+The source-index lookup candidate adds authenticated `POST /agentmemory/session/start`
+with `{ "action": "locate-source", "project": "exact-project", "sessionId": "exact-session" }`.
+It requires a configured bearer secret and the canonical session's matching project
+and managed agent. No caller-selected root/path, pagination or owner override is accepted.
+It calls `mem::codex-source-index` for that one ID, checks the indexed cwd against the
+canonical session and returns only index status, archive location/flag, a logical-path
+SHA256, comparison with the previously recorded logical path, and `.jsonl`/`.jsonl.zst`
+file-presence metadata. Unknown index classifications remain unknown; this path does
+not fall back to reading a rollout header or first message. Paths, cwd, titles,
+message bodies and authentication values are not returned, including on errors.
+
+`contentIdentityVerified: false` is intentional: an index path difference is evidence
+of a changed registration, not proof of a physical move; a present `.zst` file does
+not prove valid compression or matching content. A missing file means only that the
+two exact indexed representations were absent during inspection, not that all history
+was searched. Lookup does not capture, reconcile, archive, recover or invoke a model.
+This candidate requires separate review and deployment before operational use; the
+published preview.19 package is unchanged.
+
 The startup/60-second source drain now discovers tasks from that index before
 capturing initialized sessions. It shares the hook's project registry and Git
 routing implementation. Each discovery pass reads at most 500 index entries,
 inspects at most eight new/uninitialized or moved sources and yields between entries after
 about two seconds; an in-flight source or state call is allowed to finish. A
+header is classified only when that entry is consumed, so stopping a pass does
+not repeatedly classify the remainder of a preprocessed page. The existing full
+index read retains its bounded page result and read-only checks. A
 successfully created, initialized or relocated source ends that discovery batch
 and receives one immediate capture window within the ordinary eight-source limit.
 At least one ordinary sweep source can still advance; priority capture does not
@@ -1330,7 +1349,7 @@ before import changes. Explicit forget remains deletion, not recoverable archive
 Exports containing exclusions or native capture provenance use
 `0.9.29-codex-lifecycle-1`; older readers
 must reject that unsupported version rather than silently omit the exclusions.
-The portable package compatibility version is `0.9.30`.
+The current portable package compatibility version is `0.9.34`.
 Exports containing reversible archive lifecycle metadata use
 `0.9.29-codex-lifecycle-2` and include the original targets with their archive
 states. Explicit archive inspection and mutation use `memory_archive` or
@@ -1468,7 +1487,7 @@ Pass `dryRun: true`, an exact `project` and `sessionId`, and optionally a non-em
 `observationIds` array for a read-only content and reference inventory. Empty ID
 arrays are rejected rather than expanding to a whole-session deletion. This
 preview neither authorizes deletion nor provides a transaction against concurrent
-writers. The pinned iii-engine 0.22.1 `state::list_groups` API enumerates every
+writers. In the historical 0.22.1 engine, `state::list_groups` enumerates every
 observation and enriched-chunk bucket, including legacy sessions without IDs and
 orphan buckets. A failed scope/read operation fails the preview; it never silently
 claims complete coverage. The ID-less session count remains diagnostic metadata.
@@ -1748,6 +1767,128 @@ configured batch size. Output-budget and foreground-preemption controls remain
 separate. New observations reopen semantic work while preserving both cursors. After extraction, completion is calculated under the observation
 lock against the latest official observations, including any tail captured during
 the provider request.
+
+## Unreleased source maintenance contracts
+
+These contracts describe candidate source changes. Existing published assets and
+historical qualification retain their own identities; the text below is not a
+new operating, native/model or distribution qualification result.
+
+### Metadata-only source reconciliation
+
+The existing authenticated `POST /agentmemory/session/start` action
+`initialize-source` accepts literal `metadataOnly: true` with a boolean `dryRun`.
+The source root remains server-owned. Use only an existing exact project,
+session, managed owner and canonical cwd, with one matching source-index candidate
+and an independently permitted indexed logical `.jsonl` path; compressed backing
+files are resolved by the existing reader. Authentication and a read-only label
+do not grant host access to an original. Stop if the host denies that source or
+its supported read format/permission is unconfirmed. Do not read through another
+consumer, shell, copy, rename or decompression route to bypass the restriction.
+
+This is a schema example with synthetic values, not a runnable maintenance job:
+
+```json
+{
+  "action": "initialize-source",
+  "project": "example-project",
+  "sessionId": "example-session",
+  "sourcePath": "sessions/2026/01/01/rollout-example-session.jsonl",
+  "metadataOnly": true,
+  "dryRun": true
+}
+```
+
+The [metadata initializer](../../src/functions/codex-source-metadata.ts) requires
+existing native state and cursor version 1, with status `caught_up`, `unknown` or
+`reconcile_required`, and no diagnostics or only supported stale source-missing /
+file-identity diagnostics. Record/read-budget failures and pending canonical or
+graph write recovery are refused. It requires complete held read-only source
+inventory and exact canonical correspondence.
+Every message must already be present or validly excluded. Adoption, missing or
+unmatched observations, content/timestamp/provenance repair, source holds,
+unresolved captures, incomplete input and owner/cwd/fork/continuation changes
+are refused. A full source read derives the EOF cursor; all stored cursor fields
+except the verified physical `fileIdentity` must already match it. Only the
+source's verified logical location/transport may differ; the semantic source
+identity must agree. The cursor is neither rewound nor advanced by this mode.
+
+Review a fresh mode-specific preview before a conditional apply. Applying uses
+`metadataOnly: true`, `dryRun: false`, that preview's `expectedVersion` and a
+non-empty reviewed `reason`. Broader initialization tokens are not valid for this
+mode. Omission of `metadataOnly` retains the separate broader initialization
+behavior. The version binds mode, session, canonical observations including
+deleted rows, exclusions, index and source proof. The existing mutation barrier
+and session lock recheck these bindings; apply also performs a second full source
+pass before writing. Recovery-view initialization may read other observation
+scopes, so this is not an exact-session-only or globally atomic storage snapshot.
+
+| May change after verified conditional apply | Remains protected |
+| --- | --- |
+| This session's `codexNativeCapture.source`, `cursor`, `snapshotBytes`, `checkedAt`, `status`; removal of the proven stale `issue`, `cursorDiagnostic`, `lastFailure`; session `updatedAt`; audit entry and its normal index | All observations, content/timestamps/provenance, tombstones and visibility; project/agent/cwd/firstPrompt/summary/count/activity; graph completion/status/cursors/markers and `indexPending`; other sessions |
+
+The path does not invoke capture, discovery, drain, graph wake or a model. It
+verifies canonical observations and exclusions again after session storage, but
+session storage, flush and audit are separate operations. An error after apply
+may have been sent, a timeout or a generic HTTP failure does not prove that
+nothing changed. Preserve the original attempt and scoped evidence; stop on
+rejection or `UNKNOWN` without automatic re-preview, re-apply, rollback or restore.
+Concurrent scheduler activity and external file changes can leave an attribution
+gap. Neither the reads nor the returned counts establish full historical data
+preservation or explain every difference between visible and canonical counts.
+
+The audit records `metadataDigestVersion: "canonical-json-v1"` and previous/next
+metadata digests. The [metadata audit serializer](../../src/functions/metadata-audit-digest.ts)
+sorts object keys recursively under its supported JSON semantics: object
+`undefined` properties are omitted, array holes/`undefined` become `null`, finite
+numbers are accepted, and array order and value differences remain significant.
+Unsupported values are rejected. A verifier must require the known digest version
+and use the same serializer for before/after metadata; missing/unknown versions
+or mismatches remain unaccepted. This does not change `expectedVersion` or other
+source/diagnostic hash algorithms, and historical audit entries are not rewritten.
+
+A private before-image is evidence, not a narrow undo transaction. A cold recovery
+set pairs code/config/auth/data at its snapshot time; restoring it can overwrite
+later legitimate writes. Use the separately reviewed [existing-install recovery
+procedure](#existing-install-cutover), never automatic restoration or merging over
+live data. [Source-only preservation](#registered-source-only-preservation) is not
+a cold recovery set or authorization to repair canonical data.
+
+### Managed health during startup
+
+For `api::health`, a configured shutdown-status callback returning `undefined`
+means `status: "starting"` and HTTP 503, even with cached healthy dependencies.
+The [health handler](../../src/triggers/api.ts) bases that decision on its
+captured lifecycle value and explicitly reports that value when available; it
+does not invent `shutdown.state: "running"`. An absent callback retains compatibility, and a
+real running callback resumes normal dependency-health policy. Critical,
+stopping and failed-shutdown results remain 503. The change does not broaden
+`livez` or other status routes, shorten initialization or increase daemon timeouts.
+
+Treat `starting` as not ready. A later response must independently satisfy the
+normal readiness contract. This is not a guarantee that every installation
+starts within its existing deadline or that a failed startup was recovered.
+
+### Test-only native dispatch boundaries
+
+The [dispatch budget](verification/native-dispatch-budget.mjs) shares one
+cumulative instance across prelude captures, the existing seven-stage core and
+qualification RPC/HTTP requests. The separate [fixture state reader](verification/native-fixture-state.mjs)
+admits only planned scopes, calls, row counts and source IDs for the declared
+fixture project/sessions. Reserved calls are not refunded after failure or
+timeout; terminal or cancellation-unknown outcomes forbid another dispatch from
+that instance. Existing source-preservation, graph and execution-bound evidence
+checks remain required.
+
+A `synthetic-only` flag does not prove that an injected callback avoids real I/O.
+Supplied identity strings are not physical path/process/port/source-root ownership
+proof, and in-memory evidence is not durable once-only execution. State row
+limits are checked after receiving the SDK response, not before a server scan or
+wire transfer. Worker/scheduler Qwen requests remain outside these counters;
+abort or local child termination does not prove remote completion. Genuine
+fixture/model execution still requires independently verified isolation,
+permission, complete dispatch admission and durable evidence. Synthetic success
+alone does not grant it or satisfy final Windows/native/distribution gates.
 
 ## Failure history and lessons
 
@@ -2108,7 +2249,8 @@ recover it through the existing complete correspondence preview and bound apply.
 The source identity, canonical observations and historical privacy protections
 must still match. This is not permission to skip an invalid cursor or accept
 changed source content. Local operating verification and public distribution
-qualification are separate; preview.19 remains an unreleased candidate.
+qualification are separate. Published preview.19/r269 retains its fixed assets;
+these later source changes do not qualify a new candidate.
 
 ## Independent non-live validation
 
@@ -2279,7 +2421,7 @@ Execution holds the existing installation startup lock, installation-manifest
 read lock and exclusive qualification-record handles. It rechecks identity and
 process/task/configuration consumers before each effect. Qualification evidence
 raw bytes and fields remain unchanged; the existing record gains a unique package_closeout_<operationid>
-field for this package under its exclusive handle. Only that new field is updated during this operation; prior record bytes are preserved. An incomplete operation stops the
+field for this package under its exclusive handle. On successful write, only that new field is added and prior record bytes are preserved. The direct tail write, length update and flush are not an atomic replacement: interruption or write failure can leave invalid JSON or an absent completion record; finally reports that failure in the returned result where possible. An incomplete operation stops the
 remaining selected targets and records its actual partial result. The existing
 Windows recycle-only operation and matching receipt are required; permanent
 deletion and fallback are unavailable.
@@ -2304,10 +2446,23 @@ canonical data, and home state. The held `data/startup.lock` is excluded. It
 checks the copied bytes and unchanged sources before touching installation data.
 `recovery-set.json` records the exact revision, data contract, owner nonce and
 file hashes. After candidate readiness, the existing ZIP compactor verifies all
-archive bytes, and the installation manifest records `upgrade_retention` with the
+archive bytes. Before compaction, the installer revalidates the complete cold
+directory and its actual predecessor identity. Only then can byte-for-byte ZIP
+comparison retire that newly created directory; the separate archive validation
+also remains after compaction. The installation manifest records `upgrade_retention` with the
 actual predecessor, archive path and SHA-256. Restoring a data contract requires
 the matching code and cold data together in a reviewed recovery operation;
 extract recovery ZIPs into an empty directory, never over live data.
+
+A legacy managed installation may lack the top-level `owner_sid` recorded by
+current fresh installs. An executing update fills only that missing field after
+the existing root/nonce marker and both actual scheduled-task ownership checks
+establish the current user's SID. It preserves the original predecessor backup
+and existing authentication. A recorded foreign or malformed SID is rejected,
+not overwritten. A read-only preview does not repair metadata, and the resource
+inspector continues to return `HOLD` for an unproven owner.
+Ownership proof adds no service-status gate; the updater's existing pending
+recovery and metadata guards continue to govern failed-update resumption.
 
 Only then does automatic retention inspect installed runtimes and backups. It
 verifies ownership from the installation nonce and archived manifests, verifies
@@ -2349,6 +2504,39 @@ maintenance interface remain available. They do not grant deletion permission to
 unknown sets or imply that an incomplete automatic closeout succeeded. A healthy
 service remains running when retention cannot finish; the returned closeout is
 explicitly incomplete.
+
+For a managed automatic-retention update with a specifically reviewed retirement
+scope, the PowerShell installer accepts optional `-RetirementScopePath`. Its JSON
+contains only `schema_version: 1`, `install_root` matching this installation, and
+`allowed_paths`, an array of exact literal absolute paths. For example:
+
+```json
+{"schema_version":1,"install_root":"D:\\AgentMemory","allowed_paths":["D:\\AgentMemory\\runtime\\older-release","D:\\AgentMemory\\backups\\releases\\older.zip"]}
+```
+
+An empty array permits no retirement. A parent path does not permit its children;
+duplicates, relative paths, wildcards and `..` segments are rejected. The option
+narrows eligibility without authorizing an operation or overriding existing
+ownership, consumer, current/predecessor, recovery, or failure protections.
+Before its first recycle, automatic runtime/backup closeout checks its entire
+candidate batch; private payload closeout separately checks its entire batch
+before marking any candidate pending disposal. An unlisted candidate holds that
+batch incomplete. A prior completed batch is not undone if a later batch fails.
+Private acceptance history may still be recorded. The invocation's newly created
+code/config rollback directory is excluded from the allowed-path list only after
+exclusive Win32 directory creation succeeds, and its captured creation identity,
+actual copied/generated file inventory (not an observed superset), owner/root/nonce
+and absence of cold data/failure evidence are verified. Both same-version branches
+and pending-update resumption use this rule; old or uncertain backups are not
+new invocation temporaries. A held/failed invocation preserves its backup; later
+invocations cannot adopt its proof. Generated transaction temporary files and
+verified cold-directory compaction retain their documented lifecycle; this option
+does not defer them. Omit the option for the existing automatic
+behavior. It cannot be combined with fresh/activation or `-MaintenancePlanPath`.
+Parent reparse checks are path-based: another process permitted to rename a parent
+can race those checks. A persistent replacement is rejected before copying, but
+an empty external directory or an already stopped service may require review.
+Exclusive leaf creation does not provide isolation from that concurrent writer.
 
 The installer accepts `-MaintenancePlanPath` (npm `--maintenance-plan`) to select
 the existing explicit maintenance path instead of automatic retirement. The JSON input uses
@@ -2392,6 +2580,76 @@ exact path, rejecting reparse targets, and confirming that the active manifest,
 task commands, and owned processes do not reference them. The successful installer applies the automatic owned-set policy above;
 other cleanup remains explicit maintenance. Canonical data is preserved.
 
+### Strict cold recovery descriptor classification
+
+The [retention reader](powershell/agentmemory-upgrade-retention.ps1) distinguishes
+two mutually exclusive directory contracts before reading their inventories:
+
+| Format | Required discriminator and inventory type |
+| --- | --- |
+| Modern | `schema_version` is integer `1`, `cold_snapshot` is boolean `true`, `files` is an object mapping |
+| Legacy | `schema` is integer `1`, `consistent_after_normal_stop` and `readback_hash_verified` are boolean `true`, `files` is an array |
+
+Both markers, neither marker, string/coerced versions, unsupported versions or
+wrong types remain unresolved. The corresponding existing reader still verifies
+the complete inventory, file hashes, code/config/auth/data coverage and owner
+nonce. Snapshot/live roots and owner markers must match the current installation
+or its explicitly recorded relocation relationship; descriptor changes during
+classification are rejected. A filename prefix, a fabricated `recovery-set.json`
+or a source-only copy cannot substitute for these checks.
+
+All candidate collection finishes before retirement. Any unresolved entry keeps
+all recycle candidates protected, along with the current runtime, actual
+predecessor, required complete cold recovery, registered source-only preservation
+and active process/task/configuration consumers. Classification is not recovery
+authorization. A verified cold set is a historical matching code/data snapshot;
+restoring it over later state is not a metadata-only undo. Preserve unknown or
+failed-closeout evidence and use the separately reviewed recovery procedure.
+
+### Registered source-only preservation
+
+A directory containing only a preserved native source is not a cold recovery
+set. Automatic retention keeps unknown entries protected and incomplete; a name
+such as `source-*` does not authorize a skip or deletion. The optional
+`install-manifest.json` field `upgrade_retention.source_preservations` is an array
+of at most 128 exact registrations, each with only `path` and
+`descriptor_sha256`. The path must be a physical direct-child directory of this
+installation's `backups` namespace, excluding `releases` and `rejected`.
+
+Each registration binds the SHA-256 of its existing `source-preservation.json`:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "source-preservation-only",
+  "install_root": "D:\\synthetic-install",
+  "install_nonce": "synthetic-owner",
+  "preservation_root": "D:\\synthetic-install\\backups\\source-evidence",
+  "files": [
+    { "name": "native-source.jsonl", "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" }
+  ]
+}
+```
+
+This synthetic example is not an operating descriptor. Validation requires the
+exact installation root, nonce, preservation root, registered descriptor digest,
+and complete file inventory. It accepts 1–256 direct `.jsonl`/`.jsonl.zst` files,
+at most 20 GiB in total; hashes and byte sizes must match. Reparse components,
+extra/missing files, duplicate paths/names, foreign identity and a coexisting
+`recovery-set.json` are rejected. Source handles deny writes while verifying.
+Verified entries are reported as `protected_source_preservation`, never supplied
+to a recovery reader or a recycle candidate. Current/actual predecessor/cold and
+unknown-set protections remain in force. Managed upgrades preserve these exact
+registrations; invalid registrations keep closeout incomplete.
+
+The validator does not create descriptors, register an operating folder, move
+sources or grant permission to modify an install manifest. Registering an
+existing source preservation requires a separate reviewed, installation-owned
+metadata operation and original inventory verification. Do not invent a recovery
+set, blanket-ignore a prefix or delete/move a source merely to clear closeout.
+This source revision has not performed that operating registration or closeout.
+
 ### Runtime responsiveness recovery
 
 Managed viewer stream recovery uses `stream::list_keys_page` on the pinned
@@ -2409,20 +2667,19 @@ row count rather than chasing subsequent ledger appends. This avoids transferrin
 the whole audit scope in a single SDK frame without deleting audit history or
 raising the WebSocket payload limit. Portable hosts retain their existing read.
 
-The Windows/Codex dependency lock applies `patches/iii-sdk@0.22.1.patch` to
-both SDK entry points. Upstream 0.22.1 reconnects its socket without settling
-requests sent on the closed connection. The downstream patch rejects those
-requests immediately and drops only queued requests with rejected invocation IDs.
-It does not retry an interrupted write or reduce the existing long invocation
-timeout. StateKV marks a failed canonical write as uncertain; the existing
-readiness and owned-runtime recovery lifecycle handles that boundary. New
-requests can proceed through the reconnected SDK. This protects against stranded
-locks but does not identify or prevent the host transport disconnect itself.
-The real socket regression and release SDK-byte comparison qualify the shipped
-patch; production code/config backups remain separate from canonical data.
+The 0.9.34 Windows source pins iii-sdk 0.25.1 and applies
+`patches/iii-sdk@0.25.1.patch` to its ESM and CommonJS entry points. When
+the socket closes, pending callers receive an error indicating that the
+operation's outcome is unknown. The SDK discards queued requests with those
+invocation IDs. New calls can proceed after reconnection. StateKV holds
+further writes after an ambiguous canonical mutation until recovery.
+The disconnect regression exercises both module formats with a local
+WebSocket. The payload check compares both deployed files with their frozen
+install counterparts.
 
 #### Storage acknowledgement and crash qualification
 
+The current Windows candidate uses distinct engine, State and HTTP executables. The stock engine runs with the pinned upstream binary; the Windows State worker owns the downstream State patch. The managed supervisor requests Ctrl+C in each owned private console and checks the child's actual outcome. An ambiguous drain or exit preserves the failure. The historical 0.22.1 engine used a different mechanism; its persistence and crash results below describe that predecessor. [Current inputs and corresponding sources](config/third-party-inputs.json) · [Managed supervisor](powershell/agentmemory-daemon.ps1)
 Unmodified iii-engine 0.22.1's file-backed KV acknowledges an in-memory mutation and
 persists dirty scopes on a default five-second timer. The state path is a directory
 of per-scope binary snapshots, not a SQLite database. A successful StateModule RPC
@@ -2446,12 +2703,16 @@ ten durable writes in one synthetic 20 MiB scope with 80 rows. It can write
 checks. This isolates large-scope persistence cost; it is not a whole-graph
 throughput or many-small-records benchmark.
 
-The unmodified engine fails immediate post-acknowledgement crash recovery.
-This downstream pins a modified release build with `state::flush` and
-`state::list_page`. The managed
-launcher fixes `AGENTMEMORY_STATE_DURABILITY=file-flush-v1`; worker startup verifies
-the barrier before recovery and function registration. Ordinary writes wait for
-flush success. Graph plans flush the intent, assignment batch and intent removal
+The unmodified historical 0.22.1 engine failed immediate post-acknowledgement crash recovery.
+The Windows build pins a modified State worker with `state::flush` and
+`state::list_page`. In managed file mode
+(`AGENTMEMORY_STATE_DURABILITY=file-flush-v1`), State requires the local
+file-backed adapter and an absolute storage directory. It reads committed
+scope files before registering the data API. An unreadable, damaged, or
+ambiguously named scope stops startup. Upgrade verification needs a separate
+inventory to detect a file already missing from disk. The application checks
+the durability barrier before recovery and function registration. Ordinary
+writes wait for flush success. Graph plans flush the intent, assignment batch and intent removal
 in that order. A flush failure fences subsequent writes for recovery. Portable
 hosts retain the default behavior unless they explicitly require this mode.
 
@@ -2466,15 +2727,20 @@ readable. Aggregate plan size no longer has to fit a single engine frame; each
 canonical record must still fit the transport limit. This does not make query
 shard reads independent of corpus size or remove per-record memory limits.
 
-The engine patch uses the existing canonical file store and dirty-scope lock,
+The historical 0.22.1 engine patch uses the existing canonical file store and dirty-scope lock,
 waits for file writes/sync/rename, retains unpersisted work on errors, and lets an
 in-flight flush finish independently of RPC caller cancellation. It adds no second
 database and does not change the stored snapshot format. The qualified release
-binary passed all eight synthetic process-crash boundaries; this does not certify
+binary passed 20 synthetic process-crash/write-recovery cases; this does not certify
 Windows power-loss recovery, disk failure recovery or full production acceptance.
 
-To rebuild the engine, check out `iii/v0.22.1` at the exact `source_commit` in
-`config/third-party-inputs.json` and apply `patches/iii-0.22.1-state-flush.patch`.
+For the 0.9.34 Windows integration, the engine and HTTP worker are the pinned upstream
+release binaries. The State worker is built from the exact workers source and
+lockfile with the downstream patch. See [the native input record](config/third-party-inputs.json)
+and the [0.9.34 upstream identity](../../upstream-source.json).
+
+For a historical 0.9.30 rebuild, use the matching 0.9.30 checkout. Check out
+`iii/v0.22.1` at the `source_commit` recorded there and apply `patches/iii-0.22.1-state-flush.patch`.
 Use the included qualified Cargo lock and the Rust/native prefix mappings in
 **Rebuilding the engine without build-machine paths** below before running
 `cargo build --release --locked -p iii --bin iii` in a child x64 MSVC environment.
@@ -2485,7 +2751,7 @@ Qualify the rebuilt executable with `test/engine-write-recovery.test.ts`, settin
 `AGENTMEMORY_TEST_ENGINE`, its actual `AGENTMEMORY_TEST_ENGINE_SHA256`,
 `AGENTMEMORY_TEST_ENGINE_DURABILITY=required` and a task-owned
 `AGENTMEMORY_ENGINE_TEST_REPORT`. Keep TEMP/TMP/TMPDIR and the Cargo target in
-that task's qualification directory. The current pinned hash passed 20 actual
+that task's qualification directory. That historical 0.22.1 binary passed 20 actual
 process-crash/write-recovery cases; the optional performance case was not run.
 This does not certify power loss or disk-failure recovery.
 Retain the qualified binary, hash, test report and build provenance. After every
@@ -2493,6 +2759,13 @@ consumer has finished, remove only this invocation's disposable Cargo target and
 test fixtures; preserve failed inputs until diagnosis ends. A locally rebuilt
 binary must match the pinned manifest before the package builder accepts it.
 Do not overwrite an existing accepted binary or change the pin to hide a failure.
+
+That historical engine patch added Windows-only managed stdin shutdown. Its matching daemon used `III_MANAGED_STDIN_SHUTDOWN=1` and a private input pipe. Input bytes
+are ignored; closing that owned pipe requests the normal engine teardown after
+the Node worker has drained and acknowledged its final flush. A read error is
+retained as an error, and a non-pipe input is rejected when this mode is enabled.
+Ordinary launches without the setting keep the upstream behavior. This does not
+make an external launcher crash or a failed worker flush a successful shutdown.
 
 The manifest records the Rust/Cargo, MSVC and Windows SDK versions and Cargo.lock
 hash used for the pinned binary. The package builder verifies the binary hash and
@@ -2598,8 +2871,14 @@ managed warning does not force process exit. Stop callers still have a bounded
 wait and report failure if completion is unconfirmed. The installer withholds cold
 backup and cutover on that failure, missing or mismatched terminal identity, or an
 unclean exit. A clean already-inactive installation remains eligible for update.
-Stall recovery retains its separate exact-owner cleanup behavior; this does not
-repair an underlying stall or authorize automatic data recovery.
+The hidden launcher retains its process and kill-on-close Job handles until the
+owned child has a confirmed exit and Win32 Job accounting reports zero active
+processes. Failed wait or Job queries keep the launcher alive rather than close
+the Job. This does not prevent external termination or a launcher crash. Existing
+cleanup of an exact suspended process that never reached its first resume remains
+separate; the no-force lifecycle regressions do not execute that pre-start path.
+Preserving a stalled run does not repair the underlying stall or authorize data
+recovery.
 
 The liveness response retains HTTP 200 and `status: ok` to identify a running
 worker, and includes a database-free `writeRecoveryRequired` flag. An uncertain
@@ -2816,11 +3095,11 @@ These are installation-owned settings, retained on managed updates; inherited en
 
 ### Rebuilding the engine without build-machine paths
 
-Use the exact source_commit and existing state-flush patch above. The qualified Windows build uses the included patches/iii-0.22.1-Cargo.lock (verify cargo_lock_sha256); copy it over the source checkout's Cargo.lock before the locked build. The upstream lock identity is separately recorded. This preserves the previously qualified dependency resolution instead of silently selecting new crates.
+For the historical 0.9.30/iii 0.22.1 rebuild described in this subsection, use its matching source, state-flush patch and pinned `patches/iii-0.22.1-Cargo.lock`. Check the recorded `cargo_lock_sha256` before the locked build. For the 0.9.34 source, use the official engine and HTTP worker plus the downstream State patch and lock named in the [current native inputs](config/third-party-inputs.json).
 
 In the child x64 MSVC build environment, use the recorded Rust 1.98.0 and clang-cl 22.1.8. Set CARGO_INCREMENTAL=0 and a task-owned CARGO_TARGET_DIR. Use CARGO_ENCODED_RUSTFLAGS with --remap-path-prefix mappings from the actual engine source, task scratch, Cargo home, Rust sysroot and user profile to /src/iii, /build/agentmemory, /cargo, /rust/toolchain and /user. Separate encoded Rust arguments with character 31.
 
-Set CC and CXX to clang-cl and target CFLAGS_x86_64_pc_windows_msvc/CXXFLAGS_x86_64_pc_windows_msvc to /clang:-ffile-prefix-map=FROM=TO for the same prefixes, plus the MSVC toolchain parent and LLVM root to /msvc and /llvm. Include native and slash-normalized FROM spellings. This covers native library file macros as well as Rust panic/debug paths; do not disable assertions or modify executable bytes after compilation. Run the existing locked release command and scan ASCII/UTF-16 paths before qualifying the actual new binary. Do not reuse an older hash's crash/flush results for the rebuilt engine.
+Set CC and CXX to clang-cl and target CFLAGS_x86_64_pc_windows_msvc/CXXFLAGS_x86_64_pc_windows_msvc to /clang:-ffile-prefix-map=FROM=TO for the same prefixes, plus the MSVC toolchain parent, LLVM root and Windows SDK root to /msvc, /llvm and /windows-sdk. Include native and slash-normalized FROM spellings. Quote each complete flag when a FROM path contains spaces and set CC_SHELL_ESCAPED_FLAGS=1 so the locked cc crate parses those quotes instead of splitting the path. This covers native library file macros as well as Rust panic/debug paths; do not disable assertions or modify executable bytes after compilation. Run the existing locked release command and scan ASCII/UTF-16 paths before qualifying the actual new binary. Do not reuse an older hash's crash/flush results for the rebuilt engine.
 
 Explicit relocated launchers must also match a qualified launcher/common fingerprint pair in the installed immutable third-party-inputs.json profile. Matching a filename and parameter shape alone is insufficient. Unknown controller revisions require support qualification; an arbitrary script or operator-provided fingerprint is not accepted through local_qwen settings. The legacy implicit workspace integration remains unchanged.
 
@@ -2883,6 +3162,39 @@ no original is missing. Otherwise the existing replay path collects missing
 originals. Reviewed holds and archived legacy originals retain their existing
 provenance and visibility. This does not change Codex files or require a Codex
 restart.
+
+For a managed session whose indexed `.jsonl.zst` has moved into
+`archived_sessions` without a transport change, discovery uses the existing
+strict metadata-only preview and version-bound apply. It requires complete
+source/observation correspondence and an EOF cursor identical except for the
+physical file identity, then rechecks the index, source and canonical state.
+Observations, deletion state, activity and graph progress are preserved; broad
+initialization and replay are not substitutes for this location-only change.
+Before dispatching the source/cursor change, the candidate source records an
+intent inside that session's existing capture metadata and confirms its flush
+and readback. The intent remains through source verification and the audit
+flush; only a verified completion removes it. A separate same-session metadata
+operation lock remains held through audit and final removal, so a deliberate
+recovery cannot take over an operation still in flight. This does not hold the
+ordinary session activity lock or global writer barrier while awaiting audit.
+An uncertain outcome retains the
+current worker's write-recovery fence. A replacement worker also holds automatic
+discovery, capture and initialization when the persisted intent is present,
+malformed or cannot be verified. No separate database or generic retry queue is
+introduced. This relies on the supported managed StateModule flush contract;
+it is not a power-loss guarantee or a multi-key transaction.
+
+Recovery is deliberate. Preserve the original failure and inspect canonical
+state before restarting a held worker. The authenticated exact `locate-source`
+lookup exposes only `captureMetadata.pendingMetadataVersion`, an opaque digest.
+After reviewing that exact pending state, use the existing metadata-only
+initializer with `dryRun: true` and that digest as `expectedVersion`, together
+with the separately verified indexed relative source path. It still performs
+the complete native/canonical/index correspondence checks. A successful review
+returns a fresh preview version; only a separately authorized apply with that
+version and a reason can resume reconciliation. Automatic discovery never
+acknowledges a pending version or clears its marker. Unreadable or conflicting
+state remains held, and no automatic rollback restores observations or data.
 
 Native collection diagnostics retain batch.workerStartedAt and batch.lastCycleCompletedAt
 from the current scheduler. These timestamps survive subsequent incomplete batches
@@ -2989,8 +3301,17 @@ two task removals and two ownership observations, plus traversal/removal of this
 fixed payload for remove. These are finite collection budgets, not termination
 or success criteria. A timeout still means held/unknown, with late terminal
 capture and no kill or automatic continuation. Preparation remains 15 seconds;
-unused installer prepare/activate/update/recovery budgets remain unchanged at
-30 seconds. The active-runtime route cannot call those installer phases.
+this is the separate scoped configuration/admission/credential child collection
+bound. Its pending receipt references a separate create-new, metadata-only
+terminal JSON if the original child later closes. That record contains only
+operation/process/birth binding and exit/signal/close observations, never early
+or late stdout/stderr, credentials or credential hashes. Missing original
+identity and terminal persistence failure remain explicit unknowns; a terminal
+record cannot clear the original hold or authorize replay, retry or termination.
+The installer collector defaults are 300 seconds for fresh prepare, 900 seconds
+for fresh activate and 1,800 seconds each for managed update and failure recovery.
+These remain finite collection bounds, not success criteria or kill deadlines.
+The active-runtime route cannot call those installer phases.
 The new code is tested with fake effects and pure backend functions; actual
 active admission, credential use, API/restart/cleanup and full candidate rebuild
 remain separate reviewed execution steps. Synthetic PASS is not Windows,
@@ -3107,3 +3428,169 @@ whole extraction. Original observations, capture cursors and source text are
 not rewritten or inferred from invalid output. The retry retains its input budget and
 at most one additional model request. This source change needs its own candidate
 and actual Qwen validation; synthetic success is not operating qualification.
+
+### r292 verifier source follow-up
+
+The r292 proposal retains the authentication ciphertext equality check but emits
+only a fixed value-free error on mismatch. Focused synthetic success and refusal
+regressions passed, including checks of returned/stored records and the actual
+test stdout/stderr. This is not actual CLI or operating qualification. The
+[fixed local r291 evidence](../../docs/PREVIEW_20.md#local-r291-checkpoint-2026-11-06)
+and immutable r291 candidate remain separate from the refreshed source.
+
+### Explicit bounded operating preview profile
+
+The default npm/ZIP distribution path still requires full qualification.
+An explicitly selected `-QualificationProfile bounded-operating-preview-v1`
+requires matching original build, local operating and conversation-read receipts;
+synthetic admission fixtures do not qualify a release. The verifier binds those
+records and original suite logs to the exact source, manifest and payload.
+The resulting scope states `production_qualified:false`, Windows4 and full
+native E2E `not_run`, and does not claim whole-original equivalence.
+The same PREVIEW-SCOPE.json bytes are included in ZIP, npm TGZ and sidecar before
+the final ZIP descriptor hash is calculated. This is implementation guidance;
+product integration and a passing synthetic suite do not mean a new public
+preview or operating candidate has been qualified.
+
+An independently selected `-QualificationProfile bounded-native-event-preview-v1`
+checks one ordinary, nonsynthetic final-assistant work event in the designated
+existing conversation instead of a complete observation inventory. The original
+must be read through Codex app `read_thread`, with its native message/turn identity
+and complete body digest pinned independently of AgentMemory. Compare it with
+one canonical observation: the same session, native message identity, exact body
+and source-text digests, verified native source key, role and nondeleted state.
+The app exposes turn start/end times, not an individual message timestamp; record
+that distinction and require the selected source event after activation and
+within its native turn. The turn itself may have started before activation.
+The upper bound includes the final second because app turn times have second
+precision. Do not invent a more precise original timestamp.
+
+The reader makes one native-original read, one session GET, one targeted
+observations GET, one exact canonical observation read through the existing SDK,
+and one compact keyword-search request with `trackAccess:false`. Hash-bound
+original records retain these counts and the three HTTP statuses. Automatic
+collection must be observed before any verifier-triggered capture or drain.
+Only digests/metadata are exported; original body and query remain local.
+The existing `verification/native-event-read.mjs` reader projects only the
+declared evidence fields; event-record admission rejects extra fields, including
+raw body/query fields nested in the original, observation, search or receipt.
+The producing reader and operator review must establish the original is real
+work rather than an invented test sentence; the record validator cannot establish
+that semantic fact from hashes or booleans alone.
+
+The required `official_worktree_ownership` and `source_registration_unchanged`
+values are operator findings; the record verifier does not measure them. Retain
+the actual owning repository/task authority and source working-copy identity,
+and record the installation identity, processes/tasks and effective native source
+root/workspace/project-registry registration metadata at both ends of the same
+read window. Identify the measured fields, sources, timestamps and stable digests.
+Do not treat dynamic capture cursors as source registration, use an unrelated
+worktree lease, or add current values to a past before/after record. A later
+read of the same independently pinned post-activation event is evidence for that
+later read window only; preserve its original collection evidence separately.
+
+The two preview profiles are explicit alternatives. The complete-inventory
+profile retains its original complete-page checks and earlier failed/partial
+records remain failed. Later log append does not invalidate a pinned event.
+The event profile and shipped `PREVIEW-SCOPE.json` state `single_native_event`
+and `whole_conversation_verified:false`; they do not prove complete capture,
+recall quality across the conversation, full Windows/native qualification or
+independent evidence authenticity. This mode's synthetic regression success is
+not evidence of an actual candidate event, search or publication.
+
+The [fixed local r288 checkpoint](../../docs/PREVIEW_20.md#local-r288-checkpoint-2026-11-05)
+has actual seven-stage native/Qwen evidence, separate from a future public
+delivery and its profile. Windows4 remain not run for r288, and its full-profile
+verifier failed for missing Windows evidence. Neither a private lifecycle record
+nor this checkpoint may be relabelled as a public-candidate qualification.
+
+An earlier targeted two-session read returned the first observation
+inventory but stopped at its strict scope/duplicate check; the `q` text-filter
+step and second target were not run. Its exact cause remains unconfirmed. This
+read did not repair separately retained source-access/identity holds. Its failed
+result is historical evidence, not the later r288 native/search receipt.
+
+The current bounded verifier requires a successful exact-candidate keyword
+`search` receipt in compact format with `trackAccess:false`. The existing
+session-scoped observations `q` route is a literal text filter, not that search
+API or BM25. Neither a successful `q` filter nor the current inventory HOLD may
+be relabelled to satisfy this contract. A scoped diagnostic preparation is not
+a distribution qualification. Do not rewrite failed/UNKNOWN evidence as passed
+or remove required checks to admit an artifact.
+
+The existing local installation candidate, the later source working tree and a
+future public candidate are separate identities. Before final packaging, bind
+the reviewed source/test/documentation changes to one clean commit and build a
+new matching manifest/payload and evidence set. The private-candidate lifecycle
+record cannot be reused as a public qualification. Published preview.19/r269
+and its historical Windows/native/source-delivery results remain unchanged;
+use a newly checked unused public preview version for any later publication.
+The partial corresponding-source descriptor retains `complete:false` and its
+stated license/reconstruction limitations; new package delivery must bind the
+actual source archive and notices again.
+
+
+## Read-only resource verification
+
+`powershell/Test-ResourceRetention.ps1` reads one exact owned installation and
+returns a bounded, non-sensitive inspection result. It does not prepare ZIPs,
+register or publish product state, move/recycle/delete resources, start/stop a
+service, call an API/model, or change original data. For example:
+
+```powershell
+& .\powershell\Test-ResourceRetention.ps1 -InstallRoot 'D:\AgentMemory' `
+  -ExpectedManifestSha256 '<the exact current installation manifest SHA-256>'
+```
+
+The release copies `agentmemory-deferred-closeout.ps1` in full, including
+unsupported internal ZIP-writing and mutation helpers. Only
+`Test-ResourceRetention.ps1` is a supported read-only entry point. Loading the
+module defines those helpers; this entry does not invoke them. Calling an
+internal helper directly is outside this entry's supported contract. The
+module as a whole is neither read-only nor a security boundary.
+
+The supported recovery inputs are an existing complete legacy/schema-1 ZIP or
+an already-existing schema-2 cold directory. The latter descriptor hash is an
+observation of the existing inventory, not a newly authenticated historical
+receipt. Pending transitions, deferred records, unsupported metadata, owner or
+byte changes, and an unresolved inventory/consumer query produce `HOLD` (exit
+2). `VERIFIED_READ_ONLY` (exit 0) means only that this sequential inspection
+completed without unresolved entries. Source-module hashes and class counts
+are reported without private paths, owner SID, nonce, credentials or raw errors.
+
+`counts.recorded_completed` separates already-disposed private package history
+from active payload candidates and unresolved entries. It requires the original
+payload to remain absent and exactly one completed qualification record whose
+source, manifest, target and receipt-path tuple agree with the installation's
+completion history. Parsed qualification/manifest values and their digests come
+from the same file bytes; subsequent reads must match those digests.
+Completion times use the known writer's ISO 8601 format with an explicit time
+zone and at most seven fractional digits. Valid timestamps are compared as
+instants, so trailing fractional zeros or an equivalent UTC offset do not
+rewrite or invalidate the original strings. Invalid dates, missing time zones,
+precision beyond .NET ticks and genuinely different instants remain `HOLD`.
+Both individual and aggregate completion records are
+supported. Missing, duplicate, mismatched or ambiguous records, unknown fields
+and invalid field types remain `HOLD`;
+qualification changes or a payload reappearing during inspection also hold the
+result. This is a check of existing local records, not a fresh verification of
+physical recycle-bin contents or an independent historical attestation. It
+neither restores deleted payloads nor requires keeping recycle-bin data forever.
+
+Earlier `uncertain` attempts may remain beside that unique later completion.
+Only the known producer format with the same target/source/manifest/counts,
+a distinct bound operation, an earlier time and an absent stage inside the
+declared task boundary is separately counted as
+`counts.historical_uncertain_attempts`. The old status and error are preserved;
+this does not establish that the earlier uncertain attempt succeeded. A stage
+that remains or reappears, unknown/pending/later attempts, mismatches, duplicate
+completions or changed records still produce `HOLD`.
+
+Candidate counts are not deletion approval. The inspector retains existing
+current/predecessor/cold/source-only/failure/consumer protections; it does not
+prove an atomic snapshot, all-time absence of competing writers, complete
+conversation preservation, distribution qualification or license compliance.
+Files or consumers may change after inspection. No new installation metadata
+is created to make an unsupported input pass. Actual artifact cleanup remains
+a separate, authorized task after submission and validation. Existing upstream
+features and normal transaction/download cleanup are unchanged by this entry.

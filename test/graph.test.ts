@@ -1,3 +1,4 @@
+import { pinGraphState, getGraphGeneration } from "../src/state/graph-generation.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 vi.mock("../src/logger.js", () => ({
@@ -2831,20 +2832,19 @@ describe("Graph Functions", () => {
       expect(fileNodes.length).toBe(1);
     });
 
-    it("graph-stats returns empty envelope + warning when no snapshot exists", async () => {
+    it("graph-stats reports unknown counts for legacy rows without a ready index or snapshot", async () => {
       // Seed nodes but never rebuild the snapshot — simulates a legacy
       // corpus on a post-#814 upgrade.
       await seed(5, 5);
 
       const stats = (await sdk.trigger("mem::graph-stats", {})) as {
-        totalNodes: number;
-        totalEdges: number;
+        totalNodes: number | null;
+        totalEdges: number | null;
         fromSnapshot: boolean;
         warning?: string;
       };
-      expect(stats.fromSnapshot).toBe(false);
-      expect(stats.totalNodes).toBe(0);
-      expect(stats.warning).toMatch(/snapshot-rebuild|graph\/reset/);
+      expect(stats).toMatchObject({ totalNodes: null, totalEdges: null, fromSnapshot: false, fromIndex: false, available: false, coverage: "unknown" });
+      expect(stats.warning).toMatch(/graph-index status/);
     });
 
     it("graph-reset clears state and writes empty snapshot", async () => {
@@ -2855,7 +2855,7 @@ describe("Graph Functions", () => {
       };
       expect(result.success).toBe(true);
 
-      const snap = await kv.get<{
+      const snap = await (await pinGraphState(kv as never)).get<{
         stats: { totalNodes: number };
       }>("mem:graph:snapshot", "current");
       expect(snap?.stats.totalNodes).toBe(0);
@@ -2908,7 +2908,7 @@ describe("Graph Functions", () => {
       // but are never read by any post-#816 code path (hot path
       // reads only the snapshot, which is now empty). Asserting the
       // visible behavior: snapshot empty, hot path returns empty.
-      const snap = await kv.get<{
+      const snap = await (await pinGraphState(kv as never)).get<{
         stats: { totalNodes: number; totalEdges: number };
       }>("mem:graph:snapshot", "current");
       expect(snap?.stats.totalNodes).toBe(0);
@@ -2959,11 +2959,13 @@ describe("Graph Functions", () => {
         force: true,
       })) as { success: boolean; totalNodes: number; totalEdges: number };
       expect(rebuilt).toMatchObject({ success: true, totalNodes: 0, totalEdges: 0 });
-      const rebuiltSnapshot = await kv.get<{ resetAt?: string }>(
+      const active = await pinGraphState(kv as never);
+      expect(await getGraphGeneration(active)).toMatch(/^[0-9a-f-]{36}$/);
+      const rebuiltSnapshot = await active.get<{ stats: { totalNodes: number } }>(
         "mem:graph:snapshot",
         "current",
       );
-      expect(rebuiltSnapshot?.resetAt).toBeTruthy();
+      expect(rebuiltSnapshot?.stats.totalNodes).toBe(0);
 
       const purgeAfterReset = (await sdk.trigger("mem::graph-project-purge", {
         project: "/reset",
@@ -2985,7 +2987,8 @@ describe("Graph Functions", () => {
         project: "/reset",
       })) as GraphQueryResult;
       expect(visible.nodes.map((node) => node.id)).toEqual([after.nodeIds.new]);
-      expect(await kv.list<GraphNode>("mem:graph:nodes")).toHaveLength(2);
+      expect((await kv.list<GraphNode>("mem:graph:nodes")).map(node => node.id)).toEqual([before.nodeIds.old]);
+      expect((await active.list<GraphNode>("mem:graph:nodes")).map(node => node.id)).toEqual([after.nodeIds.new]);
     });
   });
 

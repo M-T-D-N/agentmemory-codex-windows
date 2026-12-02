@@ -1,3 +1,5 @@
+import { archiveTargetAddress } from "../src/functions/archive.js";
+import { KV } from "../src/state/schema.js";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
 
@@ -7,6 +9,7 @@ vi.mock("../src/logger.js", () => ({
 
 vi.mock("../src/config.js", () => ({
   getAgentId: vi.fn(() => undefined),
+  isAgentScopeIsolated: vi.fn(() => false),
   isConsolidationEnabled: vi.fn(() => true),
   isGraphExtractionEnabled: vi.fn(() => false),
   isSummaryEnabled: vi.fn(() => true),
@@ -131,6 +134,23 @@ describe("event::session::stopped consolidation fan-out", () => {
     });
   });
 
+  it("waits on mem::summarize for longer than the configured summary budget", async () => {
+    const previous = process.env.AGENTMEMORY_SUMMARY_TIMEOUT_MS;
+    process.env.AGENTMEMORY_SUMMARY_TIMEOUT_MS = "600000";
+    try {
+      const { sdk, handlers, trigger } = mockSdk();
+      registerEventTriggers(sdk as never, mockKV() as never);
+      await handlers.get("event::session::stopped")!({ sessionId: "ses_1" });
+      const summarizeCall = trigger.mock.calls.find(
+        (c) => (c[0] as { function_id: string }).function_id === "mem::summarize",
+      );
+      expect((summarizeCall![0] as { timeoutMs?: number }).timeoutMs).toBeGreaterThan(600_000);
+    } finally {
+      if (previous === undefined) delete process.env.AGENTMEMORY_SUMMARY_TIMEOUT_MS;
+      else process.env.AGENTMEMORY_SUMMARY_TIMEOUT_MS = previous;
+    }
+  });
+
   it("skips consolidate-pipeline and auto-crystallize when consolidation disabled but still summarizes", async () => {
     vi.mocked(isConsolidationEnabled).mockReturnValue(false);
     const { sdk, handlers, trigger } = mockSdk();
@@ -156,6 +176,44 @@ describe("event::session::stopped consolidation fan-out", () => {
 
     expect(result).toEqual({ success: false, error: "summary_disabled" });
     expect(functionIds(trigger)).not.toContain("mem::summarize");
+  });
+
+  it.each(["session", "observation"] as const)("withholds archived %s data from stop-event fan-out", async kind => {
+    vi.mocked(isSummaryEnabled).mockReturnValue(false);
+    vi.mocked(isConsolidationEnabled).mockReturnValue(false);
+    vi.mocked(isGraphExtractionEnabled).mockReturnValue(true);
+    vi.mocked(isReflectEnabled).mockReturnValue(true);
+    const session = { id: "ses_1", project: "synthetic-project" };
+    const records = ["hidden-row", "visible-row"].map((id, index) => ({
+      id, sessionId: session.id, timestamp: `2026-08-23T00:0${index}:00.000Z`,
+      type: "discovery", title: id, concepts: [], files: [], facts: [],
+      source: { userPrompt: "held synthetic input" }, logicalBodyBinding: "synthetic-binding",
+    }));
+    const address = archiveTargetAddress(kind === "session" ? { kind, id: session.id }
+      : { kind, id: records[0].id, sessionId: session.id });
+    const marker = { version: 1, id: address.key, target: address.target, project: session.project,
+      state: "archived", revision: 1, auditId: "synthetic-audit", changedAt: records[0].timestamp,
+      reason: "synthetic archive", targetDigest: "a".repeat(64) };
+    const kv = {
+      get: async (scope: string, key: string) => scope === KV.sessions && key === session.id ? session
+        : scope === KV.archiveStates && key === address.key ? marker : null,
+      list: async (scope: string) => scope === KV.archiveStates ? [marker] : scope === KV.observations(session.id) ? records : [],
+      update: vi.fn(async () => {}),
+    };
+    const { sdk, handlers, trigger } = mockSdk();
+    registerEventTriggers(sdk as never, kv as never);
+    await handlers.get("event::session::stopped")!({ sessionId: session.id });
+    expect(functionIds(trigger)).not.toContain("mem::slot-reflect");
+    const graph = trigger.mock.calls.find(([req]) => req.function_id === "mem::graph-extract");
+    if (kind === "session") {
+      expect(graph).toBeUndefined();
+      expect(kv.update).not.toHaveBeenCalled();
+    } else {
+      const observations = (graph?.[0].payload as { observations: Record<string, unknown>[] }).observations;
+      expect(observations.map(row => row.id)).toEqual(["visible-row"]);
+      expect(observations[0]).not.toHaveProperty("source");
+      expect(observations[0]).not.toHaveProperty("logicalBodyBinding");
+    }
   });
 
   it("sends a bounded exact-project graph batch and records pending state", async () => {

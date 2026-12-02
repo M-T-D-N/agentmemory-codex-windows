@@ -1,10 +1,16 @@
+import { pinGraphState } from "../state/graph-generation.js";
+import { persistGraphRecords } from "../state/graph-ingestion.js";
 import { registerObservationWriter } from "../state/observation-write.js";
+import { GRAPH_WRITE_LOCK, scopedNameIndexKey } from "./graph.js";
+import { graphNodeProject } from "./graph-query-index.js";
 import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
+import { collectAll } from "../state/kv.js";
 import { KV, generateId } from "../state/schema.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { recordAudit } from "./audit.js";
 import { legacyMeshArchiveError } from "./archive-transfer.js";
+import { indexMemory } from "./search.js";
 import type {
   MeshPeer,
   Memory,
@@ -55,6 +61,10 @@ async function isAllowedUrl(urlStr: string): Promise<boolean> {
     return false;
   }
 }
+
+const MESH_PULL_PAGE_LIMIT = 500;
+const MESH_PULL_MAX_PAGES = 10_000;
+type MeshGraphProfile = "windows" | "portable";
 
 const DEFAULT_SHARED_SCOPES = [
   "memories",
@@ -134,6 +144,7 @@ async function lwwMergeList<T extends { id: string }>(
   lockPrefix: string,
   tsField: "updatedAt" | "createdAt",
   project?: string,
+  onWrite?: (item: T) => Promise<void>,
 ): Promise<number> {
   if (!items || !Array.isArray(items)) return 0;
   let count = 0;
@@ -157,75 +168,49 @@ async function lwwMergeList<T extends { id: string }>(
       }
       return false;
     });
-    const wrote = project && scope === KV.memories ? await withKeyedLock("mem:remember", merge) : await merge();
-    if (wrote) count++;
+    const wrote = scope === KV.memories ? await withKeyedLock("mem:remember", merge) : await merge();
+    if (wrote) {
+      count++;
+      if (onWrite) await onWrite(item);
+    }
   }
   return count;
+}
+
+function graphEdgeTs(edge: GraphEdge, profile: MeshGraphProfile): string {
+  return profile === "windows" ? edge.updatedAt || edge.createdAt : edge.createdAt;
+}
+
+async function mergeGraphDelta(
+  kv: StateKV, nodes: GraphNode[], edges: GraphEdge[], profile: MeshGraphProfile,
+): Promise<number> {
+  if (!nodes.length && !edges.length) return 0;
+  return withKeyedLock(GRAPH_WRITE_LOCK, () => withKeyedLock("graph:persist", async () => {
+    const graph = await persistGraphRecords(kv, nodes, edges, {
+      mode: "lww",
+      ...(profile === "windows" ? {
+        preserveSourceIds: true,
+        windowsLww: { nodeKey: (node: GraphNode) => {
+          const project = graphNodeProject(node);
+          return project ? scopedNameIndexKey(project, node.type, node.name) : node.type + "|" + node.name;
+        } },
+      } : {}),
+    });
+    return graph.nodesWritten + graph.edgesWritten;
+  }));
 }
 
 function graphNodeTs(node: GraphNode): string {
   return node.updatedAt || node.createdAt;
 }
 
-function graphEdgeTs(edge: GraphEdge): string {
-  return edge.updatedAt || edge.createdAt;
-}
-
-async function lwwMergeGraphNodes(
-  kv: StateKV,
-  items: GraphNode[] | undefined,
-): Promise<number> {
-  if (!items || !Array.isArray(items)) return 0;
-  let count = 0;
-  for (const item of items) {
-    if (!item.id || typeof item.id !== "string") continue;
-    const ts = graphNodeTs(item);
-    if (!ts || Number.isNaN(new Date(ts).getTime())) continue;
-    const wrote = await withKeyedLock("mem:graph-write", async () => {
-      const existing = await kv.get<GraphNode>(KV.graphNodes, item.id);
-      if (!existing) {
-        await kv.set(KV.graphNodes, item.id, item);
-        return true;
-      }
-      if (new Date(ts) > new Date(graphNodeTs(existing))) {
-        await kv.set(KV.graphNodes, item.id, item);
-        return true;
-      }
-      return false;
-    });
-    if (wrote) count++;
-  }
-  return count;
-}
-
-async function lwwMergeGraphEdges(
-  kv: StateKV,
-  items: GraphEdge[] | undefined,
-): Promise<number> {
-  if (!items || !Array.isArray(items)) return 0;
-  let count = 0;
-  for (const item of items) {
-    if (!item.id || typeof item.id !== "string") continue;
-    const timestamp = graphEdgeTs(item);
-    if (!timestamp || Number.isNaN(new Date(timestamp).getTime())) continue;
-    const wrote = await withKeyedLock("mem:graph-write", async () => {
-      const existing = await kv.get<GraphEdge>(KV.graphEdges, item.id);
-      if (!existing || new Date(timestamp) > new Date(graphEdgeTs(existing))) {
-        await kv.set(KV.graphEdges, item.id, item);
-        return true;
-      }
-      return false;
-    });
-    if (wrote) count++;
-  }
-  return count;
-}
-
 export function registerMeshFunction(
   sdk: IIIClient,
-  kv: StateKV,
+  state: StateKV,
   meshAuthToken?: string,
+  graphProfile: MeshGraphProfile = "windows",
 ): void {
+  const kv = state;
   sdk.registerFunction("mem::mesh-register",
     async (data: {
       url: string;
@@ -280,6 +265,7 @@ export function registerMeshFunction(
 
   registerObservationWriter(sdk, "mem::mesh-sync",
     async (data: { peerId?: string; scopes?: string[]; direction?: "push" | "pull" | "both" }) => {
+      const kv = await pinGraphState(state);
       if (!meshAuthToken) {
         return {
           success: false,
@@ -336,7 +322,8 @@ export function registerMeshFunction(
         try {
           project = meshProject(peer);
           scopes = scopedMeshScopes(peer, data.scopes, project);
-          subset = Boolean(project && peer.sharedScopes.filter(scope => PROJECT_MESH_SCOPES.has(scope)).some(scope => !scopes.includes(scope)));
+          const configuredScopes = scopedMeshScopes(peer, undefined, project);
+          subset = configuredScopes.some(scope => !scopes.includes(scope));
           if (!(await isAllowedUrl(peer.url))) {
             result.errors.push("peer URL blocked: private/local address not allowed");
             peer.status = "error";
@@ -349,8 +336,9 @@ export function registerMeshFunction(
             continue;
           }
 
+          const syncStartedAt = new Date().toISOString();
           if (direction === "push" || direction === "both") {
-            const pushData = await collectSyncData(kv, scopes, peer.lastSyncAt, project ? { project } : undefined);
+            const pushData = await collectSyncData(kv, scopes, graphProfile, peer.lastSyncAt, project ? { project } : undefined);
             if (project) validateScopedPayload(pushData, scopes, project);
             try {
               const response = await fetch(`${peer.url}/agentmemory/mesh/receive`, {
@@ -378,36 +366,55 @@ export function registerMeshFunction(
 
           if (direction === "pull" || direction === "both") {
             try {
-              const url = new URL(`${peer.url}/agentmemory/mesh/export`);
+              const url = new URL(peer.url + "/agentmemory/mesh/export");
               url.searchParams.set("since", peer.lastSyncAt || "");
+              url.searchParams.set("limit", String(MESH_PULL_PAGE_LIMIT));
               if (project) url.searchParams.set("project", project);
-              const response = await fetch(
-                url.toString(),
-                {
-                  headers: {
-                    Authorization: `Bearer ${meshAuthToken}`,
-                  },
+              let cursor: string | undefined;
+              let pulled = 0;
+              const cursors = new Set<string>();
+              for (let page = 0; page < MESH_PULL_MAX_PAGES; page++) {
+                if (cursor) url.searchParams.set("cursor", cursor);
+                const response = await fetch(url.toString(), {
+                  headers: { Authorization: "Bearer " + meshAuthToken },
                   signal: AbortSignal.timeout(30000),
                   redirect: "error",
-                },
-              );
-              if (response.ok) {
-                const pullData = (await response.json()) as {
-                  memories?: Memory[];
-                  actions?: Action[];
-                };
-                result.pulled = await applySyncData(kv, pullData, scopes, project);
-              } else {
-                result.errors.push(`pull failed: HTTP ${response.status}`);
+                });
+                if (!response.ok) throw Error("HTTP " + response.status);
+                const body: unknown = await response.json();
+                if (!body || typeof body !== "object" || Array.isArray(body)) throw Error("Invalid mesh payload");
+                const payload = body as Record<string, unknown>;
+                if (payload.success === false || payload.error || payload.partial === true ||
+                    payload.complete === false || (Array.isArray(payload.errors) && payload.errors.length)) {
+                  throw Error("Incomplete mesh response");
+                }
+                const next = payload.nextCursor;
+                if (next !== undefined && (typeof next !== "string" || !next.trim())) throw Error("Invalid mesh cursor");
+                if (next && cursors.has(next)) throw Error("cursor did not advance");
+                if (next && page + 1 === MESH_PULL_MAX_PAGES) throw Error("page limit reached");
+                for (const [key, scope] of Object.entries(MESH_COLLECTIONS)) {
+                  if (Object.hasOwn(payload, key)) {
+                    if (!Array.isArray(payload[key])) throw Error("Invalid mesh collection: " + key);
+                  } else if ((project || cursor || next) && scopes.includes(scope)) {
+                    throw Error("Paged mesh response omitted a requested collection");
+                  }
+                }
+                pulled += await applySyncData(kv, payload as MeshSyncPayload, scopes, graphProfile, project);
+                if (!next) {
+                  result.pulled = pulled;
+                  break;
+                }
+                cursors.add(next);
+                cursor = next;
               }
             } catch (err) {
-              result.errors.push(`pull failed: ${String(err)}`);
+              result.errors.push("pull failed: " + String(err));
             }
           }
 
           peer.status = result.errors.length > 0 ? "error" : "connected";
           if (result.errors.length === 0 && !subset) {
-            peer.lastSyncAt = new Date().toISOString();
+            peer.lastSyncAt = syncStartedAt;
           }
         } catch (err) {
           peer.status = "disconnected";
@@ -433,6 +440,7 @@ export function registerMeshFunction(
 
   registerObservationWriter(sdk, "mem::mesh-receive",
     async (data: MeshSyncPayload) => {
+      const kv = await pinGraphState(state);
       if (!data || typeof data !== "object") {
         return { success: false, error: "payload required" };
       }
@@ -441,7 +449,7 @@ export function registerMeshFunction(
       kv.assertRecoveryImportAllowed(data);
       let accepted = 0;
 
-      accepted += await lwwMergeList(kv, KV.memories, data.memories, "mem:memory", "updatedAt");
+      accepted += await lwwMergeList(kv, KV.memories, data.memories, "mem:memory", "updatedAt", undefined, (memory) => indexMemory(kv, memory));
       accepted += await lwwMergeList(kv, KV.actions, data.actions, "mem:action", "updatedAt");
       accepted += await lwwMergeList(kv, KV.semantic, data.semantic, "mem:semantic", "updatedAt");
       accepted += await lwwMergeList(kv, KV.procedural, data.procedural, "mem:procedural", "updatedAt");
@@ -462,12 +470,12 @@ export function registerMeshFunction(
           });
         }
       }
-      const graphNodesAccepted = await lwwMergeGraphNodes(kv, data.graphNodes);
-      const graphEdgesAccepted = await lwwMergeGraphEdges(kv, data.graphEdges);
-      accepted += graphNodesAccepted + graphEdgesAccepted;
-      if (graphNodesAccepted > 0 || graphEdgesAccepted > 0) {
-        await kv.delete(KV.graphQueryManifest, "current");
-      }
+      accepted += await mergeGraphDelta(
+        kv,
+        Array.isArray(data.graphNodes) ? data.graphNodes : [],
+        Array.isArray(data.graphEdges) ? data.graphEdges : [],
+        graphProfile,
+      );
       await recordAudit(kv, "mesh_sync", "mem::mesh-receive", [], {
         action: "mesh.receive",
         accepted,
@@ -504,6 +512,7 @@ function deltaFilter<T>(
 async function collectSyncData(
   kv: StateKV,
   scopes: string[],
+  graphProfile: MeshGraphProfile,
   since?: string,
   syncFilter?: { project?: string },
 ): Promise<MeshSyncPayload> {
@@ -512,43 +521,43 @@ async function collectSyncData(
   const sinceTime = Number.isNaN(parsed) ? 0 : parsed;
 
   if (scopes.includes("memories")) {
-    const all = await kv.list<Memory>(KV.memories);
+    const all = await collectAll<Memory>(kv, KV.memories);
     result.memories = deltaFilter(exactProjectRows(all, syncFilter?.project), sinceTime, "updatedAt");
   }
 
   if (scopes.includes("actions")) {
-    const all = exactProjectRows(await kv.list<Action>(KV.actions), syncFilter?.project);
+    const all = exactProjectRows(await collectAll<Action>(kv, KV.actions), syncFilter?.project);
     result.actions = deltaFilter(all, sinceTime, "updatedAt");
   }
 
   const projectScoped = !!syncFilter?.project;
 
   if (scopes.includes("semantic") && !projectScoped) {
-    const all = await kv.list<SemanticMemory>(KV.semantic);
+    const all = await collectAll<SemanticMemory>(kv, KV.semantic);
     result.semantic = deltaFilter(all, sinceTime, "updatedAt");
   }
 
   if (scopes.includes("procedural") && !projectScoped) {
-    const all = await kv.list<ProceduralMemory>(KV.procedural);
+    const all = await collectAll<ProceduralMemory>(kv, KV.procedural);
     result.procedural = deltaFilter(all, sinceTime, "updatedAt");
   }
 
   if (scopes.includes("relations") && !projectScoped) {
-    const all = await kv.list<MemoryRelation>(KV.relations);
+    const all = await collectAll<MemoryRelation>(kv, KV.relations);
     result.relations = deltaFilter(all, sinceTime, "createdAt");
   }
 
   if (scopes.includes("graph:nodes") && !projectScoped) {
-    const all = await kv.list<GraphNode>(KV.graphNodes);
+    const all = await collectAll<GraphNode>(kv, KV.graphNodes);
     result.graphNodes = all.filter(
       (n) => new Date(graphNodeTs(n)).getTime() > sinceTime,
     );
   }
 
   if (scopes.includes("graph:edges") && !projectScoped) {
-    const all = await kv.list<GraphEdge>(KV.graphEdges);
+    const all = await collectAll<GraphEdge>(kv, KV.graphEdges);
     result.graphEdges = all.filter(
-      (edge) => new Date(graphEdgeTs(edge)).getTime() > sinceTime,
+      (edge) => new Date(graphEdgeTs(edge, graphProfile)).getTime() > sinceTime,
     );
   }
 
@@ -559,6 +568,7 @@ async function applySyncData(
   kv: StateKV,
   data: MeshSyncPayload,
   scopes: string[],
+  graphProfile: MeshGraphProfile,
   project?: string,
 ): Promise<number> {
   if (project) {
@@ -577,7 +587,7 @@ async function applySyncData(
   let applied = 0;
 
   if (scopes.includes("memories")) {
-    applied += await lwwMergeList(kv, KV.memories, data.memories, "mem:memory", "updatedAt", project);
+    applied += await lwwMergeList(kv, KV.memories, data.memories, "mem:memory", "updatedAt", project, (memory) => indexMemory(kv, memory));
   }
   if (scopes.includes("actions")) {
     applied += await lwwMergeList(kv, KV.actions, data.actions, "mem:action", "updatedAt", project);
@@ -603,20 +613,12 @@ async function applySyncData(
       if (wrote) applied++;
     }
   }
-  if (scopes.includes("graph:nodes")) {
-    const graphNodesApplied = await lwwMergeGraphNodes(kv, data.graphNodes);
-    applied += graphNodesApplied;
-    if (graphNodesApplied > 0) {
-      await kv.delete(KV.graphQueryManifest, "current");
-    }
-  }
-  if (scopes.includes("graph:edges")) {
-    const graphEdgesApplied = await lwwMergeGraphEdges(kv, data.graphEdges);
-    applied += graphEdgesApplied;
-    if (graphEdgesApplied > 0) {
-      await kv.delete(KV.graphQueryManifest, "current");
-    }
-  }
+  applied += await mergeGraphDelta(
+    kv,
+    scopes.includes("graph:nodes") && Array.isArray(data.graphNodes) ? data.graphNodes : [],
+    scopes.includes("graph:edges") && Array.isArray(data.graphEdges) ? data.graphEdges : [],
+    graphProfile,
+  );
 
   return applied;
 }

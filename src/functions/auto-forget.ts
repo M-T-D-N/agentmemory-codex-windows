@@ -1,13 +1,16 @@
-import { withKeyedLock } from "../state/keyed-mutex.js";
 import { registerObservationWriter } from "../state/observation-write.js";
 import type { IIIClient } from "iii-sdk";
+import { hasObservationBodyBinding } from "./observation-source.js";
 import { markCaptureEventDeleted } from "../capture/event-record.js";
 import type { Memory, CompressedObservation, Session } from "../types.js";
 import { KV } from "../state/schema.js";
-import { StateKV } from "../state/kv.js";
+import { StateKV, collectAll } from "../state/kv.js";
+import { deleteMemoryUnderLock, sharesMemoryScope, supersededAt } from "../state/memory-utils.js";
+import { withKeyedLock } from "../state/keyed-mutex.js";
 import { unindexObservationSession } from "../state/obs-index.js";
 import { recordAudit } from "./audit.js";
 import { deleteAccessLog } from "./access-tracker.js";
+import { deleteFacetsForTargets } from "./facets.js";
 import { getSearchIndex, vectorIndexRemove, flushIndexSave } from "./search.js";
 import { logger } from "../logger.js";
 import { readArchiveCleanupProtection } from "./archive.js";
@@ -23,48 +26,57 @@ interface AutoForgetResult {
     similarity: number;
   }>;
   lowValueObs: string[];
+  boundObservationsHeld: number;
   dryRun: boolean;
 }
 
 export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
   registerObservationWriter(sdk, "mem::auto-forget",
-    async (data: { dryRun?: boolean }): Promise<AutoForgetResult> => withKeyedLock("mem:remember", async () => {
+    async (data: { dryRun?: boolean }): Promise<AutoForgetResult> => {
       const dryRun = data?.dryRun ?? false;
       const now = Date.now();
-      const { decrementImageRef } = await import("./image-refs.js");
+      const { releaseImageRef } = await import("./image-refs.js");
 
       const result: AutoForgetResult = {
         ttlExpired: [],
         contradictions: [],
         lowValueObs: [],
+        boundObservationsHeld: 0,
         dryRun,
       };
 
       const protectedArchive = await readArchiveCleanupProtection(kv);
-      const memories = (await kv.list<Memory>(KV.memories)).filter(mem => !protectedArchive({ kind: "memory", id: mem.id }));
+      const memories = (await collectAll<Memory>(kv, KV.memories)).filter(mem => !protectedArchive({ kind: "memory", id: mem.id }));
       const deletedIds = new Set<string>();
-      for (const mem of memories) {
-        if (mem.forgetAfter) {
-          const expiry = new Date(mem.forgetAfter).getTime();
-          if (now > expiry) {
-            result.ttlExpired.push(mem.id);
-            deletedIds.add(mem.id);
-            if (!dryRun) {
-              if (mem.imageRef) {
-                await decrementImageRef(kv, sdk, mem.imageRef);
+      const facetIds = new Set<string>();
+      try {
+        for (const mem of memories) {
+          if (mem.forgetAfter) {
+            const expiry = new Date(mem.forgetAfter).getTime();
+            if (now > expiry) {
+              if (!dryRun) {
+                const removed = await deleteMemoryUnderLock(kv, KV.memories, mem.id, async current =>
+                  Boolean(current.forgetAfter && Date.parse(current.forgetAfter) < now) &&
+                  !(await readArchiveCleanupProtection(kv))({ kind: "memory", id: mem.id }));
+                if (!removed) continue;
+                if (removed.imageRef) await releaseImageRef(kv, sdk, mem.id, removed.imageRef);
+                facetIds.add(mem.id);
+                await recordAudit(kv, "delete", "mem::auto-forget", [mem.id], {
+                  resource: "memory",
+                  reason: "auto-forget TTL",
+                  timestamp: mem.forgetAfter,
+                });
+                await deleteAccessLog(kv, mem.id);
+                getSearchIndex().remove(mem.id);
+                vectorIndexRemove(mem.id);
               }
-              await kv.delete(KV.memories, mem.id);
-              await recordAudit(kv, "delete", "mem::auto-forget", [mem.id], {
-                resource: "memory",
-                reason: "auto-forget TTL",
-                timestamp: mem.forgetAfter,
-              });
-              await deleteAccessLog(kv, mem.id);
-              getSearchIndex().remove(mem.id);
-              vectorIndexRemove(mem.id);
+              result.ttlExpired.push(mem.id);
+              deletedIds.add(mem.id);
             }
           }
         }
+      } finally {
+        await deleteFacetsForTargets(kv, facetIds);
       }
 
       const latestMemories = memories
@@ -109,6 +121,7 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
                 : `${memIds[j]}|${memIds[i]}`;
             if (compared.has(key)) continue;
             compared.add(key);
+            if (!sharesMemoryScope(memById.get(memIds[i])!, memById.get(memIds[j])!)) continue;
 
             const setA = tokenCache.get(memIds[i])!;
             const setB = tokenCache.get(memIds[j])!;
@@ -125,39 +138,41 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
               const memA = memById.get(memIds[i])!;
               const memB = memById.get(memIds[j])!;
               if (!memA.project?.trim() || !memA.agentId?.trim() || memA.project !== memB.project || memA.agentId !== memB.agentId) continue;
-              const [currentA, currentB] = await Promise.all([
-                kv.get<Memory>(KV.memories, memA.id), kv.get<Memory>(KV.memories, memB.id),
-              ]);
-              const currentProtection = await readArchiveCleanupProtection(kv);
-              if (!currentA || !currentB || currentA.isLatest === false || currentB.isLatest === false
-                || currentA.content !== memA.content || currentB.content !== memB.content
-                || currentA.project !== memA.project || currentB.project !== memB.project
-                || currentA.agentId !== memA.agentId || currentB.agentId !== memB.agentId
-                || currentA.createdAt !== memA.createdAt || currentB.createdAt !== memB.createdAt
-                || currentProtection({ kind: "memory", id: memA.id }) || currentProtection({ kind: "memory", id: memB.id })) continue;
-              result.contradictions.push({
-                memoryA: memA.id,
-                memoryB: memB.id,
-                similarity: sim,
-              });
-
-              if (!dryRun) {
-                const older =
-                  new Date(memA.createdAt).getTime() <
-                    new Date(memB.createdAt).getTime()
-                    ? currentA
-                    : currentB;
-                await kv.set(KV.memories, older.id, { ...older, isLatest: false });
-                getSearchIndex().remove(older.id);
-                vectorIndexRemove(older.id);
-                await flushIndexSave();
-                await recordAudit(kv, "forget", "mem::auto-forget", [older.id], {
-                  resource: "memory",
-                  reason: "auto-forget contradiction",
-                  olderId: older.id,
+              await withKeyedLock("mem:remember", async () => {
+                const [currentA, currentB] = await Promise.all([
+                  kv.get<Memory>(KV.memories, memA.id), kv.get<Memory>(KV.memories, memB.id),
+                ]);
+                const currentProtection = await readArchiveCleanupProtection(kv);
+                if (!currentA || !currentB || currentA.isLatest === false || currentB.isLatest === false
+                  || currentA.content !== memA.content || currentB.content !== memB.content
+                  || currentA.project !== memA.project || currentB.project !== memB.project
+                  || currentA.agentId !== memA.agentId || currentB.agentId !== memB.agentId
+                  || currentA.createdAt !== memA.createdAt || currentB.createdAt !== memB.createdAt
+                  || currentProtection({ kind: "memory", id: memA.id }) || currentProtection({ kind: "memory", id: memB.id })) return;
+                result.contradictions.push({
+                  memoryA: memA.id,
+                  memoryB: memB.id,
                   similarity: sim,
                 });
-              }
+
+                if (!dryRun) {
+                  const older =
+                    new Date(memA.createdAt).getTime() <
+                      new Date(memB.createdAt).getTime()
+                      ? currentA
+                      : currentB;
+                  await kv.set(KV.memories, older.id, { ...older, isLatest: false, updatedAt: supersededAt(older.updatedAt, new Date().toISOString()) });
+                  getSearchIndex().remove(older.id);
+                  vectorIndexRemove(older.id);
+                  await flushIndexSave();
+                  await recordAudit(kv, "forget", "mem::auto-forget", [older.id], {
+                    resource: "memory",
+                    reason: "auto-forget contradiction",
+                    olderId: older.id,
+                    similarity: sim,
+                  });
+                }
+              });
             }
           }
         }
@@ -181,21 +196,38 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
           if (!obs.timestamp) continue;
           const age = now - new Date(obs.timestamp).getTime();
           if (age > 180 * MS_PER_DAY && (obs.importance ?? 5) <= 2) {
-            result.lowValueObs.push(obs.id);
-            if (!dryRun) {
-              let deletedOk = false;
+            if (hasObservationBodyBinding(obs)) {
+              result.boundObservationsHeld++;
+              continue;
+            }
+            if (dryRun) result.lowValueObs.push(obs.id);
+            else {
+              let removed: CompressedObservation | null = null;
               try {
-                await markCaptureEventDeleted(kv, obs);
-                await kv.delete(KV.observations(sessions[i].id), obs.id);
-                deletedOk = true;
+                removed = await withKeyedLock(`obs:${sessions[i].id}`, async () => {
+                  const current = await kv.get<CompressedObservation>(KV.observations(sessions[i].id), obs.id);
+                  if (!current?.timestamp) return null;
+                  if (hasObservationBodyBinding(current)) {
+                    result.boundObservationsHeld++;
+                    return null;
+                  }
+                  const currentAge = now - new Date(current.timestamp).getTime();
+                  if (!(currentAge > 180 * MS_PER_DAY && (current.importance ?? 5) <= 2)) return null;
+                  await markCaptureEventDeleted(kv, current);
+                  await kv.delete(KV.observations(sessions[i].id), obs.id);
+                  getSearchIndex().remove(obs.id);
+                  vectorIndexRemove(obs.id);
+                  return current;
+                });
               } catch {
-                deletedOk = false;
+                logger.warn("Auto-forget observation cleanup failed");
               }
-              if (deletedOk) {
+              if (removed) {
+                result.lowValueObs.push(obs.id);
                 await unindexObservationSession(kv, obs.id).catch(() => {});
-                if (obs.imageData) await decrementImageRef(kv, sdk, obs.imageData);
-                if (obs.imageRef && obs.imageRef !== obs.imageData) {
-                  await decrementImageRef(kv, sdk, obs.imageRef);
+                if (removed.imageData) await releaseImageRef(kv, sdk, obs.id, removed.imageData);
+                if (removed.imageRef && removed.imageRef !== removed.imageData) {
+                  await releaseImageRef(kv, sdk, obs.id, removed.imageRef);
                 }
                 await recordAudit(kv, "delete", "mem::auto-forget", [obs.id], {
                   resource: "observation",
@@ -203,15 +235,13 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
                   sessionId: sessions[i].id,
                   timestamp: obs.timestamp,
                 });
-                getSearchIndex().remove(obs.id);
-                vectorIndexRemove(obs.id);
               }
             }
           }
         }
       }
 
-      if (!dryRun && (result.ttlExpired.length > 0 || result.lowValueObs.length > 0)) {
+      if (!dryRun && (result.ttlExpired.length > 0 || result.lowValueObs.length > 0 || result.contradictions.length > 0)) {
         await flushIndexSave();
       }
 
@@ -219,9 +249,10 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
         ttlExpired: result.ttlExpired.length,
         contradictions: result.contradictions.length,
         lowValueObs: result.lowValueObs.length,
+        boundObservationsHeld: result.boundObservationsHeld,
         dryRun,
       });
       return result;
-    }),
+    },
   );
 }

@@ -1,3 +1,5 @@
+import { matchesSearchLayer, type SearchLayer, type SearchLayerResolver } from "./search-layer.js";
+
 export function float32ToBase64(arr: Float32Array): string {
   return Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength).toString(
     "base64",
@@ -109,6 +111,8 @@ export class VectorIndex {
   search(
     query: Float32Array,
     limit = 20,
+    layerOrEligibility: SearchLayer | ((obsId: string) => boolean) = "all",
+    resolveLayer?: SearchLayerResolver,
     eligible?: (obsId: string) => boolean,
   ): Array<{ obsId: string; sessionId: string; score: number }> {
     const results: Array<{
@@ -116,10 +120,14 @@ export class VectorIndex {
       sessionId: string;
       score: number;
     }> = [];
+    if (limit <= 0) return results;
+    const targetLayer = typeof layerOrEligibility === "string" ? layerOrEligibility : "all";
+    const legacyEligibility = typeof layerOrEligibility === "function" ? layerOrEligibility : undefined;
     let minScore = -Infinity;
 
     for (const [obsId, entry] of this.vectors) {
-      if (eligible && !eligible(obsId)) continue;
+      if ((eligible && !eligible(obsId)) || (legacyEligibility && !legacyEligibility(obsId))) continue;
+      if (targetLayer !== "all" && !matchesSearchLayer(obsId, entry.sessionId, targetLayer, resolveLayer?.(obsId, entry.sessionId))) continue;
       const score = cosineSimilarity(query, entry.embedding);
       if (results.length < limit) {
         results.push({ obsId, sessionId: entry.sessionId, score });

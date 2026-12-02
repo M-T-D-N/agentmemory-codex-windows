@@ -1,6 +1,5 @@
 import { spawnSync } from "node:child_process";
 import {
-  chmodSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
@@ -14,161 +13,19 @@ import { pathToFileURL } from "node:url";
 import { III_PINNED_VERSION } from "../src/version.js";
 import { afterEach, describe, expect, it } from "vitest";
 
-const sandboxes: string[] = [];
-const FULL_CONTAINER_ID =
-  "a348133fe52fc5ba49b74cb0a4e36a1ec1d64827d79dc120940a96054bbe87c4";
+// A fixed port can collide with a service already running on the host.
+function freePortSync(): number {
+  const probe = spawnSync(process.execPath, ["-e", "const s=require('net').createServer().listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})"], { encoding: "utf-8" });
+  const port = Number(probe.stdout.trim());
+  if (!Number.isInteger(port) || port <= 0) throw new Error("failed to allocate a free REST port");
+  return port;
+}
 
+const sandboxes: string[] = [];
 function sandbox(): string {
   const path = mkdtempSync(join(tmpdir(), "agentmemory-lifecycle-"));
   sandboxes.push(path);
   return path;
-}
-
-function installFakeDocker(binDir: string): void {
-  mkdirSync(binDir, { recursive: true });
-  const dockerPath = join(binDir, "docker");
-  writeFileSync(
-    dockerPath,
-    `#!/usr/bin/env node
-const { appendFileSync } = require("node:fs");
-const args = process.argv.slice(2);
-appendFileSync(process.env.DOCKER_LOG, args.join(" ") + "\\n");
-const isComposePs = args[0] === "compose" && args.includes("ps");
-const isGlobalPs = args[0] === "ps";
-if (process.env.DOCKER_FAILURE_MODE === "scan" && (isComposePs || isGlobalPs)) {
-  process.exit(1);
-}
-if (isComposePs || isGlobalPs) {
-  if (process.env.DOCKER_FAILURE_MODE === "duplicate") {
-    process.stdout.write((isComposePs ? process.env.FULL_CONTAINER_ID.slice(0, 12) : process.env.FULL_CONTAINER_ID) + "\\n");
-  } else {
-    process.stdout.write("candidate-id\\n");
-  }
-  process.exit(0);
-}
-if (args[0] === "inspect") {
-  if (process.env.DOCKER_FAILURE_MODE === "duplicate") {
-    process.stdout.write(JSON.stringify([{
-      Id: process.env.FULL_CONTAINER_ID,
-      State: { Running: false },
-      Config: {
-        Image: "iiidev/iii:${III_PINNED_VERSION}",
-        Labels: {
-          "com.docker.compose.project": "agentmemory-3111",
-          "com.docker.compose.service": "iii-engine"
-        }
-      },
-      HostConfig: { PortBindings: { "3111/tcp": [{ HostPort: "3111" }] } },
-      Mounts: [{ Type: "bind", Source: process.env.DOCKER_DATA_DIR, Destination: "/data" }]
-    }]));
-    process.exit(0);
-  }
-  process.exit(1);
-}
-process.exit(0);
-`,
-  );
-  chmodSync(dockerPath, 0o755);
-}
-
-function runDockerStop(
-  failureMode: "scan" | "inspect" | "duplicate",
-  command: "stop" | "remove" = "stop",
-) {
-  const root = sandbox();
-  const home = join(root, "home");
-  const runtimeDir = join(home, ".agentmemory");
-  const dataDir = join(root, "data");
-  const binDir = join(root, "bin");
-  const composeFile = join(root, "docker-compose.yml");
-  const dockerLog = join(root, "docker.log");
-  const dockerPreload = join(root, "docker-preload.mjs");
-  const privateBin = join(runtimeDir, "bin", process.platform === "win32" ? "iii.exe" : "iii");
-  mkdirSync(runtimeDir, { recursive: true });
-  mkdirSync(dataDir, { recursive: true });
-  if (command === "remove") {
-    mkdirSync(join(runtimeDir, "bin"), { recursive: true });
-    writeFileSync(privateBin, "owned binary");
-  }
-  installFakeDocker(binDir);
-  writeFileSync(dockerPreload, `import cp from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
-const originalExecFileSync = cp.execFileSync;
-const originalExecSync = cp.execSync;
-const originalSpawnSync = cp.spawnSync;
-cp.spawnSync = (file, args, options) => {
-  if (file === "docker" || file === process.env.FAKE_DOCKER_PATH) return originalSpawnSync(process.execPath, [process.env.FAKE_DOCKER_PATH, ...args], options);
-  return originalSpawnSync(file, args, options);
-};
-cp.execFileSync = (file, args, options) => {
-  if (file === "docker" || file === process.env.FAKE_DOCKER_PATH) return originalExecFileSync(process.execPath, [process.env.FAKE_DOCKER_PATH, ...args], options);
-  if (file === "where" && args?.[0] === "docker") return options?.encoding ? process.env.FAKE_DOCKER_PATH : Buffer.from(process.env.FAKE_DOCKER_PATH);
-  return originalExecFileSync(file, args, options);
-};
-cp.execSync = (command, options) => {
-  if (command === "where docker") return options?.encoding ? process.env.FAKE_DOCKER_PATH : Buffer.from(process.env.FAKE_DOCKER_PATH);
-  return originalExecSync(command, options);
-};
-syncBuiltinESMExports();
-`);
-  writeFileSync(
-    composeFile,
-    `services:\n  iii-engine:\n    image: iiidev/iii:${III_PINNED_VERSION}\n  iii-init:\n    image: busybox\n`,
-  );
-  const statePath = join(runtimeDir, "engine-state.json");
-  writeFileSync(
-    statePath,
-    JSON.stringify({
-      kind: "docker",
-      schemaVersion: 2,
-      composeFile,
-      projectName: "agentmemory-3111",
-      engineVersion: III_PINNED_VERSION,
-      restPort: 3111,
-      dataDir,
-      ...(failureMode === "inspect" ? { containerId: "candidate-id" } : {}),
-      dataMountType: "bind",
-      dataMountSource: dataDir,
-      preserveContainer: false,
-    }),
-  );
-
-  const result = spawnSync(
-    process.execPath,
-    [
-      ...(process.platform === "win32" ? ["--import", pathToFileURL(dockerPreload).href] : []),
-      "--import",
-      "tsx",
-      "src/cli.ts",
-      command,
-      ...(command === "remove" ? ["--force", "--keep-data"] : []),
-      "--data-dir",
-      dataDir,
-    ],
-    {
-      cwd: process.cwd(),
-      encoding: "utf-8",
-      env: {
-        ...process.env,
-        HOME: home,
-        USERPROFILE: home,
-        CI: "1",
-        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
-        DOCKER_LOG: dockerLog,
-        DOCKER_FAILURE_MODE: failureMode,
-        DOCKER_DATA_DIR: dataDir,
-        FULL_CONTAINER_ID,
-        FAKE_DOCKER_PATH: join(binDir, "docker"),
-      },
-    },
-  );
-
-  return {
-    result,
-    statePath,
-    privateBin,
-    dockerLog: existsSync(dockerLog) ? readFileSync(dockerLog, "utf-8") : "",
-  };
 }
 
 function runInstanceRemove(instanceArgs = ["--instance", "1"]) {
@@ -207,6 +64,7 @@ function runInstanceRemove(instanceArgs = ["--instance", "1"]) {
 }
 
 function runNativeRemoveWithWorkerFailure() {
+  const port = freePortSync();
   const root = sandbox();
   const home = join(root, "home");
   const runtimeDir = join(home, ".agentmemory");
@@ -225,7 +83,7 @@ function runNativeRemoveWithWorkerFailure() {
     JSON.stringify({
       kind: "native",
       configPath: join(root, "iii-config.runtime.yaml"),
-      restPort: 3111,
+      restPort: port,
     }),
   );
   writeFileSync(
@@ -255,6 +113,8 @@ process.kill = (pid, signal) => {
       "remove",
       "--force",
       "--keep-data",
+      "--port",
+      String(port),
     ],
     {
       cwd: process.cwd(),
@@ -283,43 +143,6 @@ afterEach(() => {
   for (const path of sandboxes.splice(0)) {
     rmSync(path, { recursive: true, force: true });
   }
-});
-
-describe("Docker lifecycle discovery", () => {
-  it.each(["scan", "inspect"] as const)(
-    "preserves ownership and performs no cleanup when Docker %s fails",
-    (failureMode) => {
-      const { result, statePath, dockerLog } = runDockerStop(failureMode);
-
-      expect(result.status).toBe(1);
-      expect(existsSync(statePath)).toBe(true);
-      expect(dockerLog).not.toMatch(/\bcompose\b.*\brm\b/);
-      expect(`${result.stdout}\n${result.stderr}`).toContain("cannot be verified");
-    },
-  );
-
-  it("deduplicates short and full IDs for the same inspected container", () => {
-    const { result, statePath, dockerLog } = runDockerStop("duplicate");
-
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(existsSync(statePath)).toBe(true);
-    expect(dockerLog).not.toMatch(/\bcompose\b.*\brm\b/);
-    expect(JSON.parse(readFileSync(statePath, "utf-8")).containerId).toBe(
-      FULL_CONTAINER_ID,
-    );
-  });
-
-  it("removes shared assets while preserving validated Docker recovery state with --keep-data", () => {
-    const { result, statePath, privateBin, dockerLog } = runDockerStop(
-      "duplicate",
-      "remove",
-    );
-
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(existsSync(statePath)).toBe(true);
-    expect(existsSync(privateBin)).toBe(false);
-    expect(dockerLog).not.toMatch(/\bcompose\b.*\brm\b/);
-  });
 });
 
 describe("native removal shutdown", () => {
@@ -377,5 +200,64 @@ describe("native removal shutdown", () => {
     expect(result.status).toBe(1);
     expect(existsSync(privateBin)).toBe(true);
     expect(`${result.stdout}\n${result.stderr}`).toContain("stop --instance 1");
+  });
+});
+
+describe("retired Docker ownership at the current CLI entry point", () => {
+  it.each([
+    { command: "stop", containerId: undefined },
+    { command: "stop", containerId: "a1b2c3d4e5f6" },
+    { command: "stop", containerId: "a1b2c3d4e5f6".repeat(5) + "a1b2" },
+    { command: "remove", containerId: "a1b2c3d4e5f6" },
+  ])("leaves recorded ownership and shared assets untouched ($command / $containerId)", ({ command, containerId }) => {
+    const root = sandbox();
+    const home = join(root, "home");
+    const runtime = join(home, ".agentmemory");
+    const dataDir = join(root, "data");
+    const bin = join(runtime, "bin");
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    const engine = join(bin, process.platform === "win32" ? "iii.exe" : "iii");
+    const statePath = join(runtime, "engine-state.json");
+    const data = join(dataDir, "original.bin");
+    const childLog = join(root, "docker-attempt.log");
+    const preload = join(root, "deny-docker.mjs");
+    const restPort = freePortSync();
+    const state = { kind: "docker", projectName: "agentmemory-" + restPort,
+      composeFile: join(root, "old owner's compose.yaml"), restPort, containerId };
+    writeFileSync(engine, "shared binary");
+    writeFileSync(data, "retained");
+    writeFileSync(statePath, JSON.stringify(state));
+    writeFileSync(preload, [
+      'import cp from "node:child_process";',
+      'import { appendFileSync } from "node:fs";',
+      'import { syncBuiltinESMExports } from "node:module";',
+      'for (const call of ["execFile", "execFileSync", "exec", "execSync", "spawn", "spawnSync"]) {',
+      '  const original = cp[call];',
+      '  cp[call] = function (file, ...args) {',
+      '    if (String(file).toLowerCase().includes("docker")) {',
+      '      appendFileSync(process.env.AGENTMEMORY_DOCKER_ATTEMPT_LOG, call + "\\n");',
+      '      throw new Error("unexpected Docker control");',
+      '    }',
+      '    return original.call(this, file, ...args);',
+      '  };',
+      '}',
+      'syncBuiltinESMExports();',
+    ].join("\n"));
+    const result = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, "--import", "tsx",
+      "src/cli.ts", command, ...(command === "remove" ? ["--force", "--keep-data"] : []),
+      "--port", String(restPort), "--data-dir", dataDir], {
+      encoding: "utf8", timeout: 20_000, env: {
+        ...process.env, HOME: home, USERPROFILE: home, AGENTMEMORY_RUNTIME_DIR: runtime, CI: "1",
+        AGENTMEMORY_URL: "", AGENTMEMORY_DOCKER_ATTEMPT_LOG: childLog,
+      },
+    });
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stdout + result.stderr).toContain("older Docker-based agentmemory CLI");
+    expect(result.stdout + result.stderr).toContain("agentmemory-" + restPort);
+    expect(readFileSync(statePath, "utf8")).toBe(JSON.stringify(state));
+    expect(readFileSync(engine, "utf8")).toBe("shared binary");
+    expect(readFileSync(data, "utf8")).toBe("retained");
+    expect(existsSync(childLog)).toBe(false);
   });
 });

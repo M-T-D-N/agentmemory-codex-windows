@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { mockKV } from "./helpers/mocks.js";
 import { applyGraphWritePlan, prepareGraphWritePlan, resumeGraphWritePlan, validateGraphWritePlan } from "../src/state/graph-write-plan.js";
 import { KV } from "../src/state/schema.js";
-import { persistGraphDelta, registerGraphFunction } from "../src/functions/graph.js";
+import { persistGraphDeltaUnlocked, registerGraphFunction } from "../src/functions/graph.js";
 import { registerArchiveFunctions } from "../src/functions/archive-tools.js";
 import { archiveTargetAddress } from "../src/functions/archive.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
@@ -22,6 +22,7 @@ function engine() {
     async trigger({ function_id, payload: p }: { function_id: string; payload: any }): Promise<any> {
     if (function_id === "state::list_groups") return { groups: [...backing.store.keys()] };
     if (function_id === "state::get") return structuredClone(await backing.get(p.scope, p.key));
+    if (function_id === "state::list_keys") return { keys: await backing.listKeys(p.scope) };
     if (function_id === "state::list") return structuredClone(await backing.list(p.scope));
     if (function_id === "state::set") {
       await backing.set(p.scope, p.key, structuredClone(p.value));
@@ -223,6 +224,7 @@ describe("materialized graph assignments", () => {
     const graph = await call("mem::graph-upsert", { project: "p", sources: [{ sessionId: "s1", observationIds: ["o-s1"] }],
       nodes: [{ key: "a", type: "project", name: "Shared project" }, { key: "b", type: "decision", name: "Only first source" }],
       edges: [{ source: "a", target: "b", type: "uses" }] });
+    expect(graph).toMatchObject({ success: true });
     await call("mem::graph-upsert", { project: "p", sources: [{ sessionId: "s2", observationIds: ["o-s2"] }],
       nodes: [{ key: "a", type: "project", name: "Shared project" }], edges: [] });
     for (const id of [graph.nodeIds.a, graph.nodeIds.b]) {
@@ -296,6 +298,7 @@ describe("materialized graph assignments", () => {
     const graph = await call("mem::graph-upsert", { project: "p", sources: [{ sessionId: "s", observationIds: ["o"] }],
       nodes: [{ key: "a", type: "project", name: "Project" }, { key: "b", type: "decision", name: "Decision" }],
       edges: [{ source: "a", target: "b", type: "uses" }] });
+    expect(graph).toMatchObject({ success: true });
     const snapshot = await kv.get<GraphSnapshot>(KV.graphSnapshot, "current");
     const target = { kind: "graph_node", id: graph.nodeIds.a };
     const preview = await call("mem::archive", { action: "archive", project: "p", target });
@@ -362,7 +365,7 @@ describe("materialized graph assignments", () => {
       sourceObservationIds: ["obs"], createdAt: "2026-09-13T00:00:00Z" }));
     const edge: GraphEdge = { id: "e", type: "uses", sourceNodeId: "a", targetNodeId: "b", weight: 1,
       sourceObservationIds: ["obs"], createdAt: "2026-09-13T00:00:00Z" };
-    const prepared = await prepareGraphWritePlan(mockKV(), store => persistGraphDelta(store as never, nodes, [edge], ["obs"], { project: "p", sourceSessionIds: ["s"] }));
+    const prepared = await prepareGraphWritePlan(mockKV(), store => persistGraphDeltaUnlocked(store as never, nodes, [edge], ["obs"], { project: "p", sourceSessionIds: ["s"] }));
     expect(prepared.result).toEqual({ newNodeCount: 2, newEdgeCount: 1 });
     for (let boundary = 1; boundary <= prepared.plan.writes.length; boundary++) {
       const kv = mockKV(); let assignments = 0;

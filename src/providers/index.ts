@@ -12,12 +12,12 @@ import { LocalQwenProvider } from "./local-qwen.js";
 import { OpenRouterProvider } from "./openrouter.js";
 import { ResilientProvider } from "./resilient.js";
 import { FallbackChainProvider } from "./fallback-chain.js";
-import { getEnvVar } from "../config.js";
+import { getEnvVar, getProviderKey } from "../config.js";
 
 export { createEmbeddingProvider, createImageEmbeddingProvider } from "./embedding/index.js";
 
 function requireEnvVar(key: string): string {
-  const value = getEnvVar(key);
+  const value = getProviderKey(key);
   if (!value) {
     throw new Error(
       `Missing required environment variable: ${key}. Set it in ~/.agentmemory/.env or as an environment variable.`,
@@ -101,7 +101,7 @@ function createBaseProvider(config: ProviderConfig, shutdownSignal?: AbortSignal
       );
     case "gemini": {
       const geminiKey =
-        getEnvVar("GEMINI_API_KEY") || getEnvVar("GOOGLE_API_KEY");
+        getProviderKey("GEMINI_API_KEY") || getProviderKey("GOOGLE_API_KEY");
       if (!geminiKey) {
         throw new Error(
           "GEMINI_API_KEY (or GOOGLE_API_KEY) is required for the gemini provider",
@@ -122,7 +122,7 @@ function createBaseProvider(config: ProviderConfig, shutdownSignal?: AbortSignal
         "https://openrouter.ai/api/v1/chat/completions",
       );
     case "openai": {
-      const openaiKey = getEnvVar("OPENAI_API_KEY");
+      const openaiKey = getProviderKey("OPENAI_API_KEY");
       if (!openaiKey) {
         throw new Error(
           "OPENAI_API_KEY is required for the openai provider",

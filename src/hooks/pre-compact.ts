@@ -1,6 +1,21 @@
 #!/usr/bin/env node
+import { preCompactBudget } from "./_capture-filter.js";
+import { hookAuthHeaders, reportBlockedTransport, resolveHookEndpoint } from "./_endpoint.js";
 import { resolveProject, hookCwd } from "./_project.js";
-import { REST_URL, authHeaders, isSdkChildContext } from "./_runtime.js";
+
+function isSdkChildContext(payload: unknown): boolean {
+  if (process.env["AGENTMEMORY_SDK_CHILD"] === "1") return true;
+  if (!payload || typeof payload !== "object") return false;
+  return (payload as { entrypoint?: unknown }).entrypoint === "sdk-ts";
+}
+
+const INJECT_CONTEXT = process.env["AGENTMEMORY_INJECT_CONTEXT"] === "true";
+const ENDPOINT = resolveHookEndpoint();
+const REST_URL = ENDPOINT.url;
+
+function authHeaders(): Record<string, string> {
+  return hookAuthHeaders(ENDPOINT);
+}
 
 async function main() {
   let input = "";
@@ -17,6 +32,7 @@ async function main() {
 
   if (!data || typeof data !== "object") return;
   if (isSdkChildContext(data)) return;
+  if (reportBlockedTransport(ENDPOINT)) return;
 
   const sessionId = ((data.session_id || data.sessionId || data.conversation_id) as string) || "unknown";
   const project = resolveProject(hookCwd(data));
@@ -25,6 +41,7 @@ async function main() {
     try {
       await fetch(`${REST_URL}/agentmemory/claude-bridge/sync`, {
         method: "POST",
+        redirect: "error",
         headers: authHeaders(),
         body: JSON.stringify({}),
         signal: AbortSignal.timeout(5000),
@@ -34,11 +51,16 @@ async function main() {
     }
   }
 
+  if (!INJECT_CONTEXT) return;
+  const budget = preCompactBudget();
+  if (budget === 0) return;
+
   try {
     const res = await fetch(`${REST_URL}/agentmemory/context`, {
       method: "POST",
+      redirect: "error",
       headers: authHeaders(),
-      body: JSON.stringify({ sessionId, project, budget: 1500 }),
+      body: JSON.stringify({ sessionId, project, budget }),
       signal: AbortSignal.timeout(5000),
     });
 

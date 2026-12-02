@@ -3,7 +3,7 @@ import type { Memory, MemoryRelation } from "../types.js";
 import { KV, generateId } from "../state/schema.js";
 import { memoryTitleFromContent } from "./remember.js";
 import { registerObservationWriter } from "../state/observation-write.js";
-import { StateKV } from "../state/kv.js";
+import { StateKV, collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { safeAudit } from "./audit.js";
 import { recordAccessBatch } from "./access-tracker.js";
@@ -11,10 +11,11 @@ import { logger } from "../logger.js";
 import {
   flushIndexSave,
   getSearchIndex,
+  getVectorIndex,
   vectorIndexAddGuarded,
   vectorIndexRemove,
 } from "./search.js";
-import { currentMemoryHeads, memoryToObservation } from "../state/memory-utils.js";
+import { currentMemoryHeads, memoryToObservation, observationEmbedText, writeSuccessor } from "../state/memory-utils.js";
 import { readArchiveVisibility } from "./archive.js";
 
 function computeConfidence(
@@ -54,6 +55,8 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
       type: MemoryRelation["type"];
       confidence?: number;
     }) => {
+      // Shares the lock with remember/evolve: relate rewrites whole memory
+      // records, so any other writer of the same memory must be excluded.
       return withKeyedLock("mem:remember", async () => {
         const source = await kv.get<Memory>(KV.memories, data.sourceId);
         const target = await kv.get<Memory>(KV.memories, data.targetId);
@@ -148,7 +151,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
         return { success: false, error: "memory not found", code: "not_found" };
       }
 
-      if (!currentMemoryHeads(await kv.list<Memory>(KV.memories)).some(memory => memory.id === existing.id)) return { success: false, error: "memory is not the latest version; edit the latest version instead", code: "not_latest" };
+      if (!currentMemoryHeads(await collectAll<Memory>(kv, KV.memories)).some(memory => memory.id === existing.id)) return { success: false, error: "memory is not the latest version; edit the latest version instead", code: "not_latest" };
       const newType = (data.newType ?? existing.type) as Memory["type"];
       if (data.newContent === existing.content && newType === existing.type && (!data.newTitle || data.newTitle === existing.title)) return { success: false, error: "nothing changed", code: "unchanged" };
       const now = new Date().toISOString();
@@ -166,8 +169,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
         isLatest: true,
       };
 
-      await kv.set(KV.memories, evolved.id, evolved);
-      await kv.set(KV.memories, existing.id, { ...existing, isLatest: false });
+      await writeSuccessor(kv, evolved, existing, now);
       await safeAudit(kv, "evolve", "mem::evolve", [existing.id], {
         operation: "evolve",
         action: "mark_non_latest",
@@ -176,7 +178,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
 
       getSearchIndex().remove(existing.id);
       vectorIndexRemove(existing.id);
-      getSearchIndex().add(memoryToObservation(evolved));
+      getSearchIndex().add(memoryToObservation(evolved), "memory");
       await safeAudit(kv, "evolve", "mem::evolve", [evolved.id], {
         operation: "evolve",
         oldId: existing.id,
@@ -208,11 +210,13 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
       });
       if (!result.memory) return result;
       const memory = result.memory;
-      await vectorIndexAddGuarded(memory.id, memory.sessionIds?.[0] ?? "memory", `${memory.title} ${memory.content}`,
-        { kind: "memory", logId: memory.id }, write => withKeyedLock("mem:remember", async () => {
+      await vectorIndexAddGuarded(memory.id, memory.sessionIds?.[0] ?? "memory", observationEmbedText({ title: memory.title, narrative: memory.content, concepts: memory.concepts }),
+        { kind: "memory", logId: memory.id }, (embedding, isCurrent) => withKeyedLock("mem:remember", async () => {
           const current = await kv.get<Memory>(KV.memories, memory.id);
           if (!current || current.isLatest === false || current.content !== memory.content || current.title !== memory.title || current.project !== memory.project) return false;
-          write();
+          const vector = getVectorIndex();
+          if (!isCurrent() || !vector || current.agentId !== memory.agentId) return false;
+          vector.add(memory.id, memory.sessionIds?.[0] ?? "memory", embedding);
           return true;
         }));
       await flushIndexSave();
@@ -234,8 +238,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
         ? Math.max(0, Math.min(1, rawMinConf))
         : 0;
 
-      const allRelations = await kv
-        .list<MemoryRelation>(KV.relations)
+      const allRelations = await collectAll<MemoryRelation>(kv, KV.relations)
         .catch(() => []);
 
       const visited = new Set<string>();

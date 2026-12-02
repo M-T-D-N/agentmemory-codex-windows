@@ -78,6 +78,41 @@ and a matched cold code/config/data recovery set before application. Rollback is
 that complete recovery set, not an ad hoc cursor edit. Never edit the DB directly.
 This source qualification performs none of those operating steps.
 
+## Exact-ID read-only source inspection
+
+The authenticated `POST /agentmemory/session/start` action `inspect-source` may
+omit `sourcePath` and supply only exact `project`, `sessionId` and optional
+`limit` (1–200). This mode resolves the exact metadata-only index row internally,
+requires the canonical managed owner/project/cwd, and rechecks both the index
+binding and canonical session after the existing full inventory comparison.
+Unknown/foreign index rows, path rebinding, changed canonical state and changed
+native source identity fail closed. Errors do not return private paths.
+
+Unlike `locate-source`, inspection reads/decompresses the source and compares
+canonical observations. It requires authorization for that actual data access;
+it is not a metadata-only substitute. The response omits source paths, cwd,
+source holds/details and unmatched-row payloads, and returns counts, reader
+bounds and comparison digests. A `ready` inspection is not initialization or a
+claim that every native message is already stored: review the insert/adopt,
+unmatched and hold counts. The limit controls returned detail, not read cost.
+The unchanged explicit logical-path mode remains available for authorized local
+review. Logical paths end in `.jsonl`; the reader falls back to `.jsonl.zst`.
+
+Inspection supplies no mutating `expectedVersion` token and accepts no
+initialization/control flags. `initialize-source`/`capture-source` retain their
+existing separate contract. An approved mutation still needs the complete
+initialization preview, exact logical source and current expectedVersion/reason;
+it is not enabled by an ID-only inspection. A changed source/session/preview
+must remain blocked. Physical identity changes after compression, and logical
+cursor-tail retention is conditional on the existing complete correspondence
+checks; missing messages may require a reviewed replay from zero. Do not promise
+an identical old cursor or preservation of a real 212-observation baseline from
+metadata or synthetic tests alone.
+
+This change uses synthetic fixtures, including 212 synthetic observations. It
+has not inspected/decompressed the operating source, reconciled its observations
+or changed the existing `locate-source` result's `contentIdentityVerified:false`.
+
 ## Historical privacy compatibility
 
 A complete native inventory may prove that a canonical source-linked capture

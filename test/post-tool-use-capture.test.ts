@@ -1,3 +1,4 @@
+import { listenForFetch } from "./helpers/http-port.js";
 import { describe, it, expect, afterEach } from "vitest";
 import { spawn } from "node:child_process";
 import { createServer, type Server } from "node:http";
@@ -65,13 +66,9 @@ describe("post-tool-use hook — capture filter", () => {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end("{}");
     });
-    await new Promise<void>((resolve) => {
-      server.listen(0, "127.0.0.1", () => {
-        const addr = server.address();
-        if (addr && typeof addr === "object") port = addr.port;
-        resolve();
-      });
-    });
+    await listenForFetch(server);
+    const addr = server.address();
+    if (addr && typeof addr === "object") port = addr.port;
   }
 
   it("does not observe memory_* MCP tools", async () => {

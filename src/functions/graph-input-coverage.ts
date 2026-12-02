@@ -1,6 +1,6 @@
 import type { CompressedObservation, GraphObservationResult } from "../types.js";
 import { buildGraphExtractionPrompt, GRAPH_EXTRACTION_SYSTEM, toGraphExtractionObservation } from "../prompts/graph-extraction.js";
-import { graphObservationDigest } from "./graph-observation-result.js";
+import { graphObservationDigest, graphSourceKeyDigest } from "./graph-observation-result.js";
 
 export function graphSourceText(observation: CompressedObservation): string {
   return JSON.stringify(toGraphExtractionObservation(observation));
@@ -16,7 +16,7 @@ export function boundedGraphInput(observations: CompressedObservation[], budget:
   const text = graphSourceText(first);
   const prior = results?.get(first.id);
   const start = prior?.coverage && prior.importedGraphVerified !== false && prior.graphEpoch === epoch
-    && prior.inputDigest === graphObservationDigest(first) && prior.coverage.totalLength === text.length
+    && prior.sourceKeyDigest === graphSourceKeyDigest(first) && prior.inputDigest === graphObservationDigest(first) && prior.coverage.totalLength === text.length
     ? prior.coverage.nextOffset : 0;
   if (start >= text.length || /[\uDC00-\uDFFF]/.test(text[start]!)) throw Error("Invalid graph input coverage offset");
   const promptAt = (end: number) => buildGraphExtractionPrompt([{

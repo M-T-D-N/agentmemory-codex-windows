@@ -12,6 +12,18 @@ describe("VectorIndex", () => {
     expect(index.size).toBe(0);
   });
 
+  it("applies visibility and the authoritative layer before filling the result limit", () => {
+    const q = new Float32Array([1, 0]);
+    index.add("archived", "s", q);
+    index.add("mem_wrong_layer", "s", q);
+    index.add("old-id", "s", new Float32Array([0.5, 0.5]));
+    const visible = (id: string) => id !== "archived";
+    expect(index.search(q, 1, "memory", id => id === "mem_wrong_layer" ? "observation" : "memory", visible)
+      .map(row => row.obsId)).toEqual(["old-id"]);
+    expect(index.search(q, 1, visible).map(row => row.obsId)).toEqual(["mem_wrong_layer"]);
+    expect(index.search(q, 0, visible)).toEqual([]);
+  });
+
   it("adds and retrieves vectors", () => {
     index.add("obs_1", "ses_1", new Float32Array([0.1, 0.2, 0.3]));
     expect(index.size).toBe(1);

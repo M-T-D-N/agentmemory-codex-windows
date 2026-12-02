@@ -1,21 +1,69 @@
+import { parseExportOptions } from "../functions/export-options.js";
 import { NativeSourceLifecycle, type WorkerShutdownStatus } from "../shutdown.js";
-import { attachCodexCaptureBatch, readCodexSourceStatus, type NativeCaptureReport } from "../functions/codex-source-status.js";
+import {
+  attachCodexCaptureBatch,
+  readCodexSourceStatus,
+  type NativeCaptureReport,
+} from "../functions/codex-source-status.js";
 import { currentMemoryHeads } from "../state/memory-utils.js";
 import { randomBytes } from "node:crypto";
+import { LEGACY_NATIVE_SESSION_HOLD, LEGACY_NATIVE_SESSION_MESSAGE } from "../functions/legacy-native-hold.js";
+import { InvocationError, TriggerAction, type IIIClient } from "iii-sdk";
 import { DEDUP_WINDOW_MS, getDedupSkippedCount } from "../functions/dedup.js";
-import { AUDIT_MIGRATION_STATE_KEY } from "../functions/audit.js";
-import type { ResilientProvider } from "../providers/resilient.js";
+import { type HttpRequest, type HttpRequest as ApiRequest } from "@iii-dev/helpers/http";
+import {
+  type Session,
+  type CompressedObservation,
+  type HookPayload,
+  type CommitLink,
+  type SessionSummary,
+  type HealthSnapshot,
+  type AuditQueryResult,
+  type AuditMigrationState,
+  type Lesson,
+} from "../types.js";
+import { AUDIT_MIGRATION_STATE_KEY, recordAudit, safeAudit } from "../functions/audit.js";
+import { type ResilientProvider } from "../providers/resilient.js";
+import { withKeyedLock } from "../state/keyed-mutex.js";
+import { KV } from "../state/schema.js";
+import { isSearchLayer, type SearchLayer } from "../state/search-layer.js";
+import {
+  checkPayloadFrameSize,
+  oversizedPayloadError,
+  payloadByteLength,
+  SAFE_PAYLOAD_BYTES,
+} from "../state/frame-guard.js";
+import { insightHttpResponse } from "../state/insight-response.js";
+import { StateKV, collectAll } from "../state/kv.js";
+import { pinGraphState } from "../state/graph-generation.js";
 import { addSessionToProjectIndex } from "../state/session-index.js";
 import { isValidEventId } from "../capture/event-id.js";
 import { getCaptureController, type CaptureResult } from "../functions/capture.js";
-import { withoutObservationSource } from "../functions/observation-source.js";
 import { describeGraphNode } from "../functions/graph-node.js";
-import { COMPACT_SCOPES, type GraphCompactScope } from "../functions/graph.js";
+import { type GraphCompactScope } from "../functions/graph.js";
 import { getGraphCompactBootStatus } from "../functions/graph-compact-boot.js";
 import { LESSON_SOURCE_IDS_MAX, normalizeLessonSourceIds } from "../functions/lessons.js";
-export { setHttpOriginPorts as setRestOriginPorts, checkBearerAuth as checkAuth } from "../http.js";
-import { CONSOLIDATION_COUNTS_REUSE_MS, CONSOLIDATION_LAST_RUN_KEY, PROCEDURAL_MIN_SESSIONS_PER_PATTERN, describeConsolidation, type ConsolidationRunRecord, type ConsolidationStatus } from "../functions/consolidation-status.js";
-import { UNINDEXED_SCAN_REUSE_MS, evaluateStatus, prefersHtml, renderStatusHtml, singleFlight, type GraphStatsInput, type StatusReport } from "../functions/status.js";
+import {
+  CONSOLIDATION_COUNTS_REUSE_MS,
+  CONSOLIDATION_LAST_RUN_KEY,
+  PROCEDURAL_MIN_SESSIONS_PER_PATTERN,
+  describeConsolidation,
+  type ConsolidationRunRecord,
+  type ConsolidationStatus,
+  patternFrequency,
+} from "../functions/consolidation-status.js";
+import { getLatestHealth } from "../health/monitor.js";
+import { type MetricsStore } from "../eval/metrics-store.js";
+import { III_PINNED_VERSION, VERSION } from "../version.js";
+import {
+  UNINDEXED_SCAN_REUSE_MS,
+  evaluateStatus,
+  prefersHtml,
+  renderStatusHtml,
+  singleFlight,
+  type GraphStatsInput,
+  type StatusReport,
+} from "../functions/status.js";
 import {
   findUnindexedObservations,
   getKeywordRebuildEpoch,
@@ -24,10 +72,14 @@ import {
   getEmbeddingProvider,
   getPendingVectorBackfillCount,
   getVectorBackfillState,
+  getVectorBackfillReason,
   getSearchIndex,
   getVectorIndex,
   isBm25RebuildIncomplete,
+  getKeywordRetryStatus,
   rankMemoryIds,
+  indexRecords,
+  flushIndexSave,
 } from "../functions/search.js";
 import {
   LIST_PAGE_MAX,
@@ -36,33 +88,24 @@ import {
   pageAfterCursor,
   pageByOffset,
   parseListQuery,
+  parseTimeBounds,
+  inTimeRange,
   sortByKeyDesc,
 } from "../state/list-query.js";
-import { InvocationError, TriggerAction, type IIIClient } from "iii-sdk";
-import type { HttpRequest, HttpRequest as ApiRequest } from "@iii-dev/helpers/http";
-import type { Session, CompressedObservation, HookPayload, CommitLink, SessionSummary, HealthSnapshot, AuditQueryResult, AuditMigrationState } from "../types.js";
-import { withKeyedLock } from "../state/keyed-mutex.js";
 import {
-  completeExistingSession,
   prepareSessionStart,
   sessionLifecycleLockKey,
 } from "../functions/session-lifecycle.js";
-import type { ContextReader } from "../functions/context.js";
+import { type ContextReader, type ContextRequest, type ContextResult } from "../functions/context.js";
 import { readVisibleSessionSummary } from "../functions/summary-visibility.js";
 import { resolveReadAgentId } from "../functions/read-agent-scope.js";
-import { selectSessionPage } from "../functions/session-query.js";
+import { isSessionCursor, pageSessions, selectSessionPage } from "../functions/session-query.js";
+import { openArchiveRead } from "../functions/archive-keyed-read.js";
 import { readArchiveVisibility } from "../functions/archive.js";
 import { legacyMeshArchiveError } from "../functions/archive-transfer.js";
 import { registerObservationWriter } from "../state/observation-write.js";
 import { archiveOperationError, parseArchiveToolInput } from "../functions/archive-tools.js";
-import { safeAudit } from "../functions/audit.js";
-import type { ObservationSourceInput } from "../functions/provenance.js";
-import { KV, STREAM } from "../state/schema.js";
-import { checkPayloadFrameSize } from "../state/frame-guard.js";
-import { StateKV } from "../state/kv.js";
-import { getLatestHealth } from "../health/monitor.js";
-import type { MetricsStore } from "../eval/metrics-store.js";
-import { III_PINNED_VERSION, VERSION } from "../version.js";
+import { type ObservationSourceInput } from "../functions/provenance.js";
 import {
   setHttpOriginPorts,
   asNonEmptyString,
@@ -73,28 +116,41 @@ import { isSlotsEnabled, isReflectEnabled } from "../functions/slots.js";
 import { renderViewerDocument } from "../viewer/document.js";
 import { getBoundViewerPort, getViewerSkipped } from "../viewer/server.js";
 import { MAX_FILES_UPPER_BOUND } from "../functions/replay.js";
+import { getGraphIndexMigrationStatus } from "../state/graph-index-migration.js";
+import { GraphIndexError } from "../state/graph-retrieval-index.js";
+import { registerGraphIndexApi } from "./graph-index-api.js";
+import { normalizeRememberFields, rememberFieldsError } from "../mcp/remember-arguments.js";
 import { logger } from "../logger.js";
 import { isNoopProvider } from "../providers/capabilities.js";
 import { readCodexSourceIdentity } from "../functions/codex-source-identity.js";
 import { readCodexInventory } from "../replay/codex-inventory.js";
 import { readCodexThreadIndex } from "../functions/codex-source-index.js";
-import { reconcileCodexSessionAgent, type SessionAgentReconcileInput } from "../functions/session-agent-reconcile.js";
+import {
+  reconcileCodexSessionAgent,
+  type SessionAgentReconcileInput,
+} from "../functions/session-agent-reconcile.js";
 import { inspectCodexSource, type CodexSourceInspectInput } from "../functions/codex-source-inspect.js";
 import { initializeCodexSourceCapture, captureCodexSourceWindow } from "../functions/codex-source-capture.js";
-import { indexRecords, flushIndexSave } from "../functions/search.js";
 import { registerCodexSourceBacklog } from "../functions/codex-source-backlog.js";
 import {
   isCodexInternalAmbientText,
   isExcludedCodexAmbientSession,
   sanitizeCodexAmbientObservation,
 } from "../functions/observation-visibility.js";
+import { getLiveEventsStats, emitLiveEvent } from "../viewer/live-events.js";
+import { publicObservation } from "../functions/observation-source.js";
+import { getSummaryTriggerTimeoutMs } from "../functions/summary-state.js";
+import { registerCompressionApi } from "./compression.js";
 import {
+  getFinalizeIdleMs,
   isGraphExtractionEnabled,
   isConsolidationEnabled,
   isAutoCompressEnabled,
   isContextInjectionEnabled,
-  detectEmbeddingProvider,
+  describeLlmRoute,
   detectLlmProviderKind,
+  llmOptInHint,
+  embeddingOptInHint,
   getAgentId,
   isAgentScopeIsolated,
   getConsolidationIntervalMs,
@@ -102,6 +158,9 @@ import {
   getConsolidationDecayDays,
   loadConfig,
 } from "../config.js";
+import { stripPrivateData } from "../functions/privacy.js";
+import { deferSessionFinalize, finishHookSession } from "../functions/session-finalize.js";
+export { setHttpOriginPorts as setRestOriginPorts, checkBearerAuth as checkAuth } from "../http.js";
 
 function parseOptionalInt(raw: unknown): number | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
@@ -156,7 +215,7 @@ function consolidationDisabledResponse(): Response {
   });
 }
 
-function slotsDisabledResponse(): Response {
+export function slotsDisabledResponse(): Response {
   return flagDisabledResponse({
     error: "Memory slots not enabled",
     flag: "AGENTMEMORY_SLOTS",
@@ -172,6 +231,10 @@ function reflectDisabledResponse(): Response {
     enableHow: "Set AGENTMEMORY_REFLECT=true (in ~/.agentmemory/.env or the shell) and restart. Requires AGENTMEMORY_SLOTS=true.",
     docsHref: "https://github.com/rohitg00/agentmemory#memory-slots",
   });
+}
+
+function legacyNativeSessionHold(): Response {
+  return { status_code: 409, body: { success: false, code: LEGACY_NATIVE_SESSION_HOLD, error: LEGACY_NATIVE_SESSION_MESSAGE, retryable: false } };
 }
 
 
@@ -214,7 +277,7 @@ function parseGraphProvenanceTargets(
         return null;
       }
       const observationIds = source.observationIds.map(asNonEmptyString);
-      if (observationIds.some((observationId) => observationId === null)) return null;
+      if (observationIds.some((observationId) => !observationId)) return null;
       sources.push({ sessionId, observationIds: observationIds as string[] });
     }
     const expectedUpdatedAt = target.expectedUpdatedAt === undefined
@@ -364,7 +427,7 @@ function sessionFacets(
 function describeEmbeddingProvider(): string {
   const active = getEmbeddingProvider();
   if (active) return `${active.name} (${active.dimensions} dims)`;
-  return detectEmbeddingProvider() ?? "none";
+  return "none";
 }
 
 const STATUS_CHECK_TIMEOUT_MS = 5000;
@@ -423,11 +486,12 @@ export function createStatusReporter(sdk: IIIClient, kv: StateKV, deps: StatusRe
   return async function statusReport(options: { health?: HealthSnapshot | null; scanMaxAgeMs?: number; nativeSelection?: Parameters<typeof readCodexSourceStatus>[2] } = {}): Promise<StatusReport> {
     const idx = getSearchIndex();
     const keywordRebuildRunning = isKeywordRebuildInProgress();
+    const keywordRetry = getKeywordRetryStatus();
     const scan = unindexedScanFor(kv);
     const cached = scan.last && options.scanMaxAgeMs !== undefined && Date.now() - scan.last.at < options.scanMaxAgeMs
       ? scan.last.value
       : null;
-    const [health, functionMetrics, graph, unindexed, auditMigrationState, stateStore, capture, nativeCapture] = await Promise.all([
+    const [health, functionMetrics, graph, unindexed, auditMigrationState, stateStore, capture, nativeCapture, graphIndex] = await Promise.all([
       options.health !== undefined ? Promise.resolve(options.health) : valueWithin(getLatestHealth(kv), STATUS_CHECK_TIMEOUT_MS),
       deps.metricsStore ? valueWithin(deps.metricsStore.getAll(), STATUS_CHECK_TIMEOUT_MS) : Promise.resolve([]),
       valueWithin(
@@ -442,6 +506,7 @@ export function createStatusReporter(sdk: IIIClient, kv: StateKV, deps: StatusRe
       probeStateStore(kv),
       valueWithin(getCaptureController()?.status() ?? Promise.resolve(null), STATUS_CHECK_TIMEOUT_MS),
       deps.nativeCapture ? valueWithin(deps.nativeCapture(options.nativeSelection), STATUS_CHECK_TIMEOUT_MS) : Promise.resolve(undefined),
+      valueWithin(getGraphIndexMigrationStatus(kv), STATUS_CHECK_TIMEOUT_MS),
     ]);
     const observationsIndexed = [...idx.observationCountsBySession().values()].reduce((a, n) => a + n, 0);
     const documentKinds = idx.documentKindCounts();
@@ -453,12 +518,11 @@ export function createStatusReporter(sdk: IIIClient, kv: StateKV, deps: StatusRe
     return evaluateStatus({
       now: new Date(),
       version: VERSION,
-      engineVersion: III_PINNED_VERSION,
+      enginePinnedVersion: III_PINNED_VERSION,
       uptimeSeconds: Math.round(process.uptime()),
       stateBackend: kv.backend === "redis" ? "redis" : "file",
       ports: {
         rest: config.restPort ?? null,
-        streams: config.streamsPort ?? null,
         viewer: getViewerSkipped() ? null : (getBoundViewerPort() ?? null),
       },
       health: health
@@ -473,10 +537,13 @@ export function createStatusReporter(sdk: IIIClient, kv: StateKV, deps: StatusRe
           }
         : null,
       circuitBreaker: circuit,
+      llmRoute: describeLlmRoute(config.provider),
       functionMetrics: functionMetrics ?? [],
       provider: typeof deps.provider?.name === "string" ? (isNoopProvider({ name: deps.provider.name }) ? "noop" : "llm") : detectLlmProviderKind(),
       graphProvider: config.provider.provider === "local-qwen" ? "llm" : typeof deps.provider?.name === "string" ? (isNoopProvider({ name: deps.provider.name }) ? "noop" : "llm") : detectLlmProviderKind(),
+      providerHint: llmOptInHint(),
       embeddingProvider: describeEmbeddingProvider(),
+      embeddingHint: embeddingOptInHint(),
       flags: buildConfigFlags(),
       index: {
         bm25Documents: idx.size,
@@ -487,11 +554,15 @@ export function createStatusReporter(sdk: IIIClient, kv: StateKV, deps: StatusRe
         missingObservations: unindexed ? unindexed.missing.length : null,
         sessions: unindexed ? unindexed.sessions : null,
         bm25Incomplete: isBm25RebuildIncomplete(),
+        bm25FailedSessions: keywordRetry.failedSessions,
+        bm25NextRetryAt: keywordRetry.nextRetryAt,
         keywordRebuildRunning,
         pendingVectorBackfill: getPendingVectorBackfillCount(),
         vectorBackfillState: getVectorBackfillState(),
+        vectorBackfillReason: getVectorBackfillReason(),
       },
       graph,
+      graphIndex,
       graphCompaction: getGraphCompactBootStatus(),
       graphExtractionEnabled: isGraphExtractionEnabled(),
       auditLegacy: auditMigrationState
@@ -506,22 +577,26 @@ export function createStatusReporter(sdk: IIIClient, kv: StateKV, deps: StatusRe
   };
 }
 
+async function countConsolidationSummaries(kv: StateKV): Promise<number> {
+  return typeof kv.count === "function" ? kv.count(KV.summaries) : (await kv.list(KV.summaries)).length;
+}
+
 export function createConsolidationStatusReader(kv: StateKV) {
   const counts = singleFlight(async () => {
     const [summaries, memories, semantic, procedural, relations] = await Promise.all([
-      kv.list(KV.summaries).catch(() => []),
-      kv.list<import("../types.js").Memory>(KV.memories).catch(() => []),
-      kv.list(KV.semantic).catch(() => []),
-      kv.list(KV.procedural).catch(() => []),
-      kv.list(KV.relations).catch(() => []),
+      countConsolidationSummaries(kv).catch(() => 0),
+      collectAll<import("../types.js").Memory>(kv, KV.memories).catch(() => []),
+      collectAll(kv, KV.semantic).catch(() => []),
+      collectAll(kv, KV.procedural).catch(() => []),
+      collectAll(kv, KV.relations).catch(() => []),
     ]);
     return {
-      summaries: summaries.length,
+      summaries,
       recurringPatterns: memories.filter(
         (m) =>
           m.isLatest &&
           m.type === "pattern" &&
-          (m.sessionIds?.length ?? 0) >= PROCEDURAL_MIN_SESSIONS_PER_PATTERN,
+          patternFrequency(m) >= PROCEDURAL_MIN_SESSIONS_PER_PATTERN,
       ).length,
       semanticFacts: semantic.length,
       procedures: procedural.length,
@@ -557,7 +632,84 @@ function statusViewerUrl(req: HttpRequest, viewerPort: number | null): string {
   return "/agentmemory/viewer#health";
 }
 
-export function registerApiTriggers(
+const RECORD_PAGE_BYTES = SAFE_PAYLOAD_BYTES - 1024 * 1024;
+
+async function listRecordPage<T extends { id: string }>(
+  kv: StateKV,
+  scope: string,
+  params: HttpRequest["query_params"],
+): Promise<{ items: T[]; nextCursor?: string }> {
+  const query = parseListQuery(params);
+  const limit = query.limit ?? LIST_PAGE_MAX;
+  let items: T[];
+  let more: boolean;
+  let storageCursor: string | undefined;
+  if (typeof kv.listPage === "function") {
+    const page = await kv.listPage<T>(scope, { limit, cursor: query.cursor });
+    items = page.items;
+    more = page.nextCursor !== undefined;
+    storageCursor = page.nextCursor;
+  } else {
+    const sorted = sortByKeyDesc(await collectAll<T>(kv, scope), (item) => item.id, (item) => item.id);
+    const page = pageAfterCursor(sorted, (item) => item.id, (item) => item.id, query.cursor, limit);
+    items = page.page;
+    more = page.nextCursor !== null;
+  }
+  let bytes = 0;
+  let kept = 0;
+  while (kept < items.length) {
+    const size = payloadByteLength(items[kept]) + 1;
+    if (kept > 0 && bytes + size > RECORD_PAGE_BYTES) break;
+    bytes += size;
+    kept++;
+  }
+  if (kept < items.length) {
+    items = items.slice(0, kept);
+    more = true;
+    storageCursor = undefined;
+  }
+  const last = items[items.length - 1];
+  const nextCursor = storageCursor ?? (more && last ? encodeCursor({ key: last.id, id: last.id }) : undefined);
+  return { items, ...(nextCursor ? { nextCursor } : {}) };
+}
+
+async function visibleRecordPage<T extends { id: string }>(
+  kv: StateKV, kind: "semantic" | "procedural", params: HttpRequest["query_params"],
+) {
+  const page = await listRecordPage<T>(kv, KV[kind], params);
+  const hidden = openArchiveRead(kv, kv);
+  const visible: T[] = [];
+  for (let offset = 0; offset < page.items.length; offset += 8) {
+    const batch = page.items.slice(offset, offset + 8);
+    const excluded = await Promise.all(batch.map(row => hidden({ kind, id: row.id })));
+    visible.push(...batch.filter((_, index) => !excluded[index]));
+  }
+  return { items: visible, nextCursor: page.nextCursor };
+}
+
+type ApiProviderStatus = { name?: string; circuitState?: unknown };
+type NativeApiOptions = [
+  readContext: ContextReader, secret?: string, metricsStore?: MetricsStore, provider?: ApiProviderStatus,
+  onNativeCaptured?: () => void, nativeSourceStatus?: (page?: { limit?: number; offset?: number }) => unknown,
+  nativeSourceLifecycle?: NativeSourceLifecycle, shutdownStatus?: () => WorkerShutdownStatus | undefined,
+  onNativePromptPending?: (request: { sessionId: string; project: string; promptTurnId: string; promptTextDigest?: string }) => boolean,
+];
+type StandardApiOptions = [secret?: string, metricsStore?: MetricsStore, provider?: ApiProviderStatus];
+
+function hasLocalContext(options: NativeApiOptions | StandardApiOptions): options is NativeApiOptions {
+  return typeof options[0] === "function";
+}
+
+export function registerApiTriggers(sdk: IIIClient, kv: StateKV, ...options: NativeApiOptions | StandardApiOptions): void {
+  if (hasLocalContext(options)) {
+    registerApiRoutes(sdk, kv, ...options);
+    return;
+  }
+  const readContext: ContextReader = payload => sdk.trigger<ContextRequest, ContextResult>({ function_id: "mem::context", payload });
+  registerApiRoutes(sdk, kv, readContext, ...options);
+}
+
+function registerApiRoutes(
   sdk: IIIClient,
   kv: StateKV,
   readContext: ContextReader,
@@ -570,6 +722,10 @@ export function registerApiTriggers(
   shutdownStatus?: () => WorkerShutdownStatus | undefined,
   onNativePromptPending?: (request: { sessionId: string; project: string; promptTurnId: string; promptTextDigest?: string }) => boolean,
 ): void {
+  registerGraphIndexApi(sdk, secret, checkAuth);
+  sdk.registerTrigger({ type: "http", function_id: "api::graph-index-status", config: { api_path: "/agentmemory/graph/index", http_method: "GET" } });
+  sdk.registerTrigger({ type: "http", function_id: "api::graph-index-migrate", config: { api_path: "/agentmemory/graph/index/migrate", http_method: "POST" } });
+  sdk.registerTrigger({ type: "http", function_id: "api::graph-index-resume", config: { api_path: "/agentmemory/graph/index/resume", http_method: "POST" } });
   sdk.registerFunction(
     "middleware::api-auth",
     async (input: { request?: ApiRequest }) => {
@@ -580,20 +736,17 @@ export function registerApiTriggers(
     },
   );
 
-  // Shared instance metadata for livez and health so the two never
-  // drift. streamsPort lets the viewer resolve its stream WebSocket
-  // target from the server instead of port arithmetic, which broke
-  // whenever the viewer bound a fallback port. Config is boot-static,
-  // so read it once instead of rebuilding the merged env per request.
+  // Config is boot-static, so read it once rather than rebuilding the merged env per request.
   const bootConfig = loadConfig();
-  const bootStreamsPort = bootConfig.streamsPort;
   setHttpOriginPorts(() => [bootConfig.restPort, bootConfig.viewerPort, getBoundViewerPort()]);
-  const instanceInfo = () => ({
+  const instanceMetadata = () => ({
     service: "agentmemory",
     viewerPort: getBoundViewerPort(),
     viewerSkipped: getViewerSkipped(),
-    streamsPort: bootStreamsPort,
     ...(nativeSourceStatus ? { nativeCapture: nativeSourceStatus() } : {}),
+  });
+  const instanceInfo = () => ({
+    ...instanceMetadata(),
     ...(shutdownStatus?.() ? { shutdown: shutdownStatus() } : {}),
   });
 
@@ -634,7 +787,9 @@ export function registerApiTriggers(
         body: {
           version: VERSION,
           provider: providerKind,
+          providerHint: llmOptInHint(),
           embeddingProvider,
+          embeddingHint: embeddingOptInHint(),
           flags,
         },
       };
@@ -658,8 +813,9 @@ export function registerApiTriggers(
         provider && "circuitState" in provider ? provider.circuitState : null;
 
       const shutdown = shutdownStatus?.();
-      const status = shutdown && shutdown.state !== "running" ? (shutdown.state === "failed" ? "shutdown_failed" : "stopping") : health?.status || "healthy";
-      const statusCode = ["critical", "stopping", "shutdown_failed"].includes(status) ? 503 : 200;
+      const status = shutdownStatus !== undefined && shutdown === undefined ? "starting"
+        : shutdown && shutdown.state !== "running" ? (shutdown.state === "failed" ? "shutdown_failed" : "stopping") : health?.status || "healthy";
+      const statusCode = ["starting", "critical", "stopping", "shutdown_failed"].includes(status) ? 503 : 200;
 
       return {
         status_code: statusCode,
@@ -669,7 +825,8 @@ export function registerApiTriggers(
           health: health || null,
           functionMetrics,
           circuitBreaker,
-          ...instanceInfo(),
+          ...instanceMetadata(),
+          ...(shutdown ? { shutdown } : {}),
         },
       };
     },
@@ -680,6 +837,42 @@ export function registerApiTriggers(
     config: {
       api_path: "/agentmemory/health",
       http_method: "GET",
+      middleware_function_ids: ["middleware::api-auth"],
+    },
+  });
+
+  sdk.registerFunction("api::metrics-reset",
+    async (req: HttpRequest<{ functionId?: unknown }>): Promise<Response> => {
+      const authErr = checkAuth(req, secret);
+      if (authErr) return authErr;
+      const raw = req.body?.functionId;
+      const functionId = raw === undefined ? undefined : asNonEmptyString(raw);
+      if (functionId === null || (functionId && functionId.length > 256)) {
+        return { status_code: 400, body: { error: "functionId must be a non-empty string" } };
+      }
+      if (!metricsStore) return { status_code: 503, body: { error: "metrics unavailable" } };
+      let outcome: { reset: string[]; failed: string[] };
+      try {
+        outcome = await metricsStore.reset(functionId);
+      } catch {
+        return { status_code: 503, body: { error: "metrics could not be listed; nothing was reset" } };
+      }
+      const { reset, failed } = outcome;
+      if (reset.length > 0 || failed.length > 0) {
+        await recordAudit(kv, "metrics_reset", "api::metrics-reset", reset, { scope: functionId ? "function" : "all", failed });
+      }
+      if (failed.length > 0) {
+        return { status_code: 503, body: { success: false, error: "some metrics could not be reset", reset, failed } };
+      }
+      return { status_code: 200, body: { success: true, reset } };
+    },
+  );
+  sdk.registerTrigger({
+    type: "http",
+    function_id: "api::metrics-reset",
+    config: {
+      api_path: "/agentmemory/metrics/reset",
+      http_method: "POST",
       middleware_function_ids: ["middleware::api-auth"],
     },
   });
@@ -720,7 +913,7 @@ export function registerApiTriggers(
           body: renderStatusHtml(report, nonce, { viewerUrl: statusViewerUrl(req, report.service.ports.viewer) }),
         };
       }
-      return { status_code: 200, headers: { "Cache-Control": "no-store" }, body: report };
+      return { status_code: 200, headers: { "Cache-Control": "no-store" }, body: { ...report, liveEvents: getLiveEventsStats() } };
     },
   );
   sdk.registerTrigger({
@@ -730,8 +923,17 @@ export function registerApiTriggers(
   });
 
   sdk.registerFunction("api::observe",
-    async (req: HttpRequest<HookPayload>): Promise<Response> => {
-      const body = (req.body ?? {}) as unknown as Record<string, unknown>;
+    async (req: HttpRequest<Record<string, unknown>>): Promise<Response> => {
+      const wire = req.body ?? {};
+      const addressed = Object.hasOwn(wire, "expectedStoreId");
+      if (addressed && (typeof wire.expectedStoreId !== "string" || !/^[0-9a-f]{64}$/.test(wire.expectedStoreId) ||
+          !wire.capture || typeof wire.capture !== "object" || Array.isArray(wire.capture) ||
+          Object.keys(wire).some(key => key !== "expectedStoreId" && key !== "capture"))) {
+        return { status_code: 400, body: { status: "rejected", error: "Invalid store-addressed capture" } };
+      }
+      // Older receivers require these fields at the top level. They reject the
+      // envelope before writing instead of silently ignoring a store condition.
+      const body = addressed ? wire.capture as Record<string, unknown> : wire;
       const hookType = asNonEmptyString(body.hookType);
       const sessionId = asNonEmptyString(body.sessionId);
       const project = asNonEmptyString(body.project);
@@ -741,13 +943,14 @@ export function registerApiTriggers(
         return {
           status_code: 400,
           body: {
+            status: "rejected",
             error:
               "hookType, sessionId, project, cwd, and timestamp are required strings",
           },
         };
       }
       const eventId = body.eventId;
-      if (eventId !== undefined && !isValidEventId(eventId)) {
+      if ((addressed || eventId !== undefined) && !isValidEventId(eventId)) {
         return {
           status_code: 400,
           body: {
@@ -764,10 +967,20 @@ export function registerApiTriggers(
         timestamp,
         data: body.data,
       };
-      const result = await sdk.trigger<unknown, CaptureResult>({
-        function_id: "mem::capture",
-        payload: { payload, eventId },
-      });
+      let result: CaptureResult;
+      try {
+        result = await sdk.trigger<unknown, CaptureResult>({
+          function_id: "mem::capture",
+          payload: addressed ? { expectedStoreId: wire.expectedStoreId, capture: { payload, eventId } } : { payload, eventId },
+        });
+      } catch (error) {
+        if (!addressed) throw error;
+        return {
+          status_code: 503,
+          body: { status: "rejected", eventId, retryable: true, error: "Store-addressed capture outcome is unconfirmed" },
+        };
+      }
+      if (result.status === "rejected" && result.code === LEGACY_NATIVE_SESSION_HOLD) return legacyNativeSessionHold();
       return {
         status_code: captureStatusCode(result),
         body: captureResponseBody(result, getCaptureController()?.durability() ?? null),
@@ -918,6 +1131,7 @@ export function registerApiTriggers(
         cwd?: string;
         format?: string;
         token_budget?: number;
+        targetLayer?: SearchLayer;
         agentId?: string;
         trackAccess?: boolean;
       }>,
@@ -931,6 +1145,9 @@ export function registerApiTriggers(
       }
       if (body.searchMode !== undefined && body.searchMode !== "keyword" && body.searchMode !== "hybrid") {
         return { status_code: 400, body: { error: "searchMode must be keyword or hybrid" } };
+      }
+      if (body.targetLayer !== undefined && !isSearchLayer(body.targetLayer)) {
+        return { status_code: 400, body: { error: "targetLayer must be one of: all, memory, observation" } };
       }
       const queryAgentId =
         typeof (req as { query_params?: Record<string, string> })
@@ -954,8 +1171,10 @@ export function registerApiTriggers(
       ) {
         return { status_code: 400, body: { error: "limit must be a positive integer" } };
       }
-      if (body.cwd !== undefined && typeof body.cwd !== "string") {
-        return { status_code: 400, body: { error: "cwd must be a string" } };
+      for (const field of ["project", "cwd", "agentId"] as const) {
+        if (body[field] !== undefined && typeof body[field] !== "string") {
+          return { status_code: 400, body: { error: `${field} must be a string` } };
+        }
       }
       if (
         body.format !== undefined &&
@@ -1002,6 +1221,8 @@ export function registerApiTriggers(
         token_budget: body.token_budget as number | undefined,
         agentId: bodyAgentId ?? queryAgentId,
         trackAccess: body.trackAccess as boolean | undefined,
+        callerAgentId: typeof body.callerAgentId === "string" ? body.callerAgentId : undefined,
+        targetLayer: body.targetLayer ?? "all",
       };
       const result = await sdk.trigger({ function_id: "mem::search", payload: payload });
       return { status_code: 200, body: result };
@@ -1014,6 +1235,24 @@ export function registerApiTriggers(
       api_path: "/agentmemory/search",
       http_method: "POST",
       middleware_function_ids: ["middleware::api-auth"],
+    },
+  });
+
+  registerCompressionApi(sdk, secret);
+  sdk.registerTrigger({
+    type: "http",
+    function_id: "api::compression-status",
+    config: {
+      http_method: "GET",
+      api_path: "/agentmemory/compression",
+    },
+  });
+  sdk.registerTrigger({
+    type: "http",
+    function_id: "api::compression-retry",
+    config: {
+      http_method: "POST",
+      api_path: "/agentmemory/compression/retry",
     },
   });
 
@@ -1143,7 +1382,7 @@ export function registerApiTriggers(
   const managedNativeSource = () => ({ sourceRoot: process.env["AGENTMEMORY_CODEX_SOURCE_ROOT"] ?? "", agentId: getAgentId() ?? "", signal: nativeSourceLifecycle.signal });
   sdk.registerFunction("mem::codex-source-initialize", (input: Parameters<typeof initializeCodexSourceCapture>[1]) => nativeSourceLifecycle.run(async () => {
     const result = await initializeCodexSourceCapture(kv, input, managedNativeSource());
-    if (!result.dryRun) nativeIndexReady.delete(input.sessionId);
+    if (!result.dryRun && input.metadataOnly !== true) nativeIndexReady.delete(input.sessionId);
     return result;
   }));
   sdk.registerFunction("mem::codex-source-capture", (input: { sessionId: string; project: string; promptTurnId?: string; promptTextDigest?: string }) => nativeSourceLifecycle.run(async () => {
@@ -1154,10 +1393,8 @@ export function registerApiTriggers(
       publish: async (rows, eventRows) => {
         await indexRecords(rows, []); await flushIndexSave({ requireSuccess: true });
         for (const observation of eventRows) {
-          await sdk.trigger({
-            function_id: "stream::set", payload: { stream_name: STREAM.name, group_id: STREAM.viewerGroup, item_id: observation.id,
-              data: { type: "compressed", observation, sessionId: observation.sessionId } },
-          });
+          emitLiveEvent({ id: "compressed-" + observation.id, type: "compressed_observation",
+            data: { type: "compressed", observation: publicObservation(observation), sessionId: observation.sessionId } });
         }
       },
     });
@@ -1181,7 +1418,7 @@ export function registerApiTriggers(
     ): Promise<Response> => {
       const body = (req.body ?? {}) as Record<string, unknown>;
       if (body.action !== undefined) {
-        if (typeof body.action !== "string" || !["reconcile-owner", "inspect-source", "initialize-source", "capture-source"].includes(body.action)) return { status_code: 400, body: { error: "Unsupported session action" } };
+        if (typeof body.action !== "string" || !["reconcile-owner", "inspect-source", "initialize-source", "capture-source", "locate-source"].includes(body.action)) return { status_code: 400, body: { error: "Unsupported session action" } };
         const configurationError = requireConfiguredSecret(secret, "Codex owner reconciliation");
         if (configurationError) return configurationError;
         const authError = checkAuth(req, secret);
@@ -1190,10 +1427,23 @@ export function registerApiTriggers(
           return { status_code: 503, body: { error: "Managed Codex source root is not configured" } };
         }
         try {
+          if (body.action === "locate-source") {
+            if (Object.keys(body).some(key => !["action", "project", "sessionId"].includes(key)) ||
+                ![body.project, body.sessionId].every(value => typeof value === "string" && value.length > 0 &&
+                  value.length <= 512 && value === value.trim() && value !== "*" && !/[\x00-\x1f]/.test(value))) {
+              return { status_code: 400, body: { error: "Exact project and sessionId only are required" } };
+            }
+            const result = await sdk.trigger({ function_id: "mem::codex-source-index", payload: {
+              project: body.project, sessionId: body.sessionId,
+            } });
+            return { status_code: 200, body: result };
+          }
           if (body.action === "initialize-source") {
+            if (body.metadataOnly !== undefined && typeof body.metadataOnly !== "boolean") return { status_code: 400, body: { error: "metadataOnly must be a boolean" } };
+            if (body.metadataOnly === true && Object.keys(body).some(key => !["action", "project", "sessionId", "sourcePath", "dryRun", "metadataOnly", "expectedVersion", "reason", "reconcileDuplicates", "retainUnmatched", "reviewSourceHolds", "reconcileSourceCwd"].includes(key))) return { status_code: 400, body: { error: "Unsupported metadata-only initialization option" } };
             const result = await sdk.trigger({ function_id: "mem::codex-source-initialize", payload: {
               project: body.project, sessionId: body.sessionId, sourcePath: body.sourcePath,
-              dryRun: body.dryRun, expectedVersion: body.expectedVersion, reason: body.reason, reconcileDuplicates: body.reconcileDuplicates, retainUnmatched: body.retainUnmatched, reviewSourceHolds: body.reviewSourceHolds, reconcileSourceCwd: body.reconcileSourceCwd,
+              dryRun: body.dryRun, metadataOnly: body.metadataOnly, expectedVersion: body.expectedVersion, reason: body.reason, reconcileDuplicates: body.reconcileDuplicates, retainUnmatched: body.retainUnmatched, reviewSourceHolds: body.reviewSourceHolds, reconcileSourceCwd: body.reconcileSourceCwd,
             } });
             return { status_code: 200, body: result };
           }
@@ -1219,6 +1469,9 @@ export function registerApiTriggers(
             return { status_code: 200, body: result };
           }
           if (body.action === "inspect-source") {
+            if (body.sourcePath === undefined && Object.keys(body).some(key => !["action", "project", "sessionId", "sourcePath", "limit"].includes(key))) {
+              return { status_code: 400, body: { error: "Source inspection accepts only exact scope, optional logical sourcePath and limit" } };
+            }
             const result = await sdk.trigger({ function_id: "mem::codex-source-inspect", payload: {
               project: body.project, sessionId: body.sessionId, sourcePath: body.sourcePath, limit: body.limit,
             } });
@@ -1230,6 +1483,7 @@ export function registerApiTriggers(
           } });
           return { status_code: 200, body: result };
         } catch (error) {
+          if (body.action === "locate-source") return { status_code: 409, body: { success: false, error: "Source index lookup unavailable or scope denied" } };
           return { status_code: 409, body: { success: false, error: error instanceof Error ? error.message : "Owner reconciliation failed" } };
         }
       }
@@ -1244,7 +1498,7 @@ export function registerApiTriggers(
           },
         };
       }
-      const title = typeof body.title === "string" ? body.title.trim() : undefined;
+      const title = typeof body.title === "string" ? stripPrivateData(body.title.trim()) : undefined;
       // allow session/start to override AGENT_ID from request body
       // (multi-agent runtimes that route many roles through one server
       // process). Falls back to the AGENT_ID env on the server.
@@ -1396,7 +1650,7 @@ export function registerApiTriggers(
   });
 
   sdk.registerFunction("api::session::end",
-    async (req: ApiRequest<{ sessionId: string }>): Promise<Response> => {
+    async (req: ApiRequest<{ sessionId: string; final?: boolean }>): Promise<Response> => {
       const sessionId = asNonEmptyString((req.body as Record<string, unknown>)?.sessionId);
       if (!sessionId) {
         return {
@@ -1404,7 +1658,14 @@ export function registerApiTriggers(
           body: { error: "sessionId is required and must be a non-empty string" },
         };
       }
-      const completed = await completeExistingSession(kv, sessionId);
+      if (req.body?.final !== undefined && typeof req.body.final !== "boolean") {
+        return { status_code: 400, body: { error: "final must be a boolean" } };
+      }
+      if (req.body?.final === false && getFinalizeIdleMs() > 0) {
+        const deferred = await deferSessionFinalize(kv, sessionId);
+        return { status_code: 200, body: deferred };
+      }
+      const completed = await finishHookSession(kv, sessionId);
       if (!completed.success) {
         if (completed.error === "already_completed") return { status_code: 200, body: { success: true, ended: false, reason: "already_completed" } };
         return { status_code: 200, body: { success: true, skipped: true, reason: "session_missing_or_incomplete" } };
@@ -1444,6 +1705,7 @@ export function registerApiTriggers(
       const result = await sdk.trigger({
         function_id: "mem::summarize",
         payload: { sessionId },
+        timeoutMs: getSummaryTriggerTimeoutMs(),
       });
       return { status_code: 200, body: result };
     },
@@ -1471,7 +1733,8 @@ export function registerApiTriggers(
       const sessionId = asNonEmptyString(body.sessionId) ?? undefined;
       const branch = asNonEmptyString(body.branch) ?? undefined;
       const repo = asNonEmptyString(body.repo) ?? undefined;
-      const message = asNonEmptyString(body.message) ?? undefined;
+      const rawMessage = asNonEmptyString(body.message);
+      const message = rawMessage ? stripPrivateData(rawMessage) : undefined;
       const author = asNonEmptyString(body.author) ?? undefined;
       const authoredAt = asNonEmptyString(body.authoredAt) ?? undefined;
       const files = Array.isArray(body.files)
@@ -1641,16 +1904,20 @@ export function registerApiTriggers(
       );
       const archived = await readArchiveVisibility(kv);
       const listQuery = parseListQuery(req.query_params);
+      const time = parseTimeBounds(req.query_params);
+      if ("error" in time) return { status_code: 400, body: { error: time.error } };
       const eligible: Session[] = selectSessionPage(sessions, {
         project, sessionId: sessionId ?? undefined, includeExcluded,
         limit: sessions.length, offset: 0,
         order: req.query_params?.["order"] === "asc" ? "asc" : "desc",
-        agentId: typeof req.query_params?.["agentId"] === "string" ? req.query_params["agentId"] : undefined,
+        agentId: requestReadOwner(req.query_params?.["agentId"], req.query_params?.["callerAgentId"]),
       }, archived).sessions;
       const facets = req.query_params?.["facets"] === "true" ? sessionFacets(eligible) : undefined;
-      const filtered = eligible.filter(s => !listQuery.status || s.status === listQuery.status)
-        .filter(s => matchesText(listQuery.q, typeof s.summary === "string" ? s.summary : undefined, s.firstPrompt, s.cwd, s.id));
-      const paged = pageByOffset(filtered, listQuery.cursor, limit, offset);
+      const filtered = eligible.filter(s => inTimeRange(s.startedAt, time.bounds.startedAfter, time.bounds.startedBefore) &&
+        inTimeRange(s.endedAt, time.bounds.endedAfter, time.bounds.endedBefore)).filter(s => !listQuery.status || s.status === listQuery.status)
+        .filter(s => matchesText(listQuery.q, typeof s.summary === "string" ? s.summary : undefined, s.firstPrompt, s.cwd, s.id, s.project, s.agentId));
+      if (listQuery.cursor && !isSessionCursor(listQuery.cursor)) return { status_code: 400, body: { error: "Invalid session cursor" } };
+      const paged = pageSessions(filtered, listQuery.cursor, limit, offset, req.query_params?.["order"] === "asc" ? "asc" : "desc");
       const page = paged.page;
       // Bounded fan-out: each kv.get is a full engine invocation, so
       // Promise.all over hundreds of sessions saturates the invocation
@@ -1730,7 +1997,7 @@ export function registerApiTriggers(
         .filter((observation): observation is CompressedObservation => !!observation)
         .filter((observation) => !filterAgentId || observation.agentId === filterAgentId)
         .filter(o => !listQuery.type || o.type === listQuery.type)
-        .filter(o => matchesText(listQuery.q, o.title, o.narrative, o.id, ...(o.facts ?? [])))
+        .filter(o => matchesText(listQuery.q, o.title, o.subtitle, o.narrative, o.id, ...(o.facts ?? []), ...(o.files ?? [])))
         .filter(o => minImportance === undefined || (o.importance ?? 0) >= minImportance)
         .sort((a, b) => {
           const comparison = String(a.timestamp ?? "").localeCompare(String(b.timestamp ?? "")) || a.id.localeCompare(b.id);
@@ -1741,7 +2008,7 @@ export function registerApiTriggers(
       return {
         status_code: 200,
         body: {
-          observations: page.map(withoutObservationSource),
+          observations: page.map(publicObservation),
           nextCursor: paged.nextCursor,
           total: filtered.length,
           limit,
@@ -1781,7 +2048,7 @@ export function registerApiTriggers(
         if (!session || isExcludedCodexAmbientSession(session) || archived({ kind: "session", id: sessionId })
           || (project !== "*" && session.project !== project) || (filterAgent && session.agentId !== filterAgent)) continue;
         const observation = await kv.get<CompressedObservation>(KV.observations(sessionId), id);
-        if (!observation || observation.sessionId !== sessionId
+        if (!observation || observation.id !== id || observation.sessionId !== sessionId
           || archived({ kind: "observation", id, sessionId }) || !sanitizeCodexAmbientObservation(observation)
           || (filterAgent && observation.agentId !== filterAgent)) continue;
         sessions[id] = sessionId;
@@ -1887,6 +2154,7 @@ export function registerApiTriggers(
         sources?: ObservationSourceInput[];
         project?: string;
         agentId?: string;
+        callerAgentId?: string;
       }>,
     ): Promise<Response> => {
       const authErr = checkAuth(req, secret);
@@ -1908,19 +2176,21 @@ export function registerApiTriggers(
           body: { error: "exact project is required and '*' is read-only" },
         };
       }
+      const fieldError = rememberFieldsError(req.body);
+      if (fieldError) return { status_code: 400, body: { error: fieldError } };
       const result = await sdk.trigger({
         function_id: "mem::remember",
         payload: {
           content: req.body.content,
           ...(req.body.type !== undefined && { type: req.body.type }),
-          ...(req.body.concepts !== undefined && { concepts: req.body.concepts }),
-          ...(req.body.files !== undefined && { files: req.body.files }),
-          ...(req.body.ttlDays !== undefined && { ttlDays: req.body.ttlDays }),
-          ...(req.body.sourceObservationIds !== undefined && { sourceObservationIds: req.body.sourceObservationIds }),
+          ...normalizeRememberFields(req.body),
           ...(req.body.sources !== undefined && { sources: req.body.sources }),
           ...(req.body.project !== undefined && { project: req.body.project }),
           ...(typeof req.body.agentId === "string" && req.body.agentId.trim()
             ? { agentId: req.body.agentId.trim() }
+            : {}),
+          ...(typeof req.body.callerAgentId === "string" && req.body.callerAgentId.trim()
+            ? { callerAgentId: req.body.callerAgentId.trim() }
             : {}),
         },
       });
@@ -2089,13 +2359,15 @@ export function registerApiTriggers(
     async (
       req: ApiRequest<{
         query?: string;
-        expandIds?: Array<string | { obsId: string; sessionId: string }>;
+        expandIds?: Array<string | { obsId: string; sessionId?: string }>;
         exactExpansion?: boolean;
         trackAccess?: boolean;
         limit?: number;
         project?: string;
         includeLessons?: boolean;
+        targetLayer?: SearchLayer;
         agentId?: string;
+        callerAgentId?: string;
         sessionId?: string;
         source?: string;
       }>,
@@ -2104,10 +2376,34 @@ export function registerApiTriggers(
       if (authErr) return authErr;
       if (req.body?.exactExpansion !== undefined && typeof req.body.exactExpansion !== "boolean") return {status_code: 400, body: {error: "exactExpansion must be a boolean"}};
       if (req.body?.trackAccess !== undefined && typeof req.body.trackAccess !== "boolean") return {status_code: 400, body: {error: "trackAccess must be a boolean"}};
-      if (
-        !req.body?.query &&
-        (!req.body?.expandIds || req.body.expandIds.length === 0)
-      ) {
+      if (req.body?.targetLayer !== undefined && !isSearchLayer(req.body.targetLayer)) {
+        return { status_code: 400, body: { error: "targetLayer must be one of: all, memory, observation" } };
+      }
+      const body = req.body ?? {};
+      for (const field of ["query", "project", "agentId", "callerAgentId", "sessionId", "source"] as const) {
+        if (body[field] !== undefined && typeof body[field] !== "string") {
+          return { status_code: 400, body: { error: `${field} must be a string` } };
+        }
+      }
+      if (body.includeLessons !== undefined && typeof body.includeLessons !== "boolean") {
+        return { status_code: 400, body: { error: "includeLessons must be a boolean" } };
+      }
+      if (body.expandIds !== undefined && (
+        !Array.isArray(body.expandIds) || !body.expandIds.every((entry) => {
+          if (typeof entry === "string") return entry.trim().length > 0;
+          return entry && typeof entry === "object" &&
+            typeof entry.obsId === "string" && entry.obsId.trim().length > 0 &&
+            (entry.sessionId === undefined || (typeof entry.sessionId === "string" && entry.sessionId.trim().length > 0));
+        })
+      )) {
+        return { status_code: 400, body: { error: "expandIds must be an array of non-empty IDs or objects with obsId and optional sessionId strings" } };
+      }
+      const expandIds = body.expandIds?.map((entry) => {
+        if (typeof entry === "string") return entry.trim();
+        if (entry.sessionId !== undefined) return { obsId: entry.obsId.trim(), sessionId: entry.sessionId.trim() };
+        return entry.obsId.trim();
+      });
+      if (!body.query?.trim() && !expandIds?.length) {
         return {
           status_code: 400,
           body: { error: "query or expandIds is required" },
@@ -2126,19 +2422,21 @@ export function registerApiTriggers(
       const headers = (req.headers || {}) as Record<string, string | string[] | undefined>;
       const sourceHeader = headers["x-agentmemory-source"] ?? headers["X-Agentmemory-Source"];
       const sourceFromHeader = Array.isArray(sourceHeader) ? sourceHeader[0] : sourceHeader;
-      // Whitelist payload fields explicitly — REST endpoints never pass
+      // Whitelist payload fields explicitly ??REST endpoints never pass
       // the raw request body through to sdk.trigger (AGENTS.md security
       // section). Drops unknown fields so a misbehaving client can't
       // inject downstream-only options.
       const payload = {
-        query: req.body?.query,
-        expandIds: req.body?.expandIds,
-        exactExpansion: req.body?.exactExpansion,
-        trackAccess: req.body?.trackAccess,
+        query: body.query?.trim() || undefined,
+        expandIds,
+        exactExpansion: body.exactExpansion,
+        trackAccess: body.trackAccess,
         limit: req.body?.limit,
         project,
         includeLessons: req.body?.includeLessons,
+        targetLayer: req.body?.targetLayer ?? "all",
         agentId: req.body?.agentId,
+        callerAgentId: req.body?.callerAgentId,
         sessionId: req.body?.sessionId,
         source: req.body?.source ?? sourceFromHeader,
       };
@@ -2258,30 +2556,19 @@ export function registerApiTriggers(
     async (req: ApiRequest): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
-      // mem::export already supports maxSessions/offset internally,
-      // but the HTTP endpoint hardcoded an empty payload — so /export on a
-      // real corpus (40 sessions × 34K observations × 8K memories) hit the
-      // iii engine invocation timeout and `agentmemory status` reported 0.
-      // Pass through the query-string pagination so callers can chunk.
-      const rawMax = req.query_params?.["maxSessions"];
-      const rawOffset = req.query_params?.["offset"];
-      const payload: { maxSessions?: number; offset?: number } = {};
-      if (typeof rawMax === "string") {
-        const n = Number(rawMax);
-        if (Number.isInteger(n) && n > 0) payload.maxSessions = n;
-      }
-      if (typeof rawOffset === "string") {
-        const n = Number(rawOffset);
-        if (Number.isInteger(n) && n >= 0) payload.offset = n;
-      }
+      const payload = parseExportOptions(req.query_params, "query");
+      if ("error" in payload) return { status_code: 400, body: payload };
       const result = await sdk.trigger({
         function_id: "mem::export",
         payload,
       });
-      const refused = result && typeof result === "object" &&
-        (result as { success?: unknown }).success === false &&
-        (result as { oversized?: unknown }).oversized === true;
-      return { status_code: refused ? 413 : 200, body: result };
+      const resp = result as { success?: boolean; oversized?: boolean; code?: string };
+      if (resp?.success === false && resp.code === "LEGACY_NATIVE_SESSION_HOLD") return { status_code: 409, body: result };
+      if (resp?.success === false && resp?.oversized === true) {
+        return { status_code: 413, body: result };
+      }
+      if (resp?.success === false) return { status_code: 400, body: result };
+      return { status_code: 200, body: result };
     },
   );
   sdk.registerTrigger({
@@ -2726,9 +3013,21 @@ export function registerApiTriggers(
       if (authErr) return authErr;
       const id = asNonEmptyString(req.query_params?.["id"]);
       if (!id) return { status_code: 400, body: { error: "id required" } };
-      const detail = await describeGraphNode(kv, id);
-      if (!detail) return { status_code: 404, body: { error: "graph node not found", id } };
-      return { status_code: 200, body: detail };
+      const cursor = req.query_params?.["cursor"];
+      const limit = parseOptionalPositiveInt(req.query_params?.["limit"]);
+      if (cursor !== undefined && typeof cursor !== "string") return { status_code: 400, body: { error: "cursor must be a string" } };
+      if (limit === null || (limit !== undefined && limit > 200)) return { status_code: 400, body: { error: "limit must be an integer between 1 and 200" } };
+      try {
+        const detail = await describeGraphNode(kv, id, { cursor: cursor || undefined, limit });
+        if (!detail) return { status_code: 404, body: { error: "graph node not found", id } };
+        if ("error" in detail) return { status_code: 503, body: detail };
+        return { status_code: 200, body: detail };
+      } catch (error) {
+        if (error instanceof GraphIndexError && error.message === "Invalid or expired graph posting cursor") {
+          return { status_code: 400, body: { error: "Invalid or expired graph cursor" } };
+        }
+        return { status_code: 503, body: { error: "Graph node index is unavailable" } };
+      }
     },
   );
   sdk.registerTrigger({
@@ -2743,7 +3042,7 @@ export function registerApiTriggers(
       if (authErr) return authErr;
       const body = (req.body ?? {}) as Record<string, unknown>;
       const { scope, offset, limit } = body;
-      if (scope !== undefined && !COMPACT_SCOPES.includes(scope as GraphCompactScope)) {
+      if (scope !== undefined && !(await import("../functions/graph.js")).COMPACT_SCOPES.includes(scope as GraphCompactScope)) {
         return { status_code: 400, body: { error: "scope must be nodes, edges, history or snapshot" } };
       }
       if (offset !== undefined && !(Number.isInteger(offset) && (offset as number) >= 0)) {
@@ -3195,7 +3494,6 @@ export function registerApiTriggers(
     async (req: ApiRequest): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
-      const memories = await kv.list<import("../types.js").Memory>(KV.memories);
       const project = normalizeReadProject(req.query_params?.["project"]);
       if (!project) {
         return {
@@ -3203,24 +3501,16 @@ export function registerApiTriggers(
           body: { error: "project is required; use '*' only for a deliberate cross-project read" },
         };
       }
+      const memories = await collectAll<import("../types.js").Memory>(kv, KV.memories);
       const latest = req.query_params?.["latest"] === "true";
       // agentId filter. Request param wins, env AGENT_ID (when
       // scope=isolated) is the fallback. Shared mode keeps the tag but
       // does not restrict the list endpoint. Pass agentId=* to opt out
       // of the env scope entirely. includeOrphans=true surfaces
       // pre-AGENT_ID memories whose agentId is undefined.
-      const normalizedAgentId =
-        typeof req.query_params?.["agentId"] === "string"
-          ? req.query_params["agentId"].trim()
-          : undefined;
-      const wildcardAgent = normalizedAgentId === "*";
-      const explicitAgentId =
-        normalizedAgentId && !wildcardAgent ? normalizedAgentId : undefined;
-      const includeOrphans =
-        req.query_params?.["includeOrphans"] === "true";
-      const filterAgentId = wildcardAgent
-        ? undefined
-        : explicitAgentId ?? (isAgentScopeIsolated() ? getAgentId() : undefined);
+      const filterAgentId = resolveReadAgentId(requestReadOwner(req.query_params?.["agentId"],
+        req.query_params?.["callerAgentId"]), "api::memories");
+      const includeOrphans = req.query_params?.["includeOrphans"] === "true";
       let filtered = latest ? currentMemoryHeads(memories) : memories;
       const archived = await readArchiveVisibility(kv);
       filtered = filtered.filter(memory => !archived({ kind: "memory", id: memory.id }));
@@ -3269,12 +3559,12 @@ export function registerApiTriggers(
       // viewer + `agentmemory status` were hitting this endpoint to
       // count memories. On a real corpus (8K+ memories) the unbounded
       // response either timed out at the iii engine boundary ("Invocation
-      // stopped") or arrived too large for the viewer to render — so the
+      // stopped") or arrived too large for the viewer to render ??so the
       // UI showed 0 memories despite a healthy store. Two opt-in modes:
-      //   ?count=true       — totals only, no payload
-      //   ?limit=N&offset=M — page slice (default unlimited for back-compat)
+      //   ?count=true       ??totals only, no payload
+      //   ?limit=N&offset=M ??page slice (default unlimited for back-compat)
       if (req.query_params?.["count"] === "true") {
-        // Match the SAME scope that the list path applies — returning
+        // Match the SAME scope that the list path applies ??returning
         // unfiltered totals here would leak cross-agent counts to a
         // caller that's blocked from the underlying rows.
         return {
@@ -3332,18 +3622,18 @@ export function registerApiTriggers(
         }
       }
 
-      return {
-        status_code: 200,
-        body: {
-          memories: sliced,
-          total: filtered.length,
-          offset,
-          limit: limit ?? null,
-          nextCursor,
-          ...(searchMode ? { search: { query: listQuery.q, mode: searchMode } } : {}),
-          ...(facets ? { facets } : {}),
-        },
+      const body = {
+        memories: sliced,
+        total: filtered.length,
+        offset,
+        limit: limit ?? null,
+        nextCursor,
+        ...(searchMode ? { search: { query: listQuery.q, mode: searchMode } } : {}),
+        ...(facets ? { facets } : {}),
       };
+      const oversized = checkPayloadFrameSize(body, "use ?limit and ?cursor to page");
+      if (oversized) return { status_code: 413, body: oversized };
+      return { status_code: 200, body };
     },
   );
   sdk.registerTrigger({
@@ -3385,9 +3675,11 @@ export function registerApiTriggers(
     async (req: ApiRequest): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
-      const semantic = await kv.list<import("../types.js").SemanticMemory>(KV.semantic);
-      const archived = await readArchiveVisibility(kv);
-      return { status_code: 200, body: { semantic: semantic.filter(row => !archived({ kind: "semantic", id: row.id })) } };
+      const page = await visibleRecordPage<import("../types.js").SemanticMemory>(kv, "semantic", req.query_params);
+      const body = { semantic: page.items, ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) };
+      const oversized = checkPayloadFrameSize(body, "use ?limit and ?cursor to page");
+      if (oversized) return { status_code: 413, body: oversized };
+      return { status_code: 200, body };
     },
   );
   sdk.registerTrigger({
@@ -3400,9 +3692,11 @@ export function registerApiTriggers(
     async (req: ApiRequest): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
-      const procedural = await kv.list<import("../types.js").ProceduralMemory>(KV.procedural);
-      const archived = await readArchiveVisibility(kv);
-      return { status_code: 200, body: { procedural: procedural.filter(row => !archived({ kind: "procedural", id: row.id })) } };
+      const page = await visibleRecordPage<import("../types.js").ProceduralMemory>(kv, "procedural", req.query_params);
+      const body = { procedural: page.items, ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) };
+      const oversized = checkPayloadFrameSize(body, "use ?limit and ?cursor to page");
+      if (oversized) return { status_code: 413, body: oversized };
+      return { status_code: 200, body };
     },
   );
   sdk.registerTrigger({
@@ -3415,8 +3709,11 @@ export function registerApiTriggers(
     async (req: ApiRequest): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
-      const relations = await kv.list<import("../types.js").MemoryRelation>(KV.relations);
-      return { status_code: 200, body: { relations } };
+      const relations = await collectAll<import("../types.js").MemoryRelation>(kv, KV.relations);
+      const body = { relations };
+      const oversized = checkPayloadFrameSize(body, "export relations with /mesh/export, which pages");
+      if (oversized) return { status_code: 413, body: oversized };
+      return { status_code: 200, body };
     },
   );
   sdk.registerTrigger({
@@ -3720,10 +4017,13 @@ export function registerApiTriggers(
     async (req: ApiRequest): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
+      const listQuery = parseListQuery(req.query_params);
       const result = await sdk.trigger({ function_id: "mem::action-list", payload: {
         status: req.query_params?.["status"],
-        project: req.query_params?.["project"],
+        project: listQuery.project === "*" ? undefined : listQuery.project,
         parentId: req.query_params?.["parentId"],
+        limit: listQuery.limit,
+        cursor: listQuery.cursor,
       } });
       return { status_code: 200, body: result };
     },
@@ -3869,7 +4169,7 @@ export function registerApiTriggers(
   });
 
   sdk.registerFunction("api::routine-create",
-    async (req: ApiRequest<{ name?: string; steps?: unknown }>): Promise<Response> => {
+    async (req: HttpRequest<{ name?: unknown; steps?: unknown }>): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
       if (!req.body?.name || !req.body?.steps) {
@@ -4143,41 +4443,124 @@ export function registerApiTriggers(
         }
       }
       const project = req.query_params?.["project"] as string | undefined;
+      const rawLimit = Number(req.query_params?.["limit"]);
+      const pageLimit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(Math.floor(rawLimit), 5000) : 500;
+      const cursorRaw = req.query_params?.["cursor"] as string | undefined;
+      const paged = req.query_params?.["limit"] !== undefined || cursorRaw !== undefined;
       const sinceTime = since ? new Date(since).getTime() : 0;
       const df = <T>(items: T[], field: "updatedAt" | "createdAt") =>
         items.filter((i) => new Date((i as Record<string, unknown>)[field] as string).getTime() > sinceTime);
-      let memories = await kv.list<import("../types.js").Memory>(KV.memories);
+      let memories = await collectAll<import("../types.js").Memory>(kv, KV.memories);
       let actions = await kv.list<import("../types.js").Action>(KV.actions);
       if (project) {
         memories = memories.filter((m) => m.project === project);
         actions = actions.filter((a) => a.project === project);
       }
-      const body: Record<string, unknown> = {
-        memories: df(memories, "updatedAt"),
-        actions: df(actions, "updatedAt"),
-      };
+      const collections: Array<[string, unknown[]]> = [
+        ["memories", df(memories, "updatedAt")],
+        ["actions", df(actions, "updatedAt")],
+      ];
       if (!project) {
-        const semantic = await kv.list<import("../types.js").SemanticMemory>(KV.semantic);
-        const procedural = await kv.list<import("../types.js").ProceduralMemory>(KV.procedural);
-        const relations = await kv.list<import("../types.js").MemoryRelation>(KV.relations);
-        const graphNodes = await kv.list<import("../types.js").GraphNode>(KV.graphNodes);
-        const graphEdges = await kv.list<import("../types.js").GraphEdge>(KV.graphEdges);
-        body.semantic = df(semantic, "updatedAt");
-        body.procedural = df(procedural, "updatedAt");
-        body.relations = df(relations, "createdAt");
-        body.graphNodes = graphNodes.filter(
-          (n) => new Date(n.updatedAt || n.createdAt).getTime() > sinceTime,
+        const graphState = await pinGraphState(kv);
+        const semantic = await collectAll<import("../types.js").SemanticMemory>(kv, KV.semantic);
+        const procedural = await collectAll<import("../types.js").ProceduralMemory>(kv, KV.procedural);
+        const relations = await collectAll<import("../types.js").MemoryRelation>(kv, KV.relations);
+        const graphNodes = await collectAll<import("../types.js").GraphNode>(graphState, KV.graphNodes);
+        const graphEdges = await collectAll<import("../types.js").GraphEdge>(graphState, KV.graphEdges);
+        collections.push(
+          ["semantic", df(semantic, "updatedAt")],
+          ["procedural", df(procedural, "updatedAt")],
+          ["relations", df(relations, "createdAt")],
+          ["graphNodes", graphNodes.filter(
+            (n) => new Date(n.updatedAt || n.createdAt).getTime() > sinceTime,
+          )],
+          ["graphEdges", process.platform === "win32"
+            ? graphEdges.filter(edge => new Date(edge.updatedAt || edge.createdAt).getTime() > sinceTime)
+            : df(graphEdges, "createdAt")],
         );
-        body.graphEdges = df(graphEdges, "createdAt");
       }
-      // Fail an over-frame export with 413 instead of dropping the worker.
-      const oversized = checkPayloadFrameSize(
-        body,
-        "use ?since to fetch only changes after a timestamp, or ?project to scope the export",
-      );
-      if (oversized) {
-        return { status_code: 413, body: oversized };
+      const rowId = (row: unknown) => {
+        const r = row as { id?: unknown; sourceId?: unknown; targetId?: unknown; type?: unknown };
+        if (r.id !== undefined && r.id !== null) return String(r.id);
+        if (r.sourceId !== undefined) return `${String(r.sourceId)}:${String(r.targetId)}:${String(r.type)}`;
+        return "";
+      };
+      for (const [, rows] of collections) {
+        rows.sort((a, b) => (rowId(a) < rowId(b) ? -1 : rowId(a) > rowId(b) ? 1 : 0));
       }
+      let cursorPos: { c: number; after?: string } | null = null;
+      if (cursorRaw) {
+        try {
+          const parsed = JSON.parse(Buffer.from(cursorRaw, "base64url").toString("utf8"));
+          if (
+            parsed && typeof parsed === "object" &&
+            Number.isInteger(parsed.c) && parsed.c >= 0 && parsed.c < collections.length &&
+            (parsed.after === undefined || typeof parsed.after === "string")
+          ) {
+            cursorPos = { c: parsed.c, ...(parsed.after !== undefined ? { after: parsed.after } : {}) };
+          }
+        } catch {}
+        if (!cursorPos) return { status_code: 400, body: { error: "invalid_cursor" } };
+      }
+      for (const [name, rows] of collections) {
+        const unexportable = rows.some((row) => payloadByteLength(row) > SAFE_PAYLOAD_BYTES);
+        if (unexportable) {
+          return { status_code: 413, body: oversizedPayloadError(SAFE_PAYLOAD_BYTES + 1, `use ?since, ?project, or ?collections to exclude the oversized ${name} record`) };
+        }
+      }
+      if (!paged) {
+        const full = Object.fromEntries(collections);
+        const oversized = checkPayloadFrameSize(
+          full,
+          "use ?limit and ?cursor to page, ?since to fetch only changes after a timestamp, or ?project to scope the export",
+        );
+        if (oversized) return { status_code: 413, body: oversized };
+        return { status_code: 200, body: full };
+      }
+      let limit = pageLimit;
+      let body: Record<string, unknown> = {};
+      let nextCursor: string | undefined;
+      for (;;) {
+        body = Object.fromEntries(collections.map(([name]) => [name, []]));
+        nextCursor = undefined;
+        let remaining = limit;
+        let ci = cursorPos ? cursorPos.c : 0;
+        let after = cursorPos?.after;
+        for (; ci < collections.length && remaining > 0; ci++) {
+          const [name, rows] = collections[ci]!;
+          let start = 0;
+          if (after !== undefined) {
+            const resumeAfter = after;
+            start = rows.findIndex((row) => rowId(row) > resumeAfter);
+            if (start < 0) { after = undefined; continue; }
+          }
+          const take = Math.min(remaining, rows.length - start);
+          const slice = take > 0 ? rows.slice(start, start + take) : [];
+          body[name] = slice;
+          remaining -= take;
+          after = undefined;
+          if (start + take < rows.length) {
+            nextCursor = Buffer.from(JSON.stringify({ c: ci, after: rowId(slice[slice.length - 1]) })).toString("base64url");
+            break;
+          }
+        }
+        if (!nextCursor && remaining === 0) {
+          for (let c = ci; c < collections.length; c++) {
+            if (collections[c]![1].length > 0) {
+              nextCursor = Buffer.from(JSON.stringify({ c })).toString("base64url");
+              break;
+            }
+          }
+        }
+        const oversized = checkPayloadFrameSize(
+          body,
+          "use ?since to fetch only changes after a timestamp, ?cursor to page, or ?project to scope the export",
+        );
+        if (!oversized) break;
+        if (limit <= 1) return { status_code: 413, body: oversized };
+        limit = Math.max(1, Math.floor(limit / 2));
+      }
+      if (nextCursor) body.nextCursor = nextCursor;
       return { status_code: 200, body };
     },
   );
@@ -4193,12 +4576,17 @@ export function registerApiTriggers(
         runId?: string;
         actionIds?: string[];
         project?: string;
+        agentId?: string;
       }>,
     ): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
+      const body = req.body ?? {};
       try {
-        const result = await sdk.trigger({ function_id: "mem::flow-compress", payload: req.body || {} });
+        const result = await sdk.trigger({
+          function_id: "mem::flow-compress",
+          payload: { runId: body.runId, actionIds: body.actionIds, project: body.project, agentId: body.agentId },
+        });
         return { status_code: 200, body: result };
       } catch {
         return {
@@ -4617,7 +5005,26 @@ export function registerApiTriggers(
   });
   sdk.registerTrigger({ type: "http", function_id: "api::lesson-search", config: { api_path: "/agentmemory/lessons/search", http_method: "POST" } });
 
-  sdk.registerFunction("api::lesson-strengthen",  async (req: ApiRequest) => {
+  sdk.registerFunction("api::lesson-get", async (req: HttpRequest) => {
+    const denied = checkAuth(req, secret);
+    if (denied) return denied;
+    const body = req.body as Record<string, unknown>;
+    const lessonId = typeof body?.lessonId === "string" ? body.lessonId.trim() : "";
+    if (!lessonId) return { status_code: 400, body: { error: "lessonId is required" } };
+    if (body.project !== undefined && typeof body.project !== "string") {
+      return { status_code: 400, body: { error: "project must be a string" } };
+    }
+    const project = typeof body.project === "string" ? body.project.trim() : "";
+    const lesson = await kv.get<Lesson>(KV.lessons, lessonId);
+    if (!lesson || lesson.deleted || (await readArchiveVisibility(kv))({ kind: "lesson", id: lessonId })) return { status_code: 404, body: { error: "lesson not found" } };
+    if (lesson.project !== undefined && lesson.project !== project) {
+      return { status_code: 404, body: { error: "lesson not found" } };
+    }
+    return { status_code: 200, body: { success: true, lesson } };
+  });
+  sdk.registerTrigger({ type: "http", function_id: "api::lesson-get", config: { api_path: "/agentmemory/lessons/get", http_method: "POST" } });
+
+  sdk.registerFunction("api::lesson-strengthen",  async (req: HttpRequest) => {
     const denied = checkAuth(req, secret);
     if (denied) return denied;
     const body = req.body as Record<string, unknown>;
@@ -4665,9 +5072,9 @@ export function registerApiTriggers(
     const body = (req.body as Record<string, unknown>) || {};
     const result = await sdk.trigger({ function_id: "mem::reflect", payload: {
       project: typeof body.project === "string" ? body.project : undefined,
-      maxClusters: typeof body.maxClusters === "number" ? body.maxClusters : undefined,
+      maxClusters: body.maxClusters,
     } });
-    return { status_code: 200, body: result };
+    return insightHttpResponse(result);
   });
   sdk.registerTrigger({ type: "http", function_id: "api::reflect", config: { api_path: "/agentmemory/reflect", http_method: "POST" } });
 
@@ -4694,7 +5101,7 @@ export function registerApiTriggers(
       minConfidence,
       limit,
     } });
-    return { status_code: 200, body: result };
+    return insightHttpResponse(result);
   });
   sdk.registerTrigger({ type: "http", function_id: "api::insight-list", config: { api_path: "/agentmemory/insights", http_method: "GET" } });
 
@@ -4706,10 +5113,19 @@ export function registerApiTriggers(
     const result = await sdk.trigger({ function_id: "mem::insight-search", payload: {
       query: body.query,
       project: typeof body.project === "string" ? body.project : undefined,
-      minConfidence: typeof body.minConfidence === "number" ? body.minConfidence : undefined,
-      limit: typeof body.limit === "number" ? body.limit : undefined,
+      minConfidence: body.minConfidence,
+      limit: body.limit,
     } });
-    return { status_code: 200, body: result };
+    return insightHttpResponse(result);
   });
   sdk.registerTrigger({ type: "http", function_id: "api::insight-search", config: { api_path: "/agentmemory/insights/search", http_method: "POST" } });
+}
+
+function requestReadOwner(explicit: unknown, caller: unknown): string | undefined {
+  if (typeof explicit === "string" && explicit.trim()) return explicit.trim();
+  if (isAgentScopeIsolated() || caller === undefined) return undefined;
+  if (typeof caller !== "string" || !caller.trim() || caller.length > 512 || caller.trim() === "*") {
+    throw new Error("callerAgentId must identify one agent");
+  }
+  return caller.trim();
 }

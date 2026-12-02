@@ -1,10 +1,12 @@
-import { drainSpool, parseSentMark, retainSent, spoolSummary, type SendOutcome, type SpoolRecord } from "../capture/spool.js";
+import { createCapture } from "../capture/client.js";
+import { confirmRetainedSpool, drainSpool, reconcileSent, spoolSummary, type DrainResult, type SpoolSummary } from "../capture/spool.js";
 import { CURL_AUTH_HEADER } from "../functions/status.js";
 
 interface CaptureCommandOptions {
   base: string;
   args: string[];
   secret?: string;
+  dirs?: string[];
   log?: (line: string) => void;
 }
 
@@ -12,13 +14,6 @@ function headers(secret?: string): Record<string, string> {
   const h: Record<string, string> = { "Content-Type": "application/json" };
   if (secret) h["Authorization"] = `Bearer ${secret}`;
   return h;
-}
-
-function classify(status: number): SendOutcome {
-  if (status === 200) return "duplicate";
-  if (status >= 200 && status < 300) return "delivered";
-  if (status === 408 || status === 429 || status >= 500) return "retry";
-  return "rejected";
 }
 
 async function serverCapture(base: string, secret?: string): Promise<unknown> {
@@ -39,28 +34,32 @@ export async function runCaptureCommand(options: CaptureCommandOptions): Promise
   const json = options.args.includes("--json");
   const drain = options.args.includes("--drain");
   const output: Record<string, unknown> = {};
+  const [dir, ...earlierDirs] = options.dirs?.length ? options.dirs : [undefined];
 
-  if (drain) {
-    output["drain"] = await drainSpool(options.base, async (record: SpoolRecord) => {
-      const res = await fetch(`${options.base}/agentmemory/observe`, {
-        method: "POST",
-        headers: headers(options.secret),
-        body: JSON.stringify({ ...record.body, eventId: record.eventId }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      const text = await res.text().catch(() => "");
-      const outcome = classify(res.status);
-      if (outcome === "delivered" || outcome === "duplicate") {
-        let mark = null;
-        try {
-          mark = parseSentMark(JSON.parse(text));
-        } catch {}
-        if (mark) retainSent(options.base, record.eventId, record.body, mark);
-      }
-      return outcome;
+  const sender = createCapture(options.base, async body => {
+    const res = await fetch(`${options.base}/agentmemory/observe`, {
+      method: "POST", redirect: "error", headers: headers(options.secret),
+      body: JSON.stringify(body), signal: AbortSignal.timeout(10_000),
     });
+    return { status: res.status, body: await res.json().catch(() => null) };
+  }, { retentionDir: dir, onBoot(bootId) {
+    for (const target of [dir,...earlierDirs]) reconcileSent(options.base, bootId, {dir:target});
+  }});
+  const drainDir = async (target?: string): Promise<DrainResult> => {
+    const report = await drainSpool(options.base, sender.sendRecord, {dir:target});
+    await confirmRetainedSpool(options.base, row => sender.sendRecord(row,true),
+      {dir:target, useSavedProgress:true, ignoreBackoff:true});
+    return report;
+  };
+
+  const earlier: Array<{ drain?: DrainResult; spool: SpoolSummary }> = [];
+  if (drain) output["drain"] = await drainDir(dir);
+  for (const target of earlierDirs) {
+    const drained = drain ? await drainDir(target) : undefined;
+    earlier.push({ drain: drained, spool: spoolSummary(options.base, { dir: target }) });
   }
-  output["spool"] = spoolSummary(options.base);
+  output["spool"] = spoolSummary(options.base, { dir });
+  if (earlier.length > 0) output["earlierSpools"] = earlier;
   output["server"] = await serverCapture(options.base, options.secret);
 
   if (json) {
@@ -68,21 +67,28 @@ export async function runCaptureCommand(options: CaptureCommandOptions): Promise
     return 0;
   }
 
-  const spool = output["spool"] as ReturnType<typeof spoolSummary>;
-  if (drain) {
-    const d = output["drain"] as Awaited<ReturnType<typeof drainSpool>>;
-    log(
-      d.skipped
-        ? `Drain skipped: ${d.skipped === "locked" ? "another drain is running" : "nothing to send"}`
-        : `Drained ${d.claimed}: ${d.delivered} stored, ${d.duplicates} already stored, ${d.rejected} rejected, ${d.expired} expired, ${d.remaining} still waiting${d.error ? ` (${d.error})` : ""}`,
-    );
-  }
+  const drainLine = (d: DrainResult): string =>
+    d.skipped
+      ? `Drain skipped: ${d.skipped === "locked" ? "another drain is running" : "nothing to send"}`
+      : `Drained ${d.claimed}: ${d.delivered} stored, ${d.duplicates} already stored, ${d.rejected} rejected, ${d.expired} expired, ${d.remaining} still waiting${d.error ? ` (${d.error})` : ""}`;
+
+  const spool = output["spool"] as SpoolSummary;
+  if (drain) log(drainLine(output["drain"] as DrainResult));
   log(`Local spool: ${spool.enabled ? `${spool.records} waiting, ${spool.bytes} bytes` : "off (AGENTMEMORY_CAPTURE_SPOOL=false)"}`);
+  const held = (s: SpoolSummary) => `${s.retained} retained (${s.retainedBytes} bytes), ${s.refused} refused (${s.refusedBytes} bytes)`;
+  log(`  ${held(spool)}`);
   log(`  file: ${spool.path}`);
   log(`  limits: ${spool.maxBytes} bytes, ${spool.maxAgeHours} h`);
   log(`  totals: ${spool.stats.spooled} spooled, ${spool.stats.delivered} delivered, ${spool.stats.duplicates} duplicates, ${spool.stats.dropped} dropped, ${spool.stats.expired} expired`);
   if (spool.stats.lastDrainAt) log(`  last drain: ${spool.stats.lastDrainAt}`);
+  if (spool.unreadable) log(`  unreadable spool files kept for retry: ${spool.unreadable}`);
   if (spool.stats.lastDropAt) log(`  last drop: ${spool.stats.lastDropAt} (${spool.stats.lastDropReason ?? "unknown"})`);
+  for (const item of earlier) {
+    log(`Earlier spool folder: ${item.spool.records} waiting, ${item.spool.bytes} bytes`);
+    log(`  ${held(item.spool)}`);
+    log(`  file: ${item.spool.path}`);
+    if (item.drain) log(`  ${drainLine(item.drain)}`);
+  }
 
   const server = output["server"] as {
     error?: string;

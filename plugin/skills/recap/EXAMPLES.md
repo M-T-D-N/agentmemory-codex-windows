@@ -28,7 +28,7 @@ Response (after filtering to cwd and the 7-day window):
 Per session, pull highlights:
 
 ```json
-memory_recall { "project": "app", "query": "jwt-refresh-rotation auth-flow", "limit": 3 }
+memory_recall { "query": "jwt-refresh-rotation auth-flow", "project": "app", "limit": 3 }
 ```
 
 Present:
@@ -47,7 +47,8 @@ Present:
 
 User: "recap 3"
 
-Treat as `last 3`. Call `memory_sessions { "project": "app", "limit": 3 }`, group by date, same format.
+Treat as `last 3`. Call `memory_sessions { "project": "app", "limit": 3 }`
+using the recorded project identifier, then group by date. If another page is needed, keep the project filter. Resolve the exact project before reading sessions.
 
 ## 3. Empty window
 

@@ -4,16 +4,20 @@ import { registerMeshFunction } from "../src/functions/mesh.js";
 import { registerTemporalGraphFunctions } from "../src/functions/temporal-graph.js";
 import * as mutex from "../src/state/keyed-mutex.js";
 import { registerGraphFunction } from "../src/functions/graph.js";
+import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
+import { createGraphIndexState } from "./helpers/graph-index-state.js";
 import { KV } from "../src/state/schema.js";
 
 describe("other graph writers", () => {
   it.each(["mesh", "temporal"])("%s waits before its canonical read-modify-write", async kind => {
-    const kv = { ...mockKV(), assertRecoveryImportAllowed() {} }; const sdk = mockSdk();
+    const { kv, calls } = createGraphIndexState();
+    await initializeGraphIndex(kv, { status: "ready" });
+    calls.length = 0;
+    const sdk = mockSdk();
     registerMeshFunction(sdk as never, kv as never);
     registerTemporalGraphFunctions(sdk as never, kv as never, { name: "fixture", summarize: async () => "", compress: async () =>
       '<temporal_graph><entities><entity type="concept" name="decision"></entity></entities><relationships></relationships></temporal_graph>' });
     const locks = vi.spyOn(mutex, "withKeyedLock");
-    const get = vi.spyOn(kv, "get"); const list = vi.spyOn(kv, "list");
     let release!: () => void;
     const held = mutex.withKeyedLock("mem:graph-write", () => new Promise<void>(resolve => { release = resolve; }));
     await Promise.resolve();
@@ -22,7 +26,10 @@ describe("other graph writers", () => {
       sdk.trigger("mem::temporal-graph-extract", { observations: [{ id: "o", title: "decision", narrative: "decision", timestamp: "2026-09-13T00:00:00Z" }] });
     try {
       await vi.waitFor(() => expect(locks.mock.calls.filter(call => call[0] === "mem:graph-write")).toHaveLength(2));
-      expect([...get.mock.calls, ...list.mock.calls].filter(call => call[0].startsWith("mem:graph:"))).toEqual([]);
+      const graphCalls = calls.filter(call => call.scope?.startsWith("mem:graph:"));
+      expect(graphCalls.every(call => call.id === "state::get" &&
+        call.scope === KV.graphControl && call.key === "generation")).toBe(true);
+      expect(calls.some(call => ["state::set", "state::update", "state::delete"].includes(call.id))).toBe(false);
     } finally { release(); await held; locks.mockRestore(); }
     expect(await pending).toMatchObject({ success: true });
     expect(await kv.list(KV.graphNodes)).toHaveLength(1);
@@ -34,6 +41,12 @@ it.each(["mem::graph-extract", "mem::graph-snapshot-rebuild"])(
     const kv = mockKV(), sdk = mockSdk();
     registerGraphFunction(sdk as never, kv as never);
     const get = vi.spyOn(kv, "get"), list = vi.spyOn(kv, "list");
+    const mutations = [vi.spyOn(kv, "set"), vi.spyOn(kv, "update"), vi.spyOn(kv, "delete")];
+    const checkNoGraphWork = () => {
+      expect(get.mock.calls).toEqual(id === "mem::graph-extract" ? [[KV.graphControl, "generation"]] : []);
+      expect(list).not.toHaveBeenCalled();
+      for (const mutation of mutations) expect(mutation).not.toHaveBeenCalled();
+    };
     let release!: () => void;
     const held = mutex.withKeyedLock("mem:graph-write", () => new Promise<void>(resolve => { release = resolve; }));
     await Promise.resolve();
@@ -41,10 +54,10 @@ it.each(["mem::graph-extract", "mem::graph-snapshot-rebuild"])(
       const result = await sdk.trigger(id, id === "mem::graph-extract"
         ? { deferIfBusy: true, observations: [] } : { onlyIfIndexUnavailable: true });
       expect(result).toEqual({ success: true, skipped: "graph_writer_busy" });
-      expect(get).not.toHaveBeenCalled(); expect(list).not.toHaveBeenCalled();
+      checkNoGraphWork();
     } finally { release(); await held; }
     await Promise.resolve();
-    expect(get).not.toHaveBeenCalled(); expect(list).not.toHaveBeenCalled();
+    checkNoGraphWork();
   },
 );
 

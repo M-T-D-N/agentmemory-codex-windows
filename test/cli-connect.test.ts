@@ -1,3 +1,4 @@
+import { expectedStdioLauncher } from "./helpers/connect-stdio.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -61,12 +62,13 @@ describe("agentmemory connect — dispatcher", () => {
         "openclaw",
         "openhuman",
         "pi",
+        "omp",
         "qwen",
         "warp",
         "zed",
       ].sort(),
     );
-    expect(ADAPTERS.length).toBe(21);
+    expect(ADAPTERS.length).toBe(22);
   });
 
   it("every adapter exposes detect() and install()", () => {
@@ -99,6 +101,7 @@ describe("agentmemory connect — claude-code adapter (mock filesystem)", () => 
     originalUserprofile = process.env["USERPROFILE"];
     process.env["HOME"] = tmpHome;
     process.env["USERPROFILE"] = tmpHome;
+    vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
     vi.resetModules();
   });
 
@@ -108,6 +111,7 @@ describe("agentmemory connect — claude-code adapter (mock filesystem)", () => 
     if (originalUserprofile !== undefined)
       process.env["USERPROFILE"] = originalUserprofile;
     else delete process.env["USERPROFILE"];
+    vi.unstubAllEnvs();
     rmSync(tmpHome, { recursive: true, force: true });
     vi.resetModules();
   });
@@ -137,8 +141,7 @@ describe("agentmemory connect — claude-code adapter (mock filesystem)", () => 
     expect(first.kind).toBe("installed");
 
     const config = JSON.parse(readFileSync(join(tmpHome, ".claude.json"), "utf-8"));
-    expect(config.mcpServers.agentmemory.command).toBe("npx");
-    expect(config.mcpServers.agentmemory.args).toContain("@agentmemory/mcp");
+    expect(config.mcpServers.agentmemory).toMatchObject(expectedStdioLauncher);
     expect(config.mcpServers.other.command).toBe("x");
 
     const second = await a.install({ dryRun: false, force: false });
@@ -486,12 +489,6 @@ describe("agentmemory connect — copilot-cli adapter (mock filesystem)", () => 
 });
 
 describe("agentmemory connect — stub adapters log + return stub", () => {
-  it("hermes adapter returns stub regardless of detect", async () => {
-    const { adapter } = await import("../src/cli/connect/hermes.js");
-    const result = await adapter.install({ dryRun: false, force: false });
-    expect(result.kind).toBe("stub");
-  });
-
   it("openhuman adapter returns stub", async () => {
     const { adapter } = await import("../src/cli/connect/openhuman.js");
     const result = await adapter.install({ dryRun: false, force: false });

@@ -2,6 +2,7 @@ import type { ArchiveState, ArchiveTarget, ExportData, Session } from "../types.
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { archiveTargetAddress, archiveTargetDigest, readOwnedArchiveTarget, validateArchiveState } from "./archive.js";
+import { withoutObservationBodyBinding } from "./observation-source.js";
 import { codexSessionForTransfer } from "../replay/codex-capture-state.js";
 
 const addressKey = (scope: string, id: string) => JSON.stringify([scope, id]);
@@ -40,6 +41,7 @@ function comparable(row: Record<string, unknown>, target: ArchiveTarget, incomin
     const { observationCount: _count, semanticGraphStatus: _status, ...content } = codexSessionForTransfer(row as unknown as Session);
     return content;
   }
+  if (target.kind === "observation") row = withoutObservationBodyBinding(row);
   if (target.kind === "memory" && !Array.isArray(row.sessionIds)) row = { ...row, sessionIds: [] };
   if (incoming.origin === undefined && (row.origin as { channel?: string } | undefined)?.channel === "import") {
     const { origin: _origin, ...rest } = row;
@@ -65,9 +67,23 @@ export async function collectArchiveExport(kv: StateKV, data: ExportData): Promi
   const selected = new Set(data.sessions.map(session => session.id));
   const result: ArchiveState[] = [];
   for (const state of states) {
-    if (state.target.kind === "session" && !selected.has(state.target.id) ||
-        state.target.kind === "observation" && !selected.has(state.target.sessionId!)) continue;
     const address = archiveTargetAddress(state.target), key = addressKey(address.scope, state.target.id);
+    const owner = state.target.kind === "session" ? state.target.id :
+      state.target.kind === "observation" ? state.target.sessionId : undefined;
+    if (owner && !selected.has(owner)) {
+      const excludesSessions = data.collectionPagination?.collections !== undefined &&
+        !data.collectionPagination.collections.includes("sessions");
+      if (data.pagination || excludesSessions) {
+        await readOwnedArchiveTarget(kv, state.target, address.scope, state.project);
+        continue;
+      }
+      throw Error("Archive export cannot find the original session");
+    }
+    if (!rows.has(key) && data.collectionPagination && state.target.kind !== "session" && state.target.kind !== "observation") {
+      // A selected collection page carries only the archive records for the rows it transfers.
+      await readOwnedArchiveTarget(kv, state.target, address.scope, state.project);
+      continue;
+    }
     if (!rows.has(key) || duplicates.has(key)) throw Error("Archive export requires its unique original target");
     await readOwnedArchiveTarget(kv, state.target, address.scope, state.project);
     result.push(state);

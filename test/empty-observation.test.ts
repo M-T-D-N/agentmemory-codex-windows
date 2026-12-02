@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { StateKV } from '../src/state/kv.js';
 import { KV } from '../src/state/schema.js';
 import { changeEmptyObservation } from '../src/functions/empty-observation.js';
-import { importExportData } from '../src/functions/export-import.js';
+import { captureExportData, importExportData } from '../src/functions/export-import.js';
 import { previewSessionForget } from '../src/functions/forget-preview.js';
 import { withObservationWrite, withObservationRecovery } from '../src/state/observation-write.js';
 import { getSearchIndex, setIndexPersistence } from '../src/functions/search.js';
@@ -25,6 +25,7 @@ function fixture() {
   const trigger = async ({ function_id: id, payload: p }: any): Promise<any> => {
     if (id === 'state::list_groups') return { groups: [...store.keys()] };
     const bucket = store.get(p.scope) ?? new Map();
+    if (id === 'state::list_keys') return { keys: [...bucket.keys()] };
     if (id === 'state::get') return structuredClone(bucket.get(p.key) ?? null);
     if (id === 'state::list') return structuredClone([...bucket.values()]);
     if (id === 'state::set') {
@@ -118,6 +119,42 @@ describe('recoverable empty observations through canonical state', () => {
     expect(() => f.kv.assertRecoveryImportAllowed({ memories: [{ id: 'mem_meta', emptyDeletion: {} }] })).toThrow('recovery metadata');
     const restarted = new StateKV(f.sdk); await restarted.initializeObservationRecovery();
     await expect(restarted.set(KV.graphEdges, 'edge', { sourceObservationIds: ['obs_empty'] })).rejects.toThrow('deleted observation');
+  });
+
+  it.each(['merge', 'skip'] as const)('keeps a prior observation deleted on %s import after restart', async strategy => {
+    const f = fixture();
+    await changeEmptyObservation(f.kv, request);
+    const restarted = new StateKV(f.sdk);
+    await restarted.initializeObservationRecovery();
+    const before = structuredClone(f.store);
+    const exportData = { ...importPayload([]), observations: { session: [f.empty] } };
+    await expect(importExportData(restarted, { strategy, exportData: exportData as never })).rejects.toThrow(/protected|recovery metadata|deleted observation/);
+    expect(f.store).toEqual(before);
+    expect(await restarted.get(KV.observations('session'), f.empty.id)).toBeNull();
+  });
+
+  it('refuses to label a dump that omits recoverable deletion history a full export', async () => {
+    const f = fixture();
+    await changeEmptyObservation(f.kv, request);
+    const restarted = new StateKV(f.sdk);
+    await restarted.initializeObservationRecovery();
+    await expect(captureExportData(restarted)).rejects.toThrow(/deletion history/);
+  });
+
+  it('preserves a deleted capture event after its observation has been removed', async () => {
+    const f = fixture();
+    const key = "cap_" + "a".repeat(40);
+    const marker = { key, state: "deleted", sessionId: "session", observationId: "old-id" };
+    f.store.set(KV.captureEvents("aa"), new Map([[key, marker]]));
+    const restarted = new StateKV(f.sdk);
+    await restarted.initializeObservationRecovery();
+    const before = structuredClone(f.store);
+    await expect(captureExportData(restarted)).rejects.toThrow(/deletion history/);
+    for (const [id, captureKey] of [["old-id", undefined], ["other-id", key]] as const) {
+      const data = { ...importPayload([]), observations: { session: [{ ...f.empty, id, captureKey }] } };
+      await expect(importExportData(restarted, { exportData: data as never })).rejects.toThrow(/deleted capture/);
+    }
+    expect(f.store).toEqual(before);
   });
 
   it('imports memory provenance that references an existing restored observation and session', async () => {

@@ -1,3 +1,4 @@
+import { listenForFetch } from "./helpers/http-port.js";
 import { describe, it, expect, afterEach } from "vitest";
 import { spawn } from "node:child_process";
 import { createServer, type Server } from "node:http";
@@ -38,12 +39,12 @@ function toolPayload(marker: string, extra: Record<string, unknown> = {}): strin
 }
 
 function spoolLines(dir: string, port: number): Array<{ eventId: string; body: Record<string, unknown> }> {
-  const file = join(dir, `local-${port}.jsonl`);
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf-8")
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => JSON.parse(l));
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter(name => name === `local-${port}.jsonl` ||
+    name.startsWith(`local-${port}.draining-`) && name.endsWith(".jsonl")).flatMap(name => {
+    try { return readFileSync(join(dir, name), "utf8").trim().split("\n").filter(Boolean).map(row => JSON.parse(row)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  });
 }
 
 async function waitFor(check: () => boolean, ms: number): Promise<boolean> {
@@ -63,7 +64,7 @@ describe("hooks capture when the server is unavailable", () => {
     server = undefined;
   });
 
-  async function startServer(status: number, received: Array<Record<string, unknown>>): Promise<number> {
+  async function startServer(status: number, received: Array<Record<string, unknown>>, reply?: string): Promise<number> {
     server = createServer((req, res) => {
       let body = "";
       req.on("data", (c) => (body += c));
@@ -72,10 +73,10 @@ describe("hooks capture when the server is unavailable", () => {
           received.push(JSON.parse(body));
         } catch {}
         res.writeHead(status, { "content-type": "application/json" });
-        res.end(JSON.stringify({ status: status === 201 ? "accepted" : "x" }));
+        res.end(reply ?? JSON.stringify({ status: status === 201 ? "accepted" : "x" }));
       });
     });
-    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", () => resolve()));
+    await listenForFetch(server);
     const addr = server.address();
     return typeof addr === "object" && addr ? addr.port : 0;
   }
@@ -117,7 +118,7 @@ describe("hooks capture when the server is unavailable", () => {
     expect(recs[0]!.eventId).not.toBe(recs[1]!.eventId);
   });
 
-  it("spools on a 5xx answer but not on a 4xx rejection", async () => {
+  it("spools on a 5xx answer but not on agentmemory's own rejection", async () => {
     const dir = mkdtempSync(join(tmpdir(), "am-hook-spool-"));
     const received: Array<Record<string, unknown>> = [];
     const port = await startServer(500, received);
@@ -129,10 +130,18 @@ describe("hooks capture when the server is unavailable", () => {
     server = undefined;
 
     const dir2 = mkdtempSync(join(tmpdir(), "am-hook-spool-"));
-    const port2 = await startServer(400, []);
+    const port2 = await startServer(400, [], JSON.stringify({ status: "rejected", error: "invalid eventId" }));
     const env2 = { AGENTMEMORY_URL: `http://127.0.0.1:${port2}`, AGENTMEMORY_CAPTURE_SPOOL_DIR: dir2 };
     expect((await runHook("post-tool-use.mjs", toolPayload("four-hundred"), env2)).exitCode).toBe(0);
     expect(spoolLines(dir2, port2)).toHaveLength(0);
+  });
+
+  it("spools when the HTTP worker answers 404 because the route is not registered", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "am-hook-spool-"));
+    const port = await startServer(404, [], "<no route>");
+    const env = { AGENTMEMORY_URL: `http://127.0.0.1:${port}`, AGENTMEMORY_CAPTURE_SPOOL_DIR: dir };
+    expect((await runHook("post-tool-use.mjs", toolPayload("no-route"), env)).exitCode).toBe(0);
+    expect(spoolLines(dir, port)).toHaveLength(1);
   });
 
   it("does not spool when the spool is turned off", async () => {
@@ -173,7 +182,7 @@ describe("hooks capture when the server is unavailable", () => {
       req.on("end", () => {
         received.push(JSON.parse(body));
         res.writeHead(201, { "content-type": "application/json" });
-        res.end("{}");
+        res.end(JSON.stringify({ status: "accepted", eventId: received.at(-1)?.eventId, bootId:"hooktest0001", durableAfterMs:60000 }));
       });
     });
     await new Promise<void>((resolve) => server!.listen(port, "127.0.0.1", () => resolve()));
@@ -203,10 +212,10 @@ describe("hooks keep accepted observations until the server saved them", () => {
           received.push(JSON.parse(body));
         } catch {}
         res.writeHead(201, { "content-type": "application/json" });
-        res.end(JSON.stringify({ status: "accepted", state: "completed", ...mark() }));
+        res.end(JSON.stringify({ status: "accepted", state: "completed", eventId: received.at(-1)?.eventId, ...mark() }));
       });
     });
-    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", () => resolve()));
+    await listenForFetch(server);
     const addr = server.address();
     return typeof addr === "object" && addr ? addr.port : 0;
   }
@@ -218,7 +227,7 @@ describe("hooks keep accepted observations until the server saved them", () => {
       .flatMap((f) => readFileSync(join(dir, f), "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l)));
   }
 
-  it("releases a kept observation on a later call once the window passed, without sending it again", async () => {
+  it("retains a delivered observation past its time window on the same boot without resending", async () => {
     const dir = mkdtempSync(join(tmpdir(), "am-hook-keep-"));
     const received: Array<Record<string, unknown>> = [];
     const port = await markServer(received, () => ({ bootId: "aaaaaaaaaaaaaaaaaaaaaaaa", durableAfterMs: 0 }));
@@ -231,7 +240,8 @@ describe("hooks keep accepted observations until the server saved them", () => {
     await new Promise((r) => setTimeout(r, 1100));
     expect((await runHook("post-tool-use.mjs", toolPayload("kept-two", { tool_use_id: "toolu_k2" }), env)).exitCode).toBe(0);
     const second = sentRecords(dir);
-    expect(second.map((r) => r.eventId)).toEqual([received[1]!.eventId]);
+    expect(second.map((r) => r.eventId).sort()).toEqual(received.map((r) => r.eventId).sort());
+    expect(new Set(second.map((r) => r.eventId)).size).toBe(2);
     await new Promise((r) => setTimeout(r, 500));
     expect(received).toHaveLength(2);
   });
@@ -251,7 +261,7 @@ describe("hooks keep accepted observations until the server saved them", () => {
     expect(spoolLines(dir, port)).toHaveLength(0);
   });
 
-  it("keeps nothing when the server sends no boot id", async () => {
+  it("preserves the pending capture when the server sends no durable receipt or boot id", async () => {
     const dir = mkdtempSync(join(tmpdir(), "am-hook-keep-"));
     const received: Array<Record<string, unknown>> = [];
     const port = await markServer(received, () => ({}));
@@ -259,7 +269,7 @@ describe("hooks keep accepted observations until the server saved them", () => {
     expect((await runHook("post-tool-use.mjs", toolPayload("old-server"), env)).exitCode).toBe(0);
     expect(received).toHaveLength(1);
     expect(sentRecords(dir)).toHaveLength(0);
-    expect(spoolLines(dir, port)).toHaveLength(0);
+    expect(spoolLines(dir, port)).toHaveLength(1);
   });
 
   it("keeps nothing when the spool is turned off", async () => {

@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import { queryAudit } from "../src/functions/audit.js";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { mkdtemp, mkdir, writeFile, appendFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 import { registerApiTriggers } from "../src/triggers/api.js";
 import { registerMcpEndpoints } from "../src/mcp/server.js";
-import { KV, STREAM } from "../src/state/schema.js";
+import { onLiveEvent, type LiveEvent } from "../src/viewer/live-events.js";
+import { KV } from "../src/state/schema.js";
 import { registerObserveFunction } from "../src/functions/observe.js";
 import { getSearchIndex, setIndexPersistence } from "../src/functions/search.js";
 import { IndexPersistence } from "../src/state/index-persistence.js";
@@ -23,14 +24,15 @@ describe("official Codex owner reconciliation entry point", () => {
   function register(secret: string | undefined = "test-only-secret", pending?: (request: {sessionId:string;project:string;promptTurnId:string}) => boolean) {
     sdk = mockSdk({ looseTrigger: true });
     registerApiTriggers(sdk as never, kv as never, async () => ({ context: "", blocks: 0, tokens: 0 }), secret, undefined, undefined, undefined, undefined, undefined, undefined, pending);
-    registerMcpEndpoints(sdk as never, kv as never);
+    registerMcpEndpoints(sdk as never, kv as never, secret);
   }
   const call = (body = {}, authorization = "Bearer test-only-secret") => sdk.trigger("api::session::start", {
     headers: { authorization }, body: { ...base, ...body },
   }) as Promise<any>;
   async function sessions() {
-    const result = await sdk.trigger("mcp::tools::call", { headers: {},
+    const result = await sdk.trigger("mcp::tools::call", { headers: { authorization: "Bearer test-only-secret" },
       body: { name: "memory_sessions", arguments: { project: "a" } } }) as any;
+    expect(result.status_code).toBe(200);
     return JSON.parse(result.body.content[0].text).sessions;
   }
   beforeEach(async () => {
@@ -232,8 +234,8 @@ describe("official Codex owner reconciliation entry point", () => {
     expect(await kv.list(KV.observations("native-a"))).toHaveLength(2);
   });
   it.each([false, true])("initializes and catches up through the service drain (storage outage: %s)", async failIndexSave => {
-    const events: Array<{ item_id: string; group_id: string }> = [];
-    sdk.registerFunction("stream::set", async payload => { events.push(payload as never); });
+    const events: LiveEvent[] = [];
+    onTestFinished(onLiveEvent(event => events.push(event)));
     await kv.update(KV.sessions, "native-a", [{ type: "set", path: "agentId", value: "codex-global" }]);
     await kv.set(KV.observations("native-a"), "obs-a", { id: "obs-a", sessionId: "native-a", title: "prompt_submit",
       narrative: "preserved", timestamp: "2026-09-07T08:14:03Z", agentId: "codex-global", type: "conversation", facts: [], concepts: [], files: [], importance: 5 });
@@ -274,8 +276,14 @@ describe("official Codex owner reconciliation entry point", () => {
       expect(await call({ action: "capture-source" })).toMatchObject({ status_code: 200, body: { inserted: 0, indexPending: false } });
     }
     expect(events).toHaveLength(2);
-      expect(events.every(event => event.group_id === STREAM.viewerGroup)).toBe(true);
-    expect(new Set(events.map(event => event.item_id)).size).toBe(2);
+    for (const event of events) {
+      expect(event).toMatchObject({ type: "compressed_observation", data: { type: "compressed", sessionId: "native-a" } });
+      const observation = event.data.observation as { id: string };
+      expect(event.id).toBe("compressed-" + observation.id);
+      expect(observation).not.toHaveProperty("source");
+      expect(observation).not.toHaveProperty("logicalBodyBinding");
+    }
+    expect(new Set(events.map(event => event.id)).size).toBe(2);
     expect(await kv.get(KV.sessions, "native-a")).toMatchObject({ observationCount: 2, codexNativeCapture: { status: "caught_up", indexPending: false } });
     expect(await call({ action: "capture-source", project: "other" })).toMatchObject({ status_code: 409 });
     expect(await call({ action: "capture-source" }, "")).toMatchObject({ status_code: 401 });

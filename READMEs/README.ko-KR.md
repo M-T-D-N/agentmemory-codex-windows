@@ -1,98 +1,41 @@
 # Windows용 Codex AgentMemory
 
-> **Preview.19/r269 공개 완료.** [고정 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19)의 네 파일을 내려받아 크기와 SHA-256을 검증했습니다. Payload 빌드 소스는 `7e66cd75702222aece989ac1c6be4c73aa004e7d`, 공개 tag 소스는 `0d9ec592c127eb4c93479452d191b67b0baf3576`이며 [해당 Windows CI](https://github.com/M-T-D-N/agentmemory-codex-windows/actions/runs/41381747290)가 통과했습니다. 이후 main의 문서 전용 커밋과 CI는 별도이며 확정 결과는 Release에 기록합니다. 기존 tag와 바이너리는 재빌드하지 않습니다. [검증 범위와 제한](../docs/PREVIEW_19.md#r269-local-qualification-2026-11-02)을 확인하세요.
+[English](../README.md) · [日本語](README.ja-JP.md) · [설치·갱신 절차](../INSTALL_FOR_AGENTS.md)
 
-> **과거 preview.18/r225:** [고정 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.18)에서 검증한 네 자산·해시·설치 안내를 확인하세요. 배포 tag는 `6359546a`, payload source는 `3632849b`입니다. 현재 main의 공개 후 문서 커밋과 해당 CI는 별도이며 기존 바이너리의 빌드 원본을 바꾸지 않습니다.
+현재 공개된 최신 Windows 시험판은 **preview.19 / r269**이며 AgentMemory 0.9.30을 포함합니다. 설치하려면 같은 Release의 런처, ZIP, 설명 파일과 체크섬을 함께 사용하세요. [preview.19 다운로드](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [해당 버전 설치 안내](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md)
 
-<p align="center">
-  <img src="../assets/readme-banner.svg" alt="AgentMemory for Codex on Windows" width="1120" />
-</p>
+**배포 후보는 preview.21 / r294**(`0.1.0-preview.21`)입니다. 기준은 업스트림 AgentMemory 0.9.34와 데이터 계약 버전 5입니다. 직접 갱신 대상은 AgentMemory 0.9.30 기반의 비공개 관리 설치 preview.20 / r293입니다. 공개 시 preview.21 Release에서 배포물의 소스 커밋, 해당 CI 실행과 다운로드 파일의 해시를 확인할 수 있습니다. [공개 후 preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [업스트림 소스](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [변경 이력](../CHANGELOG.md)
 
-OpenAI Codex Desktop와 Codex CLI를 위한 독립 Windows 네이티브 AgentMemory
-다운스트림입니다.
+## 설치 형태 선택
 
-[English](../README.md) | [한국어](README.ko-KR.md) | [日本語](README.ja-JP.md)
+공개판을 설치하려면 위의 고정 설치 안내를 따르세요. 아래는 0.9.34 설치 소스에서 확인할 수 있는 진입점입니다.
 
-[빌드 없이 설치](#빌드-없이-설치하기) · [운영 가이드](../packaging/windows-codex/README.md) · [검증 범위](#검색필터인덱스의-동작과-검증-범위) · [릴리스 변경](../CHANGELOG.md)
+| 현재 상태 | 대상과 처리 방식 |
+|---|---|
+| 새 설치 | 빈 설치 경로와 프로젝트 레지스트리를 지정합니다. 기본 실행은 준비·활성화·서비스 확인까지 수행합니다. 단계를 나누려면 `-Fresh`로 준비한 다음 `-ActivatePrepared`로 활성화합니다. |
+| 기존 Windows 관리 설치(r293 포함) | **기존 설치 경로**에서 일반 갱신을 먼저 미리 봅니다. 설치 신원, 직전 버전, 데이터 계약과 해시를 대조한 뒤 같은 설치가 소유한 데이터·인증·예약 작업을 유지하면서 런타임을 갱신하는 경로입니다. r293 → 0.9.34 운영 갱신은 최종 후보로 별도 확인해야 합니다. |
+| 업스트림 원본 설치 | 0.9.29부터 후보 호환 버전(현재 0.9.34)까지의 정식 패키지와 원래 홈·런타임·파일 저장소를 **별도 빈 설치 경로**와 구분합니다. 원본 작성 프로세스가 종료됐는지 증명하고 구성과 `state_store.db` **디렉터리**를 확인한 뒤 복사합니다. 지원하는 로컬 native·Compose 형태만 해당하며 Redis·Docker·소유 불명 자료에는 별도 이관이 필요합니다. |
+| standalone MCP나 npm 패키지만 있음 | 패키지나 `standalone.json` 한 개로 기존 전체 저장소를 식별할 수 없습니다. 원본을 보존하세요. worker에 연결되지 않은 standalone 세션에서는 완전한 이식용 백업을 만들 수 없습니다. |
 
-> [!IMPORTANT]
-> 이 저장소는 공개된 Technical Preview `0.1.0-preview.19`의 소스입니다.
-> [AgentMemory](https://github.com/rohitg00/agentmemory) `v0.9.30`를 기반으로
-> 하지만 공식 upstream 저장소나 `@agentmemory/*` npm 배포본이 아니며,
-> upstream 지원을 약속하지 않습니다. upstream `npx` 명령이나 호환성용
-> 플러그인 manifest를 아래 Windows 빌드·설치 절차 대신 사용하지 마세요.
+기준 환경은 Windows 11 x64, Windows PowerShell 5.1, Node.js 24+입니다. 신규 설치 기본값에서 REST·stream·viewer·Windows MCP는 루프백 **3111–3114**, 엔진은 **49134**를 씁니다. 설치기가 실제 포트와 경로를 대조합니다. Daemon·Watchdog 예약 작업과 로컬 DPAPI 인증은 현재 사용자 소유입니다. 로컬 Qwen은 선택 기능으로 그래프 추출에 사용합니다. Codex Desktop과 Codex CLI는 같은 관리 훅과 루프백 MCP 등록을 사용합니다. [설치 옵션과 복구 범위](../INSTALL_FOR_AGENTS.md) · [운영 안내](../packaging/windows-codex/README.md)
 
-개발 안내: 이 다운스트림은 AI가 생성하고 사용자가 시험했습니다. [전체
-고지](#ai-개발-고지)를 확인하세요.
+## 수집·검색·그래프 변경점
 
-## 공개된 preview.19 / r269
+업스트림에는 상태를 유지하지 않는 `POST /agentmemory/mcp`가 추가됐고, 핵심 도구 9개에 `memory_lesson_recall`이 포함됐습니다. Windows 관리형 Codex 연결은 별도로 인증하는 루프백 `/mcp`를 사용합니다. 소스에는 MCP 도구 58개, 리소스 6개, 프롬프트 3개, 스킬 17개가 정의돼 있습니다. HTTP 메서드와 경로를 한 쌍으로 세면 REST 엔드포인트가 153개입니다. MCP용 HTTP 경로 9개는 [API 참조](../plugin/skills/agentmemory-rest-api/REFERENCE.md)에 별도로 나옵니다. 관리형 훅 4개가 세션·사용자 입력·최종 응답을 원문 관측에 연결합니다. 프로젝트와 에이전트 범위를 지키며, 키워드·저장 그래프·선택적 벡터 검색은 각각 준비 상태가 다를 수 있습니다.
 
-호환성 0.9.30, engine/SDK 0.22.1, data contract 5는 유지합니다.
-[변경·설치·갱신·복구·검증 범위](../docs/PREVIEW_19.md)를 확인하세요.
-기존 preview.18 자산과 고정 설치 안내는 역사 자료로 보존합니다.
+번들 훅과 Pi·OMP·DSH 커넥터는 로컬 대기열이 켜져 있으면 개인정보 필터를 거친 이벤트를 먼저 저장한 뒤 전송합니다. 응답을 받기 전에 종료돼도 다음 실행에서 같은 이벤트 ID로 다시 보낼 수 있습니다. 후속 훅이 없어도 실행 중인 워커가 대기 중인 입력을 다시 처리합니다. 관리형 파일 저장소에서 관측 저장을 확인하거나 해당 이벤트를 원문 수집기가 맡았다는 처리 기록을 확인하면 대기 사본을 정리합니다. 예전 기록에 당시 원문을 식별할 정보가 없으면 해당 입력은 대기열에 남아 용량을 사용합니다. 대기열 용량과 거부된 이벤트는 `/agentmemory-status`에서 확인할 수 있습니다.
 
-## 처음 시작하기
+0.9.34에서 새로 만드는 업스트림 그래프 검색 인덱스는 상태 범위 64개로 나뉩니다. 예전에 만든 단일 범위 인덱스는 명시적으로 이관하기 전까지 유지되며 구버전은 새 구조를 읽을 수 없습니다. 인덱스는 파생 자료입니다. 검색이나 그래프 표본 한 건만으로 전체 추출·백업의 완전성을 판단할 수 없습니다. 대규모 그래프 재색인은 운영 전환과 분리해 진행합니다. [인덱스 이관 안내](../docs/reliability/graph-index-migration.md)
 
-1. Windows x64, Node.js 24+, Windows PowerShell 5.1과 Codex desktop을 확인하고 [고정 버전 설치 가이드](../packaging/windows-codex/npm/README.md)를 따르세요. 빌드된 실행본이 제공되므로 소스 빌드는 선택 사항입니다.
-2. 설치 경로를 dry-run으로 확인한 뒤 `--execute`를 사용하세요. 빈 대상은 기본 경로에서 준비·활성화·서비스 확인을 진행합니다. `--fresh`와 `--activate-prepared`로 단계를 나눌 수도 있습니다. 서비스 확인 뒤 Codex MCP를 연결하세요.
-3. 실패하면 [지원 안내](../SUPPORT.md)에 따라 버전과 실패 단계, 민감정보를 지운 짧은 오류를 알려주세요. 기억 데이터베이스나 인증정보는 첨부하지 마세요.
+## 검증·지원 범위
 
-## 이 공개판이 제공하는 것
+0.9.34의 새 설치·관리 갱신·정상 재시작·고정된 기동 전 실패 복구와 실제 native Codex·운영 Qwen 결과에는 최종 소스와 배포물의 영수증이 필요합니다. 엔진 기동을 시도했거나 데이터 계약이 바뀌면 자동 복구를 보류하고 데이터를 보존할 수 있습니다. 이전 실패와 미실행 항목은 해당 버전 기록에 남아 있습니다. [공개 r269 검증](../docs/PREVIEW_19.md) · [r288–r292 검증 및 실패 이력](../docs/PREVIEW_20.md)
 
-- `SessionStart`, `UserPromptSubmit`, `Stop`, `SessionEnd` 네 개의 관리형
-  Codex 훅으로 메인 에이전트의 정상 사용자 입력과 최종 답변을 수집합니다.
-- 주변 UI 상태, 제목·fork 트래픽, 알려진 내부 호스트 프롬프트, subagent
-  트래픽은 영속 수집에서 제외합니다.
-- 쓰기·삭제·curation·provenance는 정확한 현재 프로젝트 범위로 제한합니다.
-- 감사 기록과 dry-run을 갖춘 대상 한정 live graph provenance 정정을 지원합니다.
-  여러 source group을 수동 graph write에 사용할 때는 각 node·edge에 0부터 시작하는
-  `sourceIndexes`를 지정하거나, 의도적인 공유 출처임을 `sharedSources: true`로
-  명시해야 합니다.
-- 정확한 ID·버전·graph cursor를 보존하는 검증된 빈 observation의 삭제·복구를
-  기존 REST forget endpoint에서 지원합니다.
-- 프로젝트 간 읽기는 제한된 수량으로 수행하고 출처 프로젝트를 표시하며,
-  wildcard 쓰기는 허용하지 않습니다.
-- 선택적으로 인증정보가 없는 loopback 전용 로컬 Qwen을 typed graph 추출에만
-  사용합니다. 다른 LLM 기능은 noop provider를 사용하고 외부 fallback은 꺼 둡니다.
-- 지원 프로필은 인증된 loopback MCP endpoint를 사용하며, stdio launcher는
-  호환성 경로로만 패키징합니다.
+소스 빌드는 iii 0.25.1, Windows용으로 패치한 State 0.22.22, HTTP 0.22.8 및 일치하는 네이티브 소스 자료가 필요합니다. 공개 preview.19 사용자는 해당 버전의 빌드 완료 패키지를 받으면 됩니다. 지원 요청에는 버전·실패 단계·종료 코드·민감값을 가린 오류만 기입하세요. Windows 어댑터는 Codex로 개발했으며 검증 범위는 각 기록에 표시합니다. [빌드 절차](../INSTALL_FOR_AGENTS.md#2-verify-the-source-checkout) · [지원](../SUPPORT.md) · [보안](../SECURITY.md) · [원저작자 고지](../NOTICE) · [라이선스](../LICENSE)
 
-upstream 호환 소스 surface에는 58 MCP tools, 6 resources, 3 prompts,
-port 3111의 143 REST endpoints, 12 portable hooks, 17 skills가 있습니다.
-지원 Windows 프로필은 위 네 개의 관리형 훅만 의도적으로 활성화합니다.
+## 공개 preview.19의 참고 동작
 
-감사 목적의 MCP `memory_recall`, `memory_smart_search`, `memory_timeline`에는
-`trackAccess: false`를 지정할 수 있습니다. 조회 횟수에 따른 강화만 끄며,
-프로젝트 경계·가시성·삭제 복구 보호는 유지합니다. 기본값은 true입니다.
-그래프 조회 색인은 정본 그래프와 같은 iii 저장소에 있습니다. 색인이 없거나
-오래되면 경고와 제한된 snapshot을 반환하며, 명시적 snapshot rebuild로 갱신합니다.
-
-공개판 변경은 [변경 기록](../CHANGELOG.md)에 정리합니다. 소스 tag는 공개판을,
-각 빌드 manifest는 해당 산출물의 검증 개정을 식별합니다.
-
-## 과거 preview.18 검증 및 운영 안내
-
-preview.18/r225는 검토된 r223 구현을 포함해 공개됐습니다. r223 기준 검사는 4,618건 통과·기존 조건부 생략 38건이며, 신규 패키지의 정확한 소스·설치/운영 재검증·CI·자산 해시는 최종 Release에서 별도로 확인하세요. [설치·갱신·제거·복구·검증 범위와 제한](../docs/PREVIEW_18.md)을 따릅니다.
-
-## preview.16의 변경점
-
-메모리 교체·slot 갱신·import·삭제의 프로젝트와 agent 소유 경계를 강화하고,
-보관·진행 중 import 필터를 최근 결과 제한 전에 적용합니다. 세션 요약은 정본의
-수량과 원문 digest가 일치할 때만 표시합니다. 장기 세션 경고는 마지막 활동을
-기준으로 판정합니다. E2E는 전송 전 쓰기 의도를 기록하고 실제 서버 완료를
-확인한 뒤 정리하며, 본문 중단·전송 오류·JSON 해석 오류를 구분합니다.
-설치 백업 정리와 빌드 임시 자료의 수명주기도 보완했습니다. 최종 패키지의
-시험 결과와 미실행 범위는 해당 릴리스 설명에 기록합니다.
-
-## preview.15의 변경점
-
-AgentMemory 0.9.30과 iii engine/SDK 0.22.1을 반영했습니다. 신규 설치·관리형 갱신·
-지원 원본 인계를 하나의 설치기로 처리하며 정본 데이터와 인증·출처를 보존합니다.
-패치된 engine은 관리형 쓰기의 파일 flush를 기다리고, viewer 복구는 제한된 key page로
-읽습니다. 의도적으로 제외한 수집을 오류로 쌓지 않고 일반 LLM과 graph provider 상태를
-구분합니다. 성공한 빌드의 호출 전용 임시 자료는 정리하며 실패 자료는 보존합니다.
-실제 Windows 설치·재시작·원본 인계·실패 복구 시험을 수행했으며, 검증 범위와
-정전 복구·서명·다른 PC의 미검증 한계는 [변경 기록](../CHANGELOG.md)에 남깁니다.
+아래는 0.9.30 계열 공개판의 검색 범위·확인된 지연·그래프 기동 조건을 남긴 기록입니다. 0.9.34 검증은 위의 구분을 따릅니다.
 
 ## 검색·필터·인덱스의 동작과 검증 범위
 
@@ -139,148 +82,3 @@ Windows 어댑터는 Qwen이 꺼져 있고 기존 선택 기준상 처리할 obs
 해당 LocalAI 설치가 없는 환경에서는 실행 중인 provider를 이용하는 기존 방식이 유지됩니다.
 이 공개판에는 호스트 프로그램이나 모든 PC에 적용할 GPU/RAM 기준을 포함하지
 않습니다. provider 없는 수동 curation과 구조적 graph 추출도 사용할 수 있습니다.
-
-## 버전 구분
-
-| 구분 | 값 | 의미 |
-|---|---:|---|
-| 다운스트림 공개 버전 | `0.1.0-preview.19` | 버전 소스 tag와 고정 설치 자산 |
-| AgentMemory 호환 버전 | `0.9.30` | CLI, MCP, package, API, export, 설치 runtime 호환성 |
-| 검증 개정 | 빌드 manifest | 내부 빌드 provenance이며 공개 버전이 아님 |
-| iii engine | `0.22.1` | 빌드 중 SHA-256을 확인하는 고정 Windows 입력 |
-
-정확한 upstream tag, commit, tree, 원본 package hash는
-[`upstream-source.json`](../upstream-source.json)에 기록되어 있습니다.
-
-## 빌드 없이 설치하기
-
-preview.19의 버전 tag·다운로드 자산·CI 결과는 해당 Release에서 확인하고, 네 자산이 모두 일치할 때만 설치하세요.
-과거 preview.16을 사용하는 경우에는 해당 공개판에 포함된 안내를 사용하고
-다른 버전의 실행기와 ZIP을 혼합하지 않습니다.
-
-일치하는 preview.19 GitHub Release의 ZIP 또는 버전이 고정된 TGZ 실행기와
-[npm/npx 설치 안내](../packaging/windows-codex/npm/README.md)를 사용합니다.
-Windows x64, Node.js 24 이상, Codex가 필요합니다. 업스트림을 먼저 설치할 필요는 없습니다.
-기본 명령은 dry-run이며 `--execute`로 빈 대상의 설치·활성화·서비스 확인을 진행합니다.
-기존 관리형 설치는 같은 루트에서 갱신하고, 원본 0.9.29/0.9.30 파일 저장소는
-원본 package·data·설정 경로를 지정해 인계할 수 있습니다. 더 최신인 미지원 원본을 자동으로 내리지 않습니다.
-기존 설치의 업데이트는 같은 설치 루트를 사용합니다. GitHub TGZ는 별도의
-npm 레지스트리 게시 없이 npm으로 실행할 수 있습니다.
-npm 12는 원격 TGZ를 기본 차단하므로 설치 명령의 `--allow-remote=root`로
-명시한 실행기를 해당 호출에서 허용합니다. 전역 npm 설정은 바꾸지 않습니다.
-[npm 정책](https://docs.npmjs.com/cli/install/#allow-remote)
-
-## 소스 빌드 요구 환경
-
-- PowerShell 5.1 이상이 있는 Windows; 현재 공개판은 Windows 11에서 검증
-- Node.js 24 이상
-- HTTP 회귀 테스트용 PATH의 Python 3 (CI는 Python 3.12 사용)
-- 저장소가 고정한 pnpm `11.25.0`
-- [`third-party-inputs.json`](../packaging/windows-codex/config/third-party-inputs.json)의
-  SHA-256과 일치하는 다운스트림 패치 적용 iii engine `0.22.1` Windows 실행 파일
-
-npm 실행기는 미리 빌드한 ZIP을 받습니다. 실행 파일에 Authenticode 서명은 없으며,
-고정된 ZIP SHA-256과 파일별 manifest로 무결성을 확인합니다.
-
-## 소스에서 빌드하기
-
-공개된 버전 tag의 사본에서 Windows PowerShell로 실행합니다. 출력 폴더는 미리 존재하면 안 됩니다.
-
-```powershell
-git clone --branch v0.1.0-preview.19 https://github.com/M-T-D-N/agentmemory-codex-windows.git
-Set-Location agentmemory-codex-windows
-
-& .\packaging\windows-codex\Build-WindowsCodex.ps1 `
-  -OutputDirectory D:\staging\agentmemory-codex `
-  -IiiEnginePath D:\inputs\iii-0.22.1.exe `
-  -ScratchDirectory D:\staging\agentmemory-build-temp `
-  -ReleaseRevision r199
-```
-
-정상 빌드는 native 입력 hash, 고정 lockfile, skill 일관성, typecheck, build,
-package test, Codex adapter test, production dependency tree와 전체 immutable-file
-manifest를 확인합니다.
-
-installer는 기본적으로 dry-run이며 파일 hash, 소유권, 정확한 경로와 기존 설치
-상태만 확인합니다. `-Execute`를 사용하기 전에 영문
-[`Windows/Codex 운영 가이드`](../packaging/windows-codex/README.md)의 build,
-cutover, rollback, 보존, 인증 계약을 전부 검토하세요.
-
-> [!WARNING]
-> 이 installer는 소유권이 확인된 관리형 AgentMemoryCodex 서비스 배치를
-> 대상으로 합니다. 무관한 폴더에 적용하거나 build 산출물을 사용자 데이터로
-> 취급하지 마세요. 정본 `data`, 비밀정보, log, task identity, rollback 자료는
-> 서로 독립된 수명주기를 가집니다.
-
-## 기존 설치 업데이트
-
-공개 tag의 소스와 새 staging 폴더에서 빌드하세요. 이미 설치한 개정과 다른
-`-ReleaseRevision rN`을 선택합니다. 예시의 `r83`은 빌드 표기이며 기존 r83
-runtime을 덮어쓸 권한을 뜻하지 않습니다. 동일한 소유 설치 경로에서 dry-run을
-실행하고 predecessor·target을 확인한 뒤 승인된 cutover·rollback 절차를 따릅니다.
-정본 데이터·비밀정보·인스턴스 정보는 설치 위치에 보존합니다. 이번 공개판에서
-제외한 과거 일회성 session-stub migration은 실행하지 않습니다.
-[에이전트 설치 안내](../INSTALL_FOR_AGENTS.md)에 상세 절차가 있습니다.
-
-## 개인정보·보안 경계
-
-- 지원 프로필의 MCP와 서비스 트래픽은 인증된 loopback endpoint에 머뭅니다.
-- 선택형 Qwen provider는 인증정보 없는 loopback HTTP만 허용하며 graph 추출로
-  기능이 제한됩니다.
-- 공개 소스에는 memory database, session transcript, 사용자 export, API key,
-  생성 installer, 개인 개발 Git 이력이 포함되지 않습니다.
-- 보안 문제는 GitHub 비공개 취약점 신고 기능으로 제보합니다. 자세한 내용은
-  [`SECURITY.md`](../SECURITY.md)를 확인하세요.
-
-## 저장소 구성
-
-| 경로 | 역할 |
-|---|---|
-| `src/` | AgentMemory 호환 소스 |
-| `packaging/windows-codex/` | 지원 대상 Windows/Codex adapter, builder, installer, test |
-| `plugin/` | 소스 build에 포함되는 upstream 호환 자산; 지원 설치 경로는 아님 |
-| `test/` | 단위·보안 회귀 test |
-| `benchmark/`, `eval/` | upstream 유래 harness와 과거 참고 결과; Windows 공개판 검증 결과는 아님 |
-| `integrations/` | 호환성 integration이며 별도 다운스트림 지원 제품은 아님 |
-| `upstream-source.json` | 정확한 upstream provenance |
-
-upstream 홍보 website, cloud 배포 예제, 그 밖의 upstream 언어 사본, 생성 build 산출물,
-개인 monorepo 이력은 공개하지 않습니다. 단, 네 cloud 진입점 소스는 비밀 출력 회귀검사에 필요해 보존하며 cloud 운영 지원을 뜻하지 않습니다. 과거 benchmark 자료는
-재현 참고용으로만 남기며, 그 수치는 이 다운스트림 공개판의 성능 주장이 아닙니다.
-
-## 개발 검증
-
-```powershell
-pnpm install --frozen-lockfile
-pnpm run skills:check
-pnpm run typecheck
-pnpm run build
-pnpm test
-```
-
-Windows 어댑터·패키징 검사는
-[설치 runbook의 소스 검사 절차](../INSTALL_FOR_AGENTS.md#2-verify-the-source-checkout)를 따르세요.
-현재 `test-suites.json`의 adapter/packaging 목록을 읽고, integration/curation을
-비활성화한 상태에서 명시적인 합성 시험 임시 폴더를 사용합니다.
-
-package manifest는 upstream `@agentmemory/*` 이름으로 실수로 배포되는 것을 막기
-위해 `private`로 설정되어 있습니다. 기여 방법은
-[`CONTRIBUTING.md`](../CONTRIBUTING.md), 다운스트림 변경 기록은
-[`CHANGELOG.md`](../CHANGELOG.md)를 확인하세요.
-
-## AI 개발 고지
-
-다운스트림 변경 대부분은 사용자가 제공한 요구사항과 반복적인 수용 요청에 따라
-OpenAI Codex가 작성·수정했습니다. 저장소 소유자는 소스 코드를 직접 읽거나
-검토하지 않았습니다. 검증은 소유자의 Windows/Codex 환경에서 수행한 자동화
-테스트와 실제 기능 시험을 근거로 합니다. 독립적인 제3자 코드 검토나 보안 감사는
-수행되지 않았습니다.
-
-**요약:** AI가 생성하고 사용자가 시험했으며, 수동 코드 리뷰를 거치지 않았습니다.
-
-## Upstream 표기와 라이선스
-
-이 다운스트림은 Rohit Ghumare와 기여자들의 AgentMemory를 기반으로 합니다.
-표기와 정확한 원본 정보는 [`NOTICE`](../NOTICE)와
-[`upstream-source.json`](../upstream-source.json)에 있으며, 코드는
-[Apache License 2.0](../LICENSE)으로 제공됩니다.

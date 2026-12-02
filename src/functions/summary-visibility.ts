@@ -29,7 +29,7 @@ export function isCurrentSessionSummary(
 }
 
 export async function readVisibleSessionSummary(
-  kv: StateKV,
+  kv: Pick<StateKV, "get" | "list">,
   session: Session,
   archived: ArchiveVisibility,
   agentId?: string,

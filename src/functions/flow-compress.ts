@@ -1,9 +1,26 @@
 import type { IIIClient } from "iii-sdk";
-import type { StateKV } from "../state/kv.js";
+import { collectAll, type StateKV } from "../state/kv.js";
 import { KV, generateId } from "../state/schema.js";
-import type { Action, ActionEdge, RoutineRun, MemoryProvider } from "../types.js";
+import { withKeyedLock } from "../state/keyed-mutex.js";
+import { sharesMemoryScope, supersededAt } from "../state/memory-utils.js";
+import type { Action, ActionEdge, Memory, RoutineRun, MemoryProvider } from "../types.js";
+import { getAgentId } from "../config.js";
 import { isNoopProvider } from "../providers/capabilities.js";
-import { recordAudit } from "./audit.js";
+import { logger } from "../logger.js";
+import { safeAudit } from "./audit.js";
+import { indexMemory, unindexMemory } from "./search.js";
+import { memoryTitleFromContent } from "./remember.js";
+
+type FlowMemory = Memory & { metadata?: { flowCompressed?: boolean; actionCount?: number; actionIds?: string[] } };
+
+function isExactScope(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 512 &&
+    value !== "*" && value === value.trim();
+}
+
+function flowKey(ids: string[]): string {
+  return [...new Set(ids)].sort().join("\n");
+}
 
 const FLOW_COMPRESS_SYSTEM = `You are a workflow summarizer. Given a completed action chain, produce a concise summary capturing:
 1. The overall goal and outcome
@@ -26,15 +43,26 @@ export function registerFlowCompressFunction(
   provider: MemoryProvider,
 ): void {
   sdk.registerFunction("mem::flow-compress", 
-    async (data: { runId?: string; actionIds?: string[]; project?: string }) => {
+    async (data: { runId?: string; actionIds?: string[]; project?: string; agentId?: string }) => {
       if (isNoopProvider(provider)) {
-        return {
-          success: false,
-          disabled: true,
-          error: "flow compression requires an enabled LLM provider",
-          compressed: 0,
-        };
+        return { success: false, disabled: true, error: "flow compression requires an enabled LLM provider", compressed: 0 };
       }
+      if (data.runId !== undefined && typeof data.runId !== "string") {
+        return { success: false, error: "runId must be a string" };
+      }
+      if (
+        data.actionIds !== undefined &&
+        (!Array.isArray(data.actionIds) || data.actionIds.some((id) => typeof id !== "string"))
+      ) {
+        return { success: false, error: "actionIds must be an array of strings" };
+      }
+      if (data.project !== undefined && !isExactScope(data.project)) {
+        return { success: false, error: "project must identify one project" };
+      }
+      if (data.agentId !== undefined && !isExactScope(data.agentId)) {
+        return { success: false, error: "agentId must identify one agent" };
+      }
+      const agentId = data.agentId ?? getAgentId();
       let actionsToCompress: Action[] = [];
 
       if (data.runId) {
@@ -74,11 +102,15 @@ export function registerFlowCompressFunction(
         };
       }
 
+      const project = data.project ?? doneActions[0].project;
+      if ((project !== undefined && !isExactScope(project)) || doneActions.some(a => a.project !== project)) {
+        return { success: false, error: "all completed actions must belong to the same project" };
+      }
       const allEdges = await kv.list<ActionEdge>(KV.actionEdges);
       const relevantIds = new Set(doneActions.map((a) => a.id));
       const relevantEdges = allEdges.filter(
         (e) =>
-          relevantIds.has(e.sourceActionId) ||
+          relevantIds.has(e.sourceActionId) &&
           relevantIds.has(e.targetActionId),
       );
 
@@ -90,60 +122,96 @@ export function registerFlowCompressFunction(
           prompt,
         );
         if (!response.trim()) {
-          return {
-            success: false,
-            error: "compression provider returned an empty response",
-            compressed: 0,
-          };
+          return { success: false, error: "compression provider returned an empty response", compressed: 0 };
         }
         const summary = parseFlowSummary(response);
-        if (
-          !summary.goal?.trim() &&
-          !summary.outcome?.trim() &&
-          !summary.steps?.trim() &&
-          !summary.discoveries?.trim() &&
-          !summary.lesson?.trim()
-        ) {
+        const content = formatSummary(summary);
+        if (!content) {
+          logger.warn("Flow summary had no recognized sections; nothing stored", {
+            actionCount: doneActions.length,
+          });
           return {
             success: false,
-            error: "compression provider returned no usable summary fields",
+            error: "summary could not be parsed",
             compressed: 0,
           };
         }
-        const ts = new Date().toISOString();
 
-        const memory = {
-          id: generateId("mem"),
-          createdAt: ts,
-          updatedAt: ts,
-          type: "workflow" as const,
-          title: summary.goal || `Workflow: ${doneActions.length} actions`,
-          content: formatSummary(summary),
-          concepts: extractConcepts(doneActions),
-          files: extractFiles(doneActions),
-          sessionIds: [],
-          strength: 1.0,
-          version: 1,
-          isLatest: true,
-          metadata: {
-            flowCompressed: true,
-            actionCount: doneActions.length,
-            actionIds: doneActions.map((a) => a.id),
-          },
-        };
+        const actionIds = doneActions.map((a) => a.id);
+        const key = flowKey(actionIds);
 
-        await kv.set(KV.memories, memory.id, memory);
-        await recordAudit(kv, "compress", "mem::flow-compress", [memory.id], {
+        const { memory, previous } = await withKeyedLock("mem:remember", async () => {
+          const ts = new Date().toISOString();
+          const scope = { project, agentId };
+          const memories = await collectAll<FlowMemory>(kv, KV.memories);
+          const previous = memories.find((m) =>
+            m.isLatest !== false &&
+            m.metadata?.flowCompressed === true &&
+            Array.isArray(m.metadata.actionIds) &&
+            flowKey(m.metadata.actionIds) === key &&
+            sharesMemoryScope(m, scope) &&
+            (m.project || undefined) === project,
+          );
+          const memory: FlowMemory = {
+            id: generateId("mem"),
+            createdAt: ts,
+            updatedAt: ts,
+            type: "workflow",
+            title: summary.goal ? memoryTitleFromContent(summary.goal) : `Workflow: ${doneActions.length} actions`,
+            content,
+            concepts: extractConcepts(doneActions),
+            files: extractFiles(doneActions),
+            sessionIds: [],
+            strength: 1.0,
+            version: previous ? (previous.version ?? 1) + 1 : 1,
+            isLatest: true,
+            ...(previous && { parentId: previous.id, supersedes: [previous.id, ...(previous.supersedes ?? [])] }),
+            ...(agentId && { agentId }),
+            ...(project && { project }),
+            metadata: {
+              flowCompressed: true,
+              actionCount: doneActions.length,
+              actionIds,
+            },
+          };
+          await kv.set(KV.memories, memory.id, memory);
+          if (previous) {
+            try {
+              await kv.set(KV.memories, previous.id, {
+                ...previous,
+                isLatest: false,
+                updatedAt: supersededAt(previous.updatedAt, ts),
+              });
+            } catch (err) {
+              await kv.delete(KV.memories, memory.id);
+              throw err;
+            }
+            unindexMemory(previous.id);
+          }
+          return { memory, previous };
+        });
+
+        await safeAudit(kv, previous ? "evolve" : "compress", "mem::flow-compress", [memory.id], {
           action: "compress_flow",
           flowCompressed: true,
           actionCount: doneActions.length,
-          project: data.project,
+          ...(previous && { oldId: previous.id, newId: memory.id }),
+          project,
         });
+        try {
+          await indexMemory(kv, memory);
+        } catch (err) {
+          logger.warn("Flow-compressed memory indexing failed", {
+            memId: memory.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
 
         return {
           success: true,
           compressed: doneActions.length,
           memoryId: memory.id,
+          ...(previous && { supersededId: previous.id }),
           summary,
         };
       } catch (err) {
@@ -195,7 +263,7 @@ function parseFlowSummary(response: string): {
 } {
   const extract = (tag: string): string => {
     const match = response.match(
-      new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`),
+      new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`),
     );
     return match ? match[1].trim() : "";
   };

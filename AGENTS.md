@@ -11,8 +11,8 @@ package from this repository.
 
 agentmemory is a persistent memory system for AI coding agents, built on iii-engine's three primitives (Worker/Function/Trigger). Everything goes through `registerFunction`/`registerTrigger`/`sdk.trigger()` — never bypass iii-engine with standalone SQLite or in-process alternatives.
 
-- **Engine**: iii-sdk (WebSocket to iii-engine on port 49134)
-- **State**: iii-engine StateModule file-backed KV (`./data/state_store.db` is a directory of per-scope `.bin` snapshots, not a SQLite database). The managed downstream pins engine 0.22.1 with the documented `state::flush` patch and requires `AGENTMEMORY_STATE_DURABILITY=file-flush-v1`; see the packaging contract for process-crash qualification and its limits.
+- **Engine**: iii-sdk and @iii-dev/helpers 0.25.1. The portable worker setup uses iii 0.25.1. The Windows installer selects the binaries in its qualified manifest.
+- **State**: file-backed iii state worker. Verify disk persistence against the exact worker and candidate. Earlier r293 process-crash results cover its patched 0.22.1 engine.
 - **Build**: TypeScript → ESM via tsdown, output to `dist/`
 - **Test**: vitest (`npm test` excludes integration tests)
 
@@ -70,14 +70,14 @@ other hosts. The supported Windows/Codex build in
 
 **When adding REST endpoints, you MUST update:**
 1. `src/triggers/api.ts` — endpoint registration
-2. `src/index.ts` — endpoint count in the log line
-3. `README.md` — endpoint count (search for "REST endpoints" and "endpoints on port")
+2. `src/index.ts` — endpoint count in the log line (currently 153 REST endpoints in the source inventory)
+3. `README.md` — the source inventory under "REST endpoints"
 
 **When bumping the AgentMemory compatibility version, you MUST update ALL of the following:**
 1. `package.json` — version field
 2. `src/version.ts` — VERSION constant and type union
 3. `src/types.ts` — ExportData version union
-4. `src/functions/export-import.ts` — supportedVersions set
+4. `src/functions/portable-transfer.ts` and `src/functions/windows-lifecycle-transfer.ts` — supported versions for the two transfer modes registered by `src/functions/export-import.ts`
 5. `test/export-import.test.ts` — version assertion
 6. `plugin/.claude-plugin/plugin.json` — version field
 7. `plugin/plugin.json` (when present) — version field
@@ -169,16 +169,14 @@ uses its own four-hook adapter and fail-closed local capture path documented in
 
 ## Testing
 
-- All tests must pass before PR: `pnpm test` (1,760 tests in the current preview baseline)
+- Build, regenerate skill references, and check them using the scripts in this checkout: `pnpm run build`, `pnpm run skills:gen`, `pnpm run skills:check`. Run `pnpm test` before a PR and check the separate Windows adapter and packaging suites. Read counts, skips and the tested source from its candidate qualification record.
 - Mock pattern: `vi.mock("iii-sdk")` with mock `sdk.trigger`, `kv.get/set/list`
 - Test files go in `test/` with `.test.ts` extension
 - Follow existing patterns in `test/crystallize.test.ts` for function tests
 
-## Current Stats (v0.9.30)
+## Current Stats (v0.9.34)
 
-- 58 MCP tools in this downstream source (upstream 54 plus provenance-preserving `memory_graph_upsert`, target-scoped `memory_graph_provenance_reconcile`, audited `memory_graph_purge`, and reversible `memory_archive`); all visible by default, with 8 in `AGENTMEMORY_TOOLS=core`
-- 143 REST endpoints
+- The MCP registry and REST registrations define the tools and endpoints available for this revision. The Windows adapter includes provenance-preserving graph upsert, target-scoped graph provenance reconciliation, audited graph purge and reversible archive. `AGENTMEMORY_TOOLS=core` selects the core set.
 - 6 MCP resources, 3 MCP prompts
 - 12 hooks, 17 skills
-- 260+ iii functions
-- 1,760 package tests plus the Windows/Codex adapter tests
+- Read registered iii functions and package, adapter and packaging test totals from their source and the qualification record for this candidate.

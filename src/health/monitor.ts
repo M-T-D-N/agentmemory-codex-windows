@@ -7,17 +7,29 @@ import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { evaluateHealth } from "./thresholds.js";
 import { graphQueryIndexAvailable } from "../functions/graph-query-index.js";
-import type { StreamRelayProbe } from "./stream-relay-probe.js";
+import { getLiveEventsStats } from "../viewer/live-events.js";
+
+export function cpuCoreCount(): number {
+  const count = availableParallelism();
+  return count > 0 ? count : 1;
+}
+
+export function normalizeCpuPercent(
+  singleCorePercent: number,
+  coreCount: number = cpuCoreCount(),
+): number {
+  const cores = coreCount > 0 ? coreCount : 1;
+  return singleCorePercent / cores;
+}
 
 export function registerHealthMonitor(
   sdk: IIIClient,
   kv: StateKV,
-  options: { maintainGraphQueryIndex?: boolean; streamRelayProbe?: StreamRelayProbe; lifecycle?: WorkerMutationLifecycle } = {},
+  options: { maintainGraphQueryIndex?: boolean; lifecycle?: WorkerMutationLifecycle } = {},
 ): { stop: () => Promise<void> } {
   const lifecycle = options.lifecycle ?? new WorkerMutationLifecycle();
   let pending: Promise<unknown> | undefined;
   const probes = new Set<Promise<void>>();
-  let connectionState = "connected";
   let prevCpuUsage = process.cpuUsage();
   let prevCpuTime = Date.now();
   let stopped = false;
@@ -25,15 +37,6 @@ export function registerHealthMonitor(
   let graphRecovery: Promise<void> | undefined;
   let graphRetryAt = 0;
   let graphRecoveryError: string | undefined;
-
-  const eventSdk = sdk as IIIClient & {
-    on?: (event: string, listener: (state?: unknown) => void) => void;
-  };
-  if (typeof eventSdk.on === "function") {
-    eventSdk.on("connection_state", (state?: unknown) => {
-      connectionState = state as string;
-    });
-  }
 
   async function collectHealth(): Promise<HealthSnapshot> {
     const mem = process.memoryUsage();
@@ -66,6 +69,7 @@ export function registerHealthMonitor(
     const KV_PROBE_TIMEOUT = 5000;
     let kvConnectivity: { status: string; latencyMs?: number; error?: string };
     const kvStart = performance.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const probe = lifecycle.run(async () => {
         await kv.set(KV.health, "_probe", { ts: Date.now() });
@@ -75,16 +79,18 @@ export function registerHealthMonitor(
       void probe.then(() => probes.delete(probe), () => probes.delete(probe));
       await Promise.race([
         probe,
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("timeout")), KV_PROBE_TIMEOUT),
-        ),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("timeout")), KV_PROBE_TIMEOUT);
+        }),
       ]);
       kvConnectivity = { status: "ok", latencyMs: Math.round((performance.now() - kvStart) * 100) / 100 };
     } catch {
       kvConnectivity = { status: "error", error: "kv_probe_failed", latencyMs: Math.round((performance.now() - kvStart) * 100) / 100 };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
 
-    const cpuCapacity = kv.usesManagedState ? availableParallelism() : 1;
+    const cpuCapacity = cpuCoreCount();
     let graphQueryIndex: HealthSnapshot["graphQueryIndex"];
     if (options.maintainGraphQueryIndex && kv.usesManagedState) {
       try {
@@ -122,8 +128,8 @@ export function registerHealthMonitor(
       }
     }
     const snapshot: HealthSnapshot = {
-      connectionState,
-      ...(options.streamRelayProbe ? { streamRelay: await options.streamRelayProbe.check().catch(() => "unknown" as const) } : {}),
+      connectionState: sdk.getConnectionState?.() ?? "unknown",
+      liveEvents: getLiveEventsStats(),
       workers,
       memory: {
         heapUsed: mem.heapUsed,
@@ -136,7 +142,8 @@ export function registerHealthMonitor(
       cpu: {
         userMicros: currentCpu.user,
         systemMicros: currentCpu.system,
-        percent: Math.round(cpuPercent / cpuCapacity * 100) / 100,
+        percent: Math.round(normalizeCpuPercent(cpuPercent, cpuCapacity) * 100) / 100,
+        cores: cpuCapacity,
         ...(kv.usesManagedState ? {
           corePercent: Math.round(cpuPercent * 100) / 100,
           availableParallelism: cpuCapacity,
@@ -170,7 +177,12 @@ export function registerHealthMonitor(
   interval.unref();
 
   return {
-    stop: async () => { stopped = true; clearInterval(interval); options.streamRelayProbe?.close(); await Promise.allSettled([pending, graphRecovery]); while (probes.size) await Promise.allSettled([...probes]); },
+    stop: async () => {
+      stopped = true;
+      clearInterval(interval);
+      await Promise.allSettled([pending, graphRecovery]);
+      while (probes.size) await Promise.allSettled([...probes]);
+    },
   };
 }
 

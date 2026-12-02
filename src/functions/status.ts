@@ -3,6 +3,8 @@ import type { IndexLegStatus, IndexPersistenceStatus } from "../state/index-pers
 import type { VectorBackfillState } from "./search.js";
 import { describeGraphCompactBoot, type GraphCompactBootStatus } from "./graph-compact-boot.js";
 import type { CaptureStatus } from "./capture.js";
+import type { GraphIndexMigrationStatus } from "../state/graph-index-migration.js";
+import { RECENT_WINDOW } from "../eval/metrics-store.js";
 
 export type StatusLevel = "ok" | "info" | "warn" | "error";
 
@@ -19,6 +21,7 @@ export interface FunctionMetricInput {
   successCount: number;
   failureCount: number;
   avgLatencyMs: number;
+  recent?: string;
 }
 
 export interface StatusFlag {
@@ -30,21 +33,25 @@ export interface StatusFlag {
 }
 
 export interface GraphStatsInput {
-  totalNodes?: number;
-  totalEdges?: number;
+  totalNodes?: number | null;
+  totalEdges?: number | null;
+  available?: boolean;
+  coverage?: "complete" | "partial" | "unknown";
   fromSnapshot?: boolean;
   updatedAt?: string;
   dirty?: boolean;
   warning?: string;
+  fromIndex?: boolean;
 }
 
 export interface StatusInputs {
   now: Date;
   version: string;
-  engineVersion: string;
+  enginePinnedVersion?: string;
+  engineVersion?: string;
   uptimeSeconds: number;
   stateBackend: "file" | "redis";
-  ports: { rest: number | null; streams: number | null; viewer: number | null };
+  ports: { rest: number | null; streams?: number | null; viewer: number | null };
   health: {
     status?: string;
     alerts?: string[];
@@ -55,10 +62,13 @@ export interface StatusInputs {
     cpuPercent?: number;
   } | null;
   circuitBreaker: { state?: string; failures?: number } | null;
+  llmRoute?: string | null;
   functionMetrics: FunctionMetricInput[];
   provider: string;
   graphProvider?: string;
+  providerHint?: string | null;
   embeddingProvider: string;
+  embeddingHint?: string | null;
   flags: StatusFlag[];
   index: {
     bm25Documents: number;
@@ -69,13 +79,17 @@ export interface StatusInputs {
     missingObservations: number | null;
     sessions: number | null;
     bm25Incomplete: boolean;
+    bm25FailedSessions?: number;
+    bm25NextRetryAt?: string | null;
     keywordRebuildRunning?: boolean;
     pendingVectorBackfill: number;
     vectorBackfillState?: VectorBackfillState;
+    vectorBackfillReason?: string | null;
   };
   graph: GraphStatsInput | null;
   graphExtractionEnabled: boolean;
   graphCompaction?: GraphCompactBootStatus | null;
+  graphIndex?: GraphIndexMigrationStatus | null;
   auditLegacy: { status: string; sizeBytes?: number } | null;
   indexPersistence?: IndexPersistenceStatus | null;
   stateStore?: { ok: boolean; latencyMs?: number } | null;
@@ -101,7 +115,7 @@ export interface StatusReport {
   checkedAt: string;
   service: {
     version: string;
-    engineVersion: string;
+    enginePinnedVersion: string;
     uptimeSeconds: number;
     stateBackend: StatusInputs["stateBackend"];
     stateStore: { ok: boolean; latencyMs?: number } | null;
@@ -111,7 +125,10 @@ export interface StatusReport {
   provider: {
     llm: string;
     graph: string;
+    route: string | null;
+    hint: string | null;
     embeddings: string;
+    embeddingHint: string | null;
     circuitBreaker: StatusInputs["circuitBreaker"];
     offWithoutLlm: string[];
   };
@@ -119,6 +136,7 @@ export interface StatusReport {
   indexPersistence: IndexPersistenceStatus | null;
   graph: (GraphStatsInput & { ageSeconds: number | null; extractionEnabled: boolean }) | null;
   graphCompaction: GraphCompactBootStatus | null;
+  graphIndex: GraphIndexMigrationStatus | null;
   capture: CaptureStatus | null;
   nativeCapture?: NativeCaptureReport | null;
   observeDedup: ObserveDedupStatus | null;
@@ -128,8 +146,20 @@ export interface StatusReport {
 }
 
 const FAILURE_RATE_THRESHOLD = 0.2;
+
+function failureWindow(m: FunctionMetricInput): { calls: number; failures: number } {
+  if (!m.recent) return { calls: m.totalCalls, failures: m.failureCount };
+  return { calls: m.recent.length, failures: m.recent.split("").filter((c) => c === "0").length };
+}
+
+function isFailing(m: FunctionMetricInput & { offWithoutLlm: boolean }): boolean {
+  if (m.offWithoutLlm) return false;
+  const { calls, failures } = failureWindow(m);
+  return calls >= FAILURE_MIN_CALLS && failures / calls >= FAILURE_RATE_THRESHOLD;
+}
 const FAILURE_MIN_CALLS = 5;
 const GRAPH_SNAPSHOT_STALE_SECONDS = 24 * 60 * 60;
+const STATE_SCOPE_SAVE_LIMIT_BYTES = 2 ** 30;
 const LEVEL_RANK: Record<StatusLevel, number> = { ok: 0, info: 1, warn: 2, error: 3 };
 
 const FUNCTION_FIXES: Record<string, string> = {
@@ -142,7 +172,7 @@ const FUNCTION_FIXES: Record<string, string> = {
 };
 
 export const LLM_KEY_FIX =
-  "Add one LLM provider key (for example ANTHROPIC_API_KEY or OPENAI_API_KEY) to ~/.agentmemory/.env and restart.";
+  "Set AGENTMEMORY_LLM_PROVIDER and that provider's key (for example AGENTMEMORY_LLM_PROVIDER=anthropic and ANTHROPIC_API_KEY) in ~/.agentmemory/.env and restart.";
 
 export const OFF_WITHOUT_LLM = [
   "session summaries",
@@ -178,6 +208,7 @@ export function describeHealthAlert(slug: string): { level: "warn" | "error"; me
       fix: "It usually clears after an import or index rebuild finishes. If it persists, restart agentmemory.",
     };
   }
+
   if (slug === "stream_relay_down") {
     return {
       level: "warn",
@@ -220,18 +251,28 @@ function secondsBetween(later: Date, earlierIso: string | undefined): number | n
   return Math.max(0, Math.round((later.getTime() - earlier) / 1000));
 }
 
-function describeBackfillState(state: VectorBackfillState): string {
+function describeBackfillState(state: VectorBackfillState, reason?: string | null): string {
   if (state === "waiting-for-opt-in") return "paused, waiting for opt-in";
-  if (state === "paused") return "paused, retried on the next start";
+  if (state === "paused") return reason ? `paused, retried on the next start. ${reason}` : "paused, retried on the next start";
   return state;
 }
 
-function vectorBackfillFix(state: VectorBackfillState | undefined): string {
+function bm25RetryDetail(index: { bm25FailedSessions?: number; bm25NextRetryAt?: string | null }): string {
+  const parts: string[] = [];
+  if (index.bm25FailedSessions) parts.push(`${index.bm25FailedSessions} sessions failed to load`);
+  if (index.bm25NextRetryAt) parts.push(`next retry at ${index.bm25NextRetryAt}`);
+  return parts.length ? ` (${parts.join(", ")})` : "";
+}
+
+function vectorBackfillFix(state: VectorBackfillState | undefined, reason?: string | null): string {
   if (state === "waiting-for-opt-in") {
     return "Backfill is paused. Set AGENTMEMORY_VECTOR_BACKFILL=all and restart to opt in. This calls the embedding provider and is capped per boot by AGENTMEMORY_VECTOR_BACKFILL_MAX.";
   }
   if (state === "running") {
     return "Backfill is running in the background in batches of AGENTMEMORY_VECTOR_BACKFILL_MAX with a short pause between batches. If agentmemory stops first, it continues on the next start. Check the server log for embedding provider errors if progress stops.";
+  }
+  if (state === "paused" && reason) {
+    return `Backfill is paused. ${reason} Search still works by keyword. The remaining documents are retried on the next start; check the server log if the reason repeats.`;
   }
   if (state === "paused") {
     return "Backfill stopped because the embedding provider did not return vectors. Search still works by keyword. Check the embedding provider key and the server log; the remaining documents are retried on the next start.";
@@ -306,31 +347,43 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
     });
   }
 
+  const graphProvider = input.graphProvider ?? input.provider;
+  const graphOnly = input.provider === "noop" && graphProvider !== "noop";
   if (input.provider === "noop") {
     problems.push({
       level: "info",
       code: "no-llm-provider",
-      message: input.graphProvider === "llm"
-        ? "The LLM provider is restricted to graph extraction. Summaries and consolidation stay off. Search still works."
-        : "No LLM provider is configured, so summaries, consolidation and graph extraction stay off. Search still works.",
-      fix: input.graphProvider === "llm" ? "No action needed: this host intentionally restricts the LLM provider to graph extraction." : LLM_KEY_FIX,
+      message: graphOnly ? "The LLM provider is restricted to graph extraction. Summaries and consolidation stay off. Search still works." :
+        "No LLM provider is configured, so summaries, consolidation and graph extraction stay off. Search still works.",
+      fix: graphOnly ? "No action needed: this host intentionally restricts the LLM provider to graph extraction." : (input.providerHint || LLM_KEY_FIX),
+    });
+  }
+
+  if (input.embeddingHint) {
+    const keyMissing = input.embeddingHint.startsWith("EMBEDDING_PROVIDER=");
+    problems.push({
+      level: "info",
+      code: keyMissing ? "embedding-provider-key-missing" : "embedding-provider-not-chosen",
+      message: keyMissing
+        ? "EMBEDDING_PROVIDER names a cloud provider whose key is missing, so search is keyword and graph only."
+        : "A cloud embedding key is present, but no embedding provider is chosen, so search is keyword and graph only.",
+      fix: input.embeddingHint,
     });
   }
 
   const noLlm = input.provider === "noop";
-  const functions = input.functionMetrics.map((m) => ({
-    ...m,
-    offWithoutLlm: isOffWithoutLlm(m.functionId, m.functionId === "mem::graph-extract" ? input.graphProvider ?? input.provider : input.provider),
-    failureRate: m.totalCalls > 0 ? m.failureCount / m.totalCalls : 0,
-  }));
+  const functions = input.functionMetrics.map((m) => {
+    const { calls, failures } = failureWindow(m);
+    return { ...m, offWithoutLlm: isOffWithoutLlm(m.functionId, m.functionId === "mem::graph-extract" ? graphProvider : input.provider), failureRate: calls > 0 ? failures / calls : 0 };
+  });
   for (const fn of functions) {
-    if (fn.offWithoutLlm) continue;
-    if (fn.totalCalls < FAILURE_MIN_CALLS || fn.failureRate < FAILURE_RATE_THRESHOLD) continue;
+    if (!isFailing(fn)) continue;
+    const { calls, failures } = failureWindow(fn);
     problems.push({
       level: "warn",
       code: "function-failing",
-      message: `${fn.functionId} failed ${fn.failureCount} of ${fn.totalCalls} calls (${Math.round(fn.failureRate * 100)}%).`,
-      fix: FUNCTION_FIXES[fn.functionId] ?? "Look for this function id in the server log to see the error.",
+      message: `${fn.functionId} failed ${failures} of ${fn.recent ? "the last " : ""}${calls} calls (${Math.round(fn.failureRate * 100)}%).`,
+      fix: `${FUNCTION_FIXES[fn.functionId] ?? "Look for this function id in the server log to see the error."} The check uses the last ${RECENT_WINDOW} calls; POST /agentmemory/metrics/reset clears the counters after a fix.`,
     });
   }
 
@@ -363,8 +416,14 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
     problems.push({
       level: "error",
       code: "bm25-rebuild-incomplete",
-      message: "The keyword index could not load every session at boot, so some observations are missing from search until the next successful rebuild.",
-      fix: "Check the server log for the session listing failure. Restarting or the next cold-start search retries automatically.",
+      message: input.index.bm25Documents > 0
+        ? `The last keyword index rebuild was incomplete${bm25RetryDetail(input.index)}. Search still uses the previous index of ${input.index.bm25Documents} documents; newer records may be missing.`
+        : `The last keyword index rebuild was incomplete${bm25RetryDetail(input.index)}. The keyword index currently has no searchable documents.`,
+      fix: input.index.bm25NextRetryAt
+        ? "AgentMemory retries the failed loads in the background. Check the server log if they keep failing."
+        : input.index.bm25Documents > 0
+        ? "Check the server log for the failed source read. Once the store is ready, restart AgentMemory to rebuild the index."
+        : "Check the server log for the failed source read. Once the store is ready, a manual search with an empty index or an AgentMemory restart retries the rebuild.",
     });
   }
 
@@ -373,7 +432,7 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
       level: "info",
       code: "index-vector-backfill-pending",
       message: `${input.index.pendingVectorBackfill} documents are waiting for a vector embedding.`,
-      fix: vectorBackfillFix(input.index.vectorBackfillState),
+      fix: vectorBackfillFix(input.index.vectorBackfillState, input.index.vectorBackfillReason),
     });
   }
 
@@ -412,7 +471,7 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
       level: "warn",
       code: "index-vector-count-shortfall",
       message: `Only ${loaded} of ${expected} vectors loaded from the last save.`,
-      fix: vectorBackfillFix(input.index.vectorBackfillState),
+      fix: vectorBackfillFix(input.index.vectorBackfillState, input.index.vectorBackfillReason),
     });
   }
 
@@ -420,14 +479,14 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
   if (input.graph) {
     const ageSeconds = secondsBetween(input.now, input.graph.updatedAt);
     graph = { ...input.graph, ageSeconds, extractionEnabled: input.graphExtractionEnabled };
-    if (input.graphExtractionEnabled && !input.graph.fromSnapshot) {
+    if (input.graphExtractionEnabled && !input.graph.fromSnapshot && !input.graph.fromIndex && !input.graphIndex) {
       problems.push({
         level: "warn",
         code: "graph-no-snapshot",
-        message: "Graph extraction is on but no graph snapshot exists, so graph counts read as zero.",
+        message: "Graph extraction is on but no graph snapshot exists, so graph counts are unavailable.",
         fix: "Use Rebuild Graph in the viewer, or POST /agentmemory/graph/snapshot-rebuild.",
       });
-    } else if (input.graph.fromSnapshot && ageSeconds !== null && ageSeconds > GRAPH_SNAPSHOT_STALE_SECONDS) {
+    } else if (!input.graph.fromIndex && input.graph.fromSnapshot && ageSeconds !== null && ageSeconds > GRAPH_SNAPSHOT_STALE_SECONDS) {
       const age = ageSeconds >= 2 * 86400 ? `${Math.floor(ageSeconds / 86400)} days` : `${Math.round(ageSeconds / 3600)} hours`;
       problems.push({
         level: "info",
@@ -444,6 +503,34 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
         fix: "No action needed: the next graph write settles the counts.",
       });
     }
+  }
+
+  const graphIndex = input.graphIndex ?? null;
+  if (input.graphIndex === null || graphIndex?.state === "unavailable") {
+    problems.push({ level: "info", code: "graph-index-unavailable", message: "The bounded graph index could not be checked. Keyword and vector search remain available.", fix: "Run agentmemory graph-index status and check the state store." });
+  } else if (graphIndex && !graphIndex.ready) {
+    problems.push({
+      level: graphIndex.state === "paused" ? "warn" : "info",
+      code: "graph-index-not-ready",
+      message: `Graph retrieval is unavailable while its index is ${graphIndex.state}. Keyword search, vector search and capture remain available.`,
+      fix: graphIndex.action,
+    });
+  } else if (graphIndex?.coverage === "partial") {
+    problems.push({ level: "warn", code: "graph-index-partial", message: `${graphIndex.incompleteRecords ?? "Some"} graph records exceed index limits; graph retrieval has partial coverage.`, fix: graphIndex.action });
+  }
+
+  const singleScopeBytes = graphIndex?.singleScopeBytes;
+  if (typeof singleScopeBytes === "number" && singleScopeBytes >= STATE_SCOPE_SAVE_LIMIT_BYTES / 2) {
+    const atLimit = singleScopeBytes >= STATE_SCOPE_SAVE_LIMIT_BYTES * 0.95;
+    const size = `${Math.round(singleScopeBytes / (1024 * 1024))} MiB`;
+    problems.push({
+      level: atLimit ? "error" : "warn",
+      code: "graph-index-scope-limit",
+      message: atLimit
+        ? `The graph index data file is ${size}, at or near the 1 GiB limit for one scope. The state worker cannot save a scope past that limit, and graph index changes that are not saved do not survive a restart.`
+        : `The graph index data file is ${size} and grows with the graph. The state worker cannot save one scope past 1 GiB.`,
+      fix: "Run agentmemory graph-index migrate --allow-legacy-scan during maintenance. It rebuilds the index across smaller scopes.",
+    });
   }
 
   const compaction = input.graphCompaction ?? null;
@@ -477,15 +564,22 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
     });
   }
 
-  if (input.capture === null) {
+  const unreadableSpools = (input.capture?.spool ?? []).filter((s) => s.unreadable).map((s) => s.path);
+  if (input.capture === null || input.capture?.inbox === null || unreadableSpools.length > 0) {
+    const spoolFix = unreadableSpools.length > 0
+      ? ` Check that the agentmemory process can read ${unreadableSpools.join(", ")} and its folder.`
+      : "";
     problems.push({
       level: "info",
       code: "capture-check-unavailable",
-      message: "The capture inbox did not answer in time, so capture was not checked.",
-      fix: "The check runs again on the next status request. If it keeps timing out, the state store is overloaded: check the server log.",
+      message: "The capture inbox or spool could not be read, so capture was not checked.",
+      fix: `The check runs again on the next status request. If it keeps timing out, the state store is overloaded: check the server log.${spoolFix}`,
     });
   }
   problems.push(...captureProblems(input.capture ?? null, input.now, input.ports.rest));
+  if (hookCaptureMissing(input.index.sessions, input.capture)) {
+    problems.push({ level: "warn", code: "no-hook-capture", ...NO_HOOK_CAPTURE });
+  }
 
   if (input.stateStore && !input.stateStore.ok) {
     problems.push({
@@ -513,7 +607,7 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
     checkedAt: input.now.toISOString(),
     service: {
       version: input.version,
-      engineVersion: input.engineVersion,
+      enginePinnedVersion: input.enginePinnedVersion ?? input.engineVersion ?? "unknown",
       uptimeSeconds: input.uptimeSeconds,
       stateBackend: input.stateBackend,
       stateStore: input.stateStore ?? null,
@@ -522,21 +616,25 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
     health: input.health,
     provider: {
       llm: input.provider,
-      graph: input.graphProvider ?? input.provider,
+      graph: graphProvider,
+      route: input.provider === "noop" ? null : (input.llmRoute ?? null),
+      hint: input.providerHint ?? null,
       embeddings: input.embeddingProvider,
+      embeddingHint: input.embeddingHint ?? null,
       circuitBreaker: input.circuitBreaker,
-      offWithoutLlm: noLlm ? OFF_WITHOUT_LLM.filter(feature => feature !== "typed graph extraction" || (input.graphProvider ?? input.provider) === "noop") : [],
+      offWithoutLlm: noLlm ? OFF_WITHOUT_LLM.filter(feature => feature !== "typed graph extraction" || !graphOnly) : [],
     },
     index: { ...input.index, breakdown: indexBreakdown(input.index) },
     indexPersistence: persistence,
     graph,
     graphCompaction: compaction,
+    graphIndex,
     capture: input.capture ?? null,
     ...(input.nativeCapture !== undefined ? { nativeCapture: input.nativeCapture } : {}),
     observeDedup: input.observeDedup ?? null,
     functions,
     flags: input.flags.map((flag) =>
-      flag.enabled && flag.needsLlm && (flag.key === "GRAPH_EXTRACTION_ENABLED" ? (input.graphProvider ?? input.provider) === "noop" : noLlm)
+      flag.enabled && flag.needsLlm && (flag.key === "GRAPH_EXTRACTION_ENABLED" ? graphProvider === "noop" : noLlm)
         ? { ...flag, inactiveReason: "needs an LLM provider, none is configured" }
         : flag,
     ),
@@ -552,17 +650,40 @@ export function captureRestBase(restPort: number | null): string {
   return `http://localhost:${restPort ?? 3111}/agentmemory`;
 }
 
+export const NO_HOOK_CAPTURE = {
+  message:
+    "No capture has been observed yet: there are no sessions and no hook events. An agent connected with MCP only records no session observations; it saves long-term memories only when it calls memory_save.",
+  fix: "Run one agent session, then check again. If there are still no sessions and the agent supports hooks or an agentmemory plugin, rerun npx @agentmemory/agentmemory connect <agent> --with-hooks or install the plugin. Agents without either stay MCP only and keep memories only through memory_save.",
+};
+
+export function hookCaptureMissing(sessions: number | null, capture: CaptureStatus | null | undefined): boolean {
+  return sessions === 0 && !!capture?.inbox && !capture.spool.some((s) => s.unreadable) && !captureActivity(capture);
+}
+
+function captureActivity(capture: CaptureStatus): boolean {
+  const inbox = capture.inbox;
+  const queued = inbox ? inbox.pending + inbox.retrying + inbox.dead : 0;
+  const spooled = capture.spool.reduce((n, s) => n + s.records, 0);
+  return capture.sinceStart.accepted > 0 || queued > 0 || spooled > 0;
+}
+
 function captureProblems(capture: CaptureStatus | null, now: Date, restPort: number | null): StatusProblem[] {
   if (!capture) return [];
   const problems: StatusProblem[] = [];
   const base = captureRestBase(restPort);
   const inbox = capture.inbox;
   if (inbox && inbox.dead > 0) {
+    // Errors returned by mem::observe dead-letter on the first attempt, so the
+    // message cannot claim the retry budget was used.
+    const sessionCap = inbox.lastError?.startsWith("Session observation limit reached") ?? false;
+    const listAndRetry = `List them with curl -s ${CURL_AUTH_HEADER} '${base}/capture?status=dead'. After fixing the cause, retry them with curl -X POST ${base}/capture/retry ${CURL_AUTH_HEADER} -H "Content-Type: application/json" -d '{"all":true}'.`;
     problems.push({
       level: "warn",
       code: "capture-dead-letters",
       message: `${plural(inbox.dead, "captured observation")} could not be stored and ${inbox.dead === 1 ? "is parked as a dead letter" : "are parked as dead letters"}${inbox.lastError ? `: ${inbox.lastError}` : "."}`,
-      fix: `List them with curl -s ${CURL_AUTH_HEADER} '${base}/capture?status=dead'. After fixing the cause, retry them with curl -X POST ${base}/capture/retry ${CURL_AUTH_HEADER} -H "Content-Type: application/json" -d '{"all":true}'.`,
+      fix: sessionCap
+        ? `The session reached its MAX_OBS_PER_SESSION cap and older observations could not be evicted to make room. Check the server log for "Session cap eviction delete failed", or raise MAX_OBS_PER_SESSION in ~/.agentmemory/.env (0 = no cap) and restart agentmemory. ${listAndRetry}`
+        : listAndRetry,
     });
   }
   if (inbox && inbox.retrying + inbox.pending > 0) {
@@ -802,9 +923,9 @@ export function renderStatusHtml(
         .sort((a, b) => b.totalCalls - a.totalCalls)
         .map(
           (f) =>
-            `<tr${!f.offWithoutLlm && f.failureRate >= FAILURE_RATE_THRESHOLD && f.totalCalls >= FAILURE_MIN_CALLS ? ' class="bad"' : ""}>` +
+            `<tr${isFailing(f) ? ' class="bad"' : ""}>` +
             `<td>${escapeHtml(f.functionId)}</td><td>${f.totalCalls}</td><td>${f.offWithoutLlm ? "-" : f.failureCount}</td>` +
-            `<td>${f.offWithoutLlm ? "off, no LLM provider" : `${Math.round(f.failureRate * 100)}%`}</td><td>${Math.round(f.avgLatencyMs)} ms</td></tr>`,
+            `<td>${f.offWithoutLlm ? "off, no LLM provider" : `${Math.round(f.failureRate * 100)}%${f.recent ? ` of the last ${f.recent.length}` : ""}`}</td><td>${Math.round(f.avgLatencyMs)} ms</td></tr>`,
         )
         .join("")
     : `<tr><td colspan="5">No function calls recorded yet.</td></tr>`;
@@ -813,7 +934,7 @@ export function renderStatusHtml(
     .map(
       (f) =>
         `<tr><td>${escapeHtml(f.label)}</td><td><code>${escapeHtml(f.key)}</code></td><td${f.inactiveReason ? ' class="warn"' : ""}>${escapeHtml(flagState(f))}</td>` +
-          `<td>${escapeHtml(flagHowTo(f, report.provider.llm === "noop" && report.provider.graph === "llm"))}</td></tr>`,
+        `<td>${escapeHtml(flagHowTo(f, report.provider.llm === "noop" && report.provider.graph !== "noop"))}</td></tr>`,
     )
     .join("");
 
@@ -849,7 +970,7 @@ a{color:inherit}
 @media (max-width:640px){th{width:110px}table.list{table-layout:fixed}table.list th,table.list td{padding:6px 4px;font-size:12px}}
 </style></head><body><main>
 <header><h1>agentmemory</h1><span class="badge ${report.status}">${report.status}</span>
-<span class="meta">v${escapeHtml(report.service.version)} · engine ${escapeHtml(report.service.engineVersion)} · checked ${escapeHtml(report.checkedAt)} · <a href="?format=json">json</a></span></header>
+<span class="meta">v${escapeHtml(report.service.version)} · engine pinned ${escapeHtml(report.service.enginePinnedVersion)} · checked ${escapeHtml(report.checkedAt)} · <a href="?format=json">json</a></span></header>
 <p class="lead ${report.status}">${escapeHtml(report.headline)}</p>
 <p class="live">A snapshot from when this page loaded. <a href="${escapeHtml(viewerUrl)}">Open the live version in the viewer &rarr;</a> From a terminal: <code>curl -s ${escapeHtml(CURL_AUTH_HEADER)} ${ports.rest ? `http://localhost:${escapeHtml(ports.rest)}` : ""}/agentmemory/status</code> returns this report as JSON.</p>
 <h2>Problems</h2><ul class="problems">${problems}</ul>
@@ -858,13 +979,13 @@ ${row("Engine connection", escapeHtml(report.health?.connectionState ?? "unknown
 ${row("Uptime", escapeHtml(formatDuration(report.service.uptimeSeconds)))}
 ${row("State backend", escapeHtml(report.service.stateBackend))}
 ${row("REST port", escapeHtml(ports.rest ?? "unknown"))}
-${row("Streams port", escapeHtml(ports.streams ?? "unknown"))}
+${ports.streams !== undefined ? row("Streams port", escapeHtml(ports.streams ?? "unknown")) : ""}
 ${row("Viewer port", escapeHtml(ports.viewer ?? "not running"))}
 </table>
 <h2>LLM and embeddings</h2><table>
-${row("LLM", escapeHtml(report.provider.llm === "noop" ? "none configured" : report.provider.llm))}
+${row("LLM", escapeHtml(report.provider.llm === "noop" ? "none configured" : (report.provider.route ?? report.provider.llm)))}
 ${row("Graph LLM", escapeHtml(report.provider.graph === "noop" ? "disabled" : "enabled"))}
-${report.provider.offWithoutLlm.length ? row("Off without an LLM", escapeHtml(report.provider.offWithoutLlm.join(", ")) + `<p class="note">${escapeHtml(report.provider.graph === "llm" ? "This host intentionally restricts the LLM provider to graph extraction." : LLM_KEY_FIX)}</p>`) : ""}
+${report.provider.offWithoutLlm.length ? row("Off without an LLM", escapeHtml(report.provider.offWithoutLlm.join(", ")) + `<p class="note">${escapeHtml(report.provider.graph !== "noop" && report.provider.llm === "noop" ? "This host intentionally restricts the LLM provider to graph extraction." : report.provider.hint || LLM_KEY_FIX)}</p>`) : ""}
 ${row("Embeddings", escapeHtml(report.provider.embeddings === "none" ? "none (keyword search only)" : report.provider.embeddings))}
 ${row("Circuit breaker", escapeHtml(report.provider.circuitBreaker ? `${report.provider.circuitBreaker.state ?? "unknown"} (${report.provider.circuitBreaker.failures ?? 0} failures)` : "not in use"))}
 </table>
@@ -874,9 +995,9 @@ ${row("Vector documents", escapeHtml(idx.vectorDocuments ?? "vector search off")
 ${row("Observations searchable", escapeHtml(idx.breakdown ? idx.breakdown.observations : idx.observationsIndexed))}
 ${row("Missing from index", escapeHtml(idx.missingObservations ?? "not checked"))}
 ${row("Sessions", escapeHtml(idx.sessions ?? "unknown"))}
-${row("Keyword index rebuild", idx.bm25Incomplete ? '<span class="warn">incomplete</span>' : "complete")}
+${row("Keyword index rebuild", idx.bm25Incomplete ? `<span class="warn">incomplete</span>${escapeHtml(bm25RetryDetail(idx))}` : "complete")}
 ${row("Pending vector backfill", escapeHtml(idx.pendingVectorBackfill))}
-${idx.vectorBackfillState ? row("Vector backfill", escapeHtml(describeBackfillState(idx.vectorBackfillState))) : ""}
+${idx.vectorBackfillState ? row("Vector backfill", escapeHtml(describeBackfillState(idx.vectorBackfillState, idx.vectorBackfillReason))) : ""}
 ${indexPersistenceRows(report)}
 </table>
 <h2>Capture</h2><table>
@@ -886,10 +1007,11 @@ ${report.observeDedup ? row("Repeats skipped", escapeHtml(`${report.observeDedup
 <h2>Knowledge graph</h2><table>
 ${graph
   ? row("Extraction", graph.extractionEnabled ? "on" : "off") +
-    row("Nodes / edges", escapeHtml(`${graph.totalNodes ?? 0} / ${graph.totalEdges ?? 0}`)) +
-    row("Snapshot age", escapeHtml(graph.fromSnapshot ? formatDuration(graph.ageSeconds) : "no snapshot"))
+    row("Nodes / edges", escapeHtml(`${graph.totalNodes ?? "unknown"} / ${graph.totalEdges ?? "unknown"}`)) +
+    row(graph.fromIndex ? "Count source" : "Snapshot age", escapeHtml(graph.fromIndex ? "maintained index" : graph.fromSnapshot ? formatDuration(graph.ageSeconds) : "no snapshot"))
   : row("Graph", "unavailable")}
 ${report.graphCompaction ? row("Provenance compaction", escapeHtml(describeGraphCompactBoot(report.graphCompaction))) : ""}
+${report.graphIndex ? row("Retrieval index", escapeHtml(`${report.graphIndex.state}, ${report.graphIndex.coverage} coverage`)) : ""}
 </table>
 <h2>Features</h2><table class="list"><tr><th>Feature</th><th>Setting</th><th>State</th><th>How to change</th></tr>${flags}</table>
 <h2>Process</h2><table>

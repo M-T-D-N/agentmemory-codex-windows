@@ -292,6 +292,17 @@ describe("Lessons", () => {
 
       expect(result.success).toBe(false);
     });
+
+    it.each(["database performance", "database performance " + "context ".repeat(2000)])(
+      "returns lessons without persisting the recall query",
+      async query => {
+        const before = await kv.list(currentAuditScope());
+        const result = await sdk.trigger("mem::lesson-recall", { query }) as { success: boolean; lessons: Lesson[] };
+        expect(result.success).toBe(true);
+        expect(result.lessons.length).toBeGreaterThan(0);
+        expect(await kv.list(currentAuditScope())).toEqual(before);
+      },
+    );
   });
 
   describe("mem::lesson-list", () => {

@@ -57,6 +57,16 @@ describe("official memory_sessions scope and paging", () => {
     expect((await query({ project: "a", sessionId: "internal", includeExcluded: true })).sessions[0].id).toBe("internal");
     expect((await query({ project: "a", limit: 9999 })).limit).toBe(500);
   });
+  it("continues after a removed boundary even if a new session sorts ahead of it", async () => {
+    const first = await query({ project: "a", limit: 2 });
+    expect(first.sessions.map((s: {id:string}) => s.id)).toEqual(["s00", "s01"]);
+    await kv.delete("mem:sessions", "s01");
+    await kv.set("mem:sessions", "new", { id: "new", project: "a", startedAt: "2026-10-10" });
+    const second = await query({ project: "a", limit: 2, cursor: first.nextCursor });
+    expect(second.sessions.map((s: {id:string}) => s.id)).toEqual(["s02", "s03"]);
+    expect(await query({ project: "a", cursor: "broken" })).toMatchObject({ isError: true });
+  });
+
   it("keeps REST backlog ordering ascending while MCP returns recent sessions", async () => {
     const rest = await sdk.trigger("api::sessions", { headers: {},
       query_params: { project: "*", limit: "1", order: "asc" } }) as any;

@@ -7,10 +7,11 @@ vi.mock("../src/logger.js", () => ({
 vi.mock("../src/config.js", () => ({
   getConsolidationDecayDays: () => 30,
   isConsolidationEnabled: vi.fn(() => true),
+  getReflectBudgetMs: vi.fn(() => 600_000),
 }));
 
 import { registerConsolidationPipelineFunction } from "../src/functions/consolidation-pipeline.js";
-import { isConsolidationEnabled } from "../src/config.js";
+import { getReflectBudgetMs, isConsolidationEnabled } from "../src/config.js";
 import { currentAuditScope } from "./helpers/mocks.js";
 import type { SessionSummary, Memory, SemanticMemory, ProceduralMemory } from "../src/types.js";
 
@@ -149,6 +150,24 @@ describe("Consolidation Pipeline", () => {
     expect(provider.summarize).not.toHaveBeenCalled();
   });
 
+  it("gives reflect its budget, turns on the skip and waits for the budget, the call grace and headroom", async () => {
+    const provider = { name: "test", compress: vi.fn(), summarize: vi.fn() };
+    registerConsolidationPipelineFunction(sdk as never, kv as never, provider as never);
+    sdk.registerFunction("mem::reflect", async () => ({ success: true }));
+    const trigger = vi.spyOn(sdk, "trigger");
+    vi.mocked(getReflectBudgetMs).mockReturnValueOnce(900_000);
+
+    await sdk.trigger("mem::consolidate-pipeline", { tier: "reflect" });
+
+    const reflectCall = trigger.mock.calls.find(
+      ([input]) => typeof input === "object" && input.function_id === "mem::reflect",
+    );
+    expect(reflectCall?.[0]).toMatchObject({
+      payload: { maxClusters: 10, budgetMs: 900_000, skipUnchanged: true },
+      timeoutMs: 1_140_000,
+    });
+  });
+
   it("pipeline skips procedural when fewer than 2 patterns", async () => {
     const provider = {
       name: "test",
@@ -201,6 +220,33 @@ describe("Consolidation Pipeline", () => {
     expect(stored[0].confidence).toBe(0.9);
   });
 
+  it("reinforces a restated semantic fact instead of storing a reworded copy", async () => {
+    const replies = [
+      `<facts><fact confidence="0.8">Redis was chosen over Memcached for session storage because Redis persists to disk with RDB snapshots</fact></facts>`,
+      `<facts><fact confidence="0.9">Decision recorded: Redis was chosen over Memcached for session storage because Redis persists to disk with RDB snapshots</fact></facts>`,
+      "",
+      `<facts><fact confidence="0.7">Payments run through the billing queue</fact></facts>`,
+    ];
+    const provider = { name: "test", compress: vi.fn(), summarize: vi.fn(async () => replies.shift() ?? "") };
+    registerConsolidationPipelineFunction(sdk as never, kv as never, provider as never);
+    for (let i = 0; i < 6; i++) await kv.set("mem:summaries", `ses_${i}`, makeSummary(i));
+
+    await sdk.trigger("mem::consolidate-pipeline", { tier: "semantic" });
+    await sdk.trigger("mem::consolidate-pipeline", { tier: "semantic" });
+    const [first] = await kv.list<SemanticMemory>("mem:semantic");
+    replies[0] = `<facts><fact confidence="0.95" ref="${first.id}">Decision recorded in notes.md: use Redis over Memcached for sessions</fact></facts>`;
+    await sdk.trigger("mem::consolidate-pipeline", { tier: "semantic" });
+
+    const stored = await kv.list<SemanticMemory>("mem:semantic");
+    expect(stored).toHaveLength(1);
+    expect(stored[0].accessCount).toBe(3);
+    expect(stored[0].confidence).toBe(0.95);
+    expect(provider.summarize.mock.calls[2][1]).toContain(`[${first.id}] Redis was chosen over Memcached`);
+
+    await sdk.trigger("mem::consolidate-pipeline", { tier: "semantic" });
+    expect(await kv.list<SemanticMemory>("mem:semantic")).toHaveLength(2);
+  });
+
   it("with enough patterns, creates procedural memories from provider response", async () => {
     const provider = {
       name: "test",
@@ -228,6 +274,76 @@ describe("Consolidation Pipeline", () => {
     expect(stored[0].name).toBe("Test Workflow");
     expect(stored[0].steps.length).toBe(2);
     expect(stored[0].triggerCondition).toBe("when writing tests");
+  });
+
+  it("counts re-saved pattern memories with no session attribution as recurring", async () => {
+    const provider = {
+      name: "test",
+      compress: vi.fn(),
+      summarize: vi.fn().mockResolvedValue(
+        `<procedures><procedure name="Saved Workflow" trigger="when saving"><step>Save it</step></procedure></procedures>`,
+      ),
+    };
+    registerConsolidationPipelineFunction(sdk as never, kv as never, provider as never);
+
+    for (let i = 0; i < 2; i++) {
+      await kv.set("mem:memories", `mem_${i}`, { ...makePattern(i), sessionIds: [], version: 2, recurrence: 2 });
+    }
+
+    const result = (await sdk.trigger("mem::consolidate-pipeline", {
+      tier: "procedural",
+    })) as { success: boolean; results: Record<string, unknown> };
+
+    expect(provider.summarize).toHaveBeenCalledOnce();
+    expect(result.results.procedural).toMatchObject({ newProcedures: 1 });
+  });
+
+  it("does not treat edited pattern memories as recurring", async () => {
+    const provider = { name: "test", compress: vi.fn(), summarize: vi.fn() };
+    registerConsolidationPipelineFunction(sdk as never, kv as never, provider as never);
+
+    for (let i = 0; i < 3; i++) {
+      await kv.set("mem:memories", `mem_${i}`, { ...makePattern(i), sessionIds: [], version: 3 });
+    }
+
+    const result = (await sdk.trigger("mem::consolidate-pipeline", {
+      tier: "procedural",
+    })) as { success: boolean; results: Record<string, unknown> };
+
+    expect(provider.summarize).not.toHaveBeenCalled();
+    expect(result.results.procedural).toMatchObject({ skipped: true });
+  });
+
+  it("still skips single-save pattern memories with no session attribution", async () => {
+    const provider = { name: "test", compress: vi.fn(), summarize: vi.fn() };
+    registerConsolidationPipelineFunction(sdk as never, kv as never, provider as never);
+
+    for (let i = 0; i < 3; i++) {
+      await kv.set("mem:memories", `mem_${i}`, { ...makePattern(i), sessionIds: [] });
+    }
+
+    const result = (await sdk.trigger("mem::consolidate-pipeline", {
+      tier: "procedural",
+    })) as { success: boolean; results: Record<string, unknown> };
+
+    expect(provider.summarize).not.toHaveBeenCalled();
+    expect(result.results.procedural).toMatchObject({ skipped: true });
+  });
+
+  it("does not count duplicate session ids twice", async () => {
+    const provider = { name: "test", compress: vi.fn(), summarize: vi.fn() };
+    registerConsolidationPipelineFunction(sdk as never, kv as never, provider as never);
+
+    for (let i = 0; i < 3; i++) {
+      await kv.set("mem:memories", `mem_${i}`, { ...makePattern(i), sessionIds: ["ses_1", "ses_1"] });
+    }
+
+    const result = (await sdk.trigger("mem::consolidate-pipeline", {
+      tier: "procedural",
+    })) as { success: boolean; results: Record<string, unknown> };
+
+    expect(provider.summarize).not.toHaveBeenCalled();
+    expect(result.results.procedural).toMatchObject({ skipped: true });
   });
 
   it("consolidation records an audit entry", async () => {

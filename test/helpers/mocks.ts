@@ -7,10 +7,12 @@ export function currentAuditScope(): string {
   return KV.auditMonth(new Date().toISOString().slice(0, 7));
 }
 
-export function mockKV() {
-  const store = new Map<string, Map<string, unknown>>();
+export function mockKV(store = new Map<string, Map<string, unknown>>()) {
   return {
     store,
+    listGroups: async () => [...store.keys()],
+    listKeys: async (scope: string) => [...(store.get(scope)?.keys() ?? [])],
+    initializeObservationRecovery: async () => {},
     hasObservationRecovery: () => false,
     assertRecoveryImportAllowed: () => {},
     get: async <T>(scope: string, key: string): Promise<T | null> => {

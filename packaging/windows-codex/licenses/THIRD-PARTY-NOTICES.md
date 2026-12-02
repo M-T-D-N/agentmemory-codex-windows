@@ -3,26 +3,47 @@
 AgentMemory and this downstream adapter are provided under Apache-2.0; see
 LICENSE and NOTICE. The npm launcher is also Apache-2.0.
 
-The downloaded Windows runtime includes **iii-engine 0.22.1**, copyright
-2025-2026 Motia LLC, licensed under **Elastic License 2.0**. Its license is
-separate from the adapter's Apache license. Read the accompanying
-`iii-LICENSE_ELv2`, `iii-NOTICE` and `iii-PATENTS`, including its hosted/managed-service restrictions, before
-redistributing or operating the engine for others.
+The 0.9.34 Windows integration uses the **official iii engine 0.25.1**. Its
+`iii-LICENSE_ELv2`, `iii-NOTICE` and `iii-PATENTS` apply to the engine.
+The engine is distributed under Elastic License 2.0. See the license for
+conditions on providing a hosted or managed service.
 
-This downstream builds that engine from the pinned upstream source with the
-included `payload/src/iii-0.22.1-state-flush.patch`. It adds an explicit file-store
-flush operation and serializes it with periodic persistence. This binary is a
-modified downstream build, not the official upstream release binary. The engine
-and its patch retain Elastic License 2.0; the adapter license does not relicense
-them. `payload/config/third-party-inputs.json` records its upstream commit,
-patch digest and binary digest; `release-manifest.json` identifies the packaged
-build. Process-crash recovery qualification does not certify power-loss recovery.
+The HTTP worker uses the official Windows 0.22.8 binary. The State worker is
+a downstream Windows release build from the 0.22.22 tag, whose Cargo package
+declares 0.22.21. The workers repository declares Apache-2.0 and its
+license accompanies the package as `iii-workers-LICENSE`. The patch in
+`payload/src/iii-state-0.22.22-windows.patch` changes file-store durability,
+keyed page reads and shutdown. The worker source commit, patch, Cargo lock
+and final executable digests are recorded in `payload/config/third-party-inputs.json`.
 
-Official source and license:
+The Windows distribution ZIP contains the runtime, the State patch, and two
+source archives. The launcher tarball carries the license and notice files
+alongside `release.json`, which identifies the ZIP to download.
 
-- https://github.com/iii-hq/iii/releases/tag/iii%2Fv0.22.1
-- https://github.com/iii-hq/iii/blob/iii%2Fv0.22.1/engine/Cargo.toml
-- https://github.com/iii-hq/iii/blob/iii%2Fv0.22.1/engine/LICENSE
+For sharp and libvips, open `NATIVE-SOURCE-EVIDENCE.zip` and its accompanying
+descriptor. The descriptor records partial coverage and the remaining recipient
+source-delivery review. For iii and its workers, open the separate
+`III-WINDOWS-SOURCES.zip` at the top level of the distribution ZIP. Its
+`SOURCE-INDEX.json` lists the original upstream archives, modified State source
+patch, lockfile, 206 crates used by its Windows build, and UI sources.
+
+For the official Windows engine and HTTP worker, open `stock/README.md` for
+the component list or `stock/STOCK-COMPONENTS.json` for per-component source,
+license declarations and original notice locations. The ZIP supplies 487
+distinct registry source packages selected by the target-specific Cargo
+dependency graphs, including build tools and procedural macros. The index
+identifies the components whose source version markers also occur in the
+released binaries. It includes the engine UI sources and Rust standard-library
+notices for the compiler revisions observed in both executables.
+
+Two original registry packages, `clap-help@1.5.0` (MIT) and
+`rustls-connector@0.21.11` (BSD-2-Clause), omit a standalone license text.
+Their original archives and declarations are included. The index identifies
+standard reference texts and the rustls-connector notice from a later
+publisher revision separately; no copyright holder or date is inferred.
+
+- [iii engine source and notices](https://github.com/iii-hq/iii/tree/11db7541099b9f4873f77f15090b65b754c0eedb/engine)
+- [State and HTTP worker sources](https://github.com/iii-hq/workers/tree/a8ed4889f54cb34cb9ffdb6e44190484d90ba950)
 
 The ZIP also includes production Node dependencies with their package metadata
 and shipped license/notice files. Those components retain their own licenses;
@@ -30,11 +51,7 @@ the adapter's Apache-2.0 license does not relicense them. Node.js itself is a
 user-installed prerequisite and is not bundled. Local Qwen models and runtimes
 are optional, separately installed, and are not included in either artifact.
 
-The production **iii-sdk 0.22.1** (Apache-2.0) includes the downstream
-`patches/iii-sdk@0.22.1.patch` for interrupted RPC settlement on socket close.
-This is a modified dependency, not an unmodified upstream SDK. The source
-lockfile identifies the patch and final release qualification compares its
-ESM and CommonJS entry points with the tested source installation.
+The application pins the JavaScript packages `iii-sdk` and `@iii-dev/helpers` to 0.25.1. Their package metadata and shipped notices accompany the production dependencies. The Windows adapter modifies the ESM and CommonJS socket-close handlers in `iii-sdk` with `patches/iii-sdk@0.25.1.patch`. The corresponding patch is in the adapter source.
 
 ## Microsoft native components in ONNX Runtime
 
@@ -568,10 +585,16 @@ Windows authentication, ACL or task-registration approvals.
 
 ### Current recipient-source input (2026-11-02)
 
-The new partial source archive contains 859 files, 95,754,646 bytes,
+The partial source archive documented on 2026-11-02 contains 859 files,
+95,754,646 bytes,
 SHA-256 `feb32a6ee7f17de11c9eb9bb6cbf38ff497d9d55a6cc3927e911ddbfabb7029d`.
-Its descriptor pins these bytes; it is not yet a published or qualified final
-candidate. The earlier v2/v3 archives and r267 candidate are unchanged.
+At that pre-publication checkpoint, this descriptor-bound input had not yet
+been published as part of a final candidate. The later preview.19/r269 release
+record (`docs/PREVIEW_19.md`, r269 local qualification) reports these same archive
+bytes, descriptor and notices included in its ZIP. That is a recorded delivery
+result for that release, not qualification of a later candidate or complete
+source/license closure. The descriptor remains `complete: false`. The earlier
+v2/v3 archives and r267 candidate remain unchanged.
 
 The archive retains 855 source/notice files byte-for-byte, including the nine
 component archives, GVDB, 167 base and 17 conditional AVIF Rust crates. It keeps
@@ -690,6 +713,45 @@ covering the other scripts, settings and patches. The existing
 [maintainer response](https://github.com/libvips/build-win64-mxe/issues/101#issuecomment-5857459576)
 documents a build recipe, not a repository-wide license clarification.
 The source descriptor therefore remains `complete=false`.
+
+### 2026-11-04 upstream licensing follow-up
+
+The preceding unresolved assessment is retained as earlier review history.
+The maintainer subsequently directed the release-specific inquiry to
+[PR #106, Add MIT License terms](https://github.com/libvips/build-win64-mxe/pull/106)
+in [Issue #101](https://github.com/libvips/build-win64-mxe/issues/101#issuecomment-6573872499).
+At this check, the PR was open and unmerged, with head
+`0f26b033ba14f275835136c3e47b417b6f3cd355` and base
+`f245734c4d452c9015014275481780e30a03dbb0`.
+Its [exact LICENSE file](https://github.com/libvips/build-win64-mxe/blob/0f26b033ba14f275835136c3e47b417b6f3cd355/LICENSE)
+contains MIT terms and the notice `Copyright (c) 2018-present libvips.org`.
+The diff also removes MXE-license-reference headers in 17 patch files and
+adds an MIT container-image license label.
+
+This is new maintainer licensing evidence, not a merged release or a change
+to the pinned `ef19ca09af2453d127453d677c849ccb37cf5694` source archive.
+The inquiry and response identify why the PR is relevant; they do not replace
+the separate component notices, selected-source mapping or recipient delivery
+checks. No source archive, descriptor or binary was regenerated for this
+documentation update. The existing partial descriptor remains `complete=false`;
+neither full corresponding-source delivery nor a bit-identical rebuild is
+claimed here.
+
+### 2026-11-06 upstream licensing status
+
+At this recheck, [PR #106](https://github.com/libvips/build-win64-mxe/pull/106)
+was merged into `master` at
+[`97ef28577491bcaac72bc7c35f6fb1f760607ff0`](https://github.com/libvips/build-win64-mxe/commit/97ef28577491bcaac72bc7c35f6fb1f760607ff0)
+on 2026-11-05 at 14:51:54 UTC. The
+[merged LICENSE](https://github.com/libvips/build-win64-mxe/blob/97ef28577491bcaac72bc7c35f6fb1f760607ff0/LICENSE)
+contains MIT terms and `Copyright (c) 2018-present libvips.org`.
+The earlier open-PR assessment above is retained as a dated checkpoint.
+
+This status update leaves the pinned `ef19ca09` source archive, component
+notices, selected-source mapping, partial descriptor and binary identities
+unchanged. It does not establish the historical binary build provenance or
+complete recipient-source delivery. The merged license is additional upstream
+evidence for that review; no archive or existing candidate is relabelled.
 
 The approved [release-specific guid-typescript inquiry](https://github.com/snico-dev/guid-typescript/issues/7#issuecomment-6504906794)
 was posted and its exact body/author verified. No maintainer answer has yet been
@@ -2417,6 +2479,11 @@ That's all there is to it!
 ```
 
 ## sharp / libvips source and replacement investigation
+
+The archive-access findings in this section describe the earlier investigation
+checkpoint after r254. The later recipient-source input and preview.19 delivery
+update above record subsequent evidence; they do not establish complete source
+closure, a historical binary reconstruction or legal clearance.
 
 This source documentation was added after the immutable r254 candidate was
 built. It is not present in that candidate and does not retroactively qualify it.

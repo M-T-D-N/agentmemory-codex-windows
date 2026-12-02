@@ -13,6 +13,7 @@ import type {
   CompressedObservation,
   HybridSearchResult,
   CompactSearchResult,
+  Memory,
   Session,
 } from "../src/types.js";
 
@@ -167,15 +168,22 @@ describe("Smart Search Function", () => {
     const result = await sdk.trigger("mem::smart-search", input);
     expect(result.results).toHaveLength(100);
     expect(read.mock.calls.filter(([scope]) => scope.startsWith("mem:obs:"))).toHaveLength(99);
-    expect(read.mock.calls.filter(([scope]) => scope === "mem:sessions" || scope === "mem:memories")).toHaveLength(0);
-    for (const scope of ["mem:sessions", "mem:memories", "mem:archive:states"]) {
-      expect(list.mock.calls.filter(([listed]) => listed === scope)).toHaveLength(1);
+    function checkCanonicalReads() {
+      const ids = read.mock.calls.filter(([scope]) => scope === "mem:memories").map(([, id]) => id);
+      expect(ids).toHaveLength(100);
+      expect(new Set(ids)).toEqual(new Set(result.results.map((row: CompactSearchResult) => row.obsId)));
+      expect(read.mock.calls.filter(([scope]) => scope === "mem:sessions")).toEqual([["mem:sessions", "ses_1"]]);
+      expect(list.mock.calls.filter(([scope]) => scope === "mem:memories")).toHaveLength(1);
+      expect(list.mock.calls.filter(([scope]) => scope === "mem:sessions" || scope === "mem:archive:states")).toHaveLength(0);
     }
+    checkCanonicalReads();
+    read.mockClear();
+    list.mockClear();
     await kv.set("mem:obs:ses_1", "reuse-0", makeObs({ id: "reuse-0", title: "Updated canonical" }));
     const next = await sdk.trigger("mem::smart-search", input);
     expect(next.results.find((row: CompactSearchResult) => row.obsId === "reuse-0").title).toBe("Updated canonical");
-    expect(read.mock.calls.filter(([scope]) => scope.startsWith("mem:obs:"))).toHaveLength(198);
-    expect(read.mock.calls.filter(([scope]) => scope === "mem:sessions" || scope === "mem:memories")).toHaveLength(0);
+    expect(read.mock.calls.filter(([scope]) => scope.startsWith("mem:obs:"))).toHaveLength(99);
+    checkCanonicalReads();
   });
 
   it("reports expansion truncation through MCP and allows the remaining originals to be read", async () => {
@@ -358,6 +366,183 @@ describe("Smart Search Function", () => {
     expect(result.results).toEqual([]);
   });
 
+  it("expand mode returns full durable memories", async () => {
+    const memory: Memory = {
+      id: "mem_wiki",
+      createdAt: "2026-07-19T00:00:00Z",
+      updatedAt: "2026-07-19T00:00:00Z",
+      type: "architecture",
+      title: "AgentMemory knowledge backend",
+      content: "Full durable wiki content that must not be truncated.",
+      concepts: ["agentmemory"],
+      files: ["wiki/agentmemory.md"],
+      sessionIds: [],
+      strength: 7,
+      version: 1,
+      supersedes: [],
+      sourceObservationIds: [],
+      isLatest: true,
+      project: "obsidian-vault",
+    };
+    await kv.set("mem:memories", memory.id, memory);
+
+    const result = (await sdk.trigger("mem::smart-search", {
+      expandIds: [memory.id],
+    })) as {
+      mode: string;
+      results: Array<{ obsId: string; observation: CompressedObservation }>;
+    };
+
+    expect(result.results).toHaveLength(1);
+    expect(result.results[0].observation.narrative).toBe(memory.content);
+  });
+
+  it("filters expanded durable memories to the requested project", async () => {
+    const memory: Memory = {
+      id: "mem_other_project",
+      createdAt: "2026-07-19T00:00:00Z",
+      updatedAt: "2026-07-19T00:00:00Z",
+      type: "architecture",
+      title: "Other project memory",
+      content: "This memory must not cross the project boundary.",
+      concepts: [],
+      files: [],
+      sessionIds: [],
+      strength: 5,
+      version: 1,
+      supersedes: [],
+      sourceObservationIds: [],
+      isLatest: true,
+      project: "other-project",
+    };
+    await kv.set("mem:memories", memory.id, memory);
+
+    const result = (await sdk.trigger("mem::smart-search", {
+      expandIds: [memory.id],
+      project: "my-project",
+    })) as { results: Array<{ obsId: string }> };
+
+    expect(result.results).toEqual([]);
+  });
+
+  it("preserves durable memory agent scope during expansion", async () => {
+    const memory: Memory = {
+      id: "mem_scoped",
+      createdAt: "2026-07-19T00:00:00Z",
+      updatedAt: "2026-07-19T00:00:00Z",
+      type: "architecture",
+      title: "Scoped memory",
+      content: "Only the owning agent may expand this memory.",
+      concepts: [],
+      files: [],
+      sessionIds: [],
+      strength: 5,
+      version: 1,
+      supersedes: [],
+      sourceObservationIds: [],
+      isLatest: true,
+      project: "my-project",
+      agentId: "agent-owner",
+    };
+    await kv.set("mem:memories", memory.id, memory);
+
+    const result = (await sdk.trigger("mem::smart-search", {
+      expandIds: [memory.id],
+      agentId: "agent-owner",
+    })) as { results: Array<{ obsId: string }> };
+
+    expect(result.results.map((item) => item.obsId)).toEqual([memory.id]);
+  });
+
+  describe.each(["compact", "expanded"])("%s durable memory project scope", (mode) => {
+    it.each([
+      ["uses the linked session when the memory has no project", undefined, "my-project", true],
+      ["excludes a memory linked to another project", undefined, "other-project", false],
+      ["excludes a memory whose linked session is missing", undefined, undefined, false],
+      ["keeps a conflicting memory project authoritative", "other-project", "my-project", false],
+      ["keeps a matching memory project authoritative", "my-project", "other-project", true],
+    ] as const)("%s", async (_name, memoryProject, sessionProject, included) => {
+      const sessionId = "ses_linked";
+      const memory: Memory = {
+        id: "mem_linked",
+        createdAt: "2026-07-19T00:00:00Z",
+        updatedAt: "2026-07-19T00:00:00Z",
+        type: "fact",
+        title: "Linked project policy",
+        content: "The policy belongs to the linked session's project.",
+        concepts: [],
+        files: [],
+        sessionIds: [sessionId],
+        strength: 5,
+        version: 1,
+        isLatest: true,
+      };
+      if (memoryProject !== undefined) memory.project = memoryProject;
+      await kv.set("mem:memories", memory.id, memory);
+      if (sessionProject !== undefined) {
+        const session: Session = {
+          id: sessionId,
+          project: sessionProject,
+          cwd: "/linked",
+          startedAt: "2026-07-19T00:00:00Z",
+          status: "completed",
+          observationCount: 1,
+        };
+        await kv.set("mem:sessions", sessionId, session);
+      }
+      searchResults = [{
+        observation: makeObs({ id: memory.id, sessionId, narrative: memory.content }),
+        sessionId,
+        bm25Score: 1,
+        vectorScore: 0,
+        combinedScore: 1,
+      }];
+
+      const request = mode === "compact"
+        ? { query: "policy" }
+        : { expandIds: [memory.id] };
+      const result = (await sdk.trigger("mem::smart-search", {
+        ...request,
+        project: "my-project",
+        includeLessons: false,
+      })) as { mode: string; results: Array<{ obsId: string }> };
+
+      expect(result.mode).toBe(mode);
+      expect(result.results.map((item) => item.obsId)).toEqual(included ? [memory.id] : []);
+    });
+  });
+
+  it("filters compact candidates to the requested project", async () => {
+    const other = makeObs({
+      id: "obs_other",
+      sessionId: "ses_other",
+      title: "Unrelated project",
+    });
+    await kv.set("mem:sessions", "ses_other", {
+      id: "ses_other",
+      project: "other-project",
+      cwd: "/other",
+      startedAt: "2026-02-01T00:00:00Z",
+      status: "completed",
+      observationCount: 1,
+    });
+    await kv.set("mem:obs:ses_other", other.id, other);
+    searchResults.unshift({
+      observation: other,
+      bm25Score: 1,
+      vectorScore: 1,
+      combinedScore: 1,
+      sessionId: "ses_other",
+    });
+
+    const result = (await sdk.trigger("mem::smart-search", {
+      query: "auth",
+      project: "my-project",
+    })) as { results: CompactSearchResult[] };
+
+    expect(result.results.map((item) => item.obsId)).toEqual(["obs_1", "obs_2"]);
+  });
+
   it("returns error when query is missing and no expandIds", async () => {
     const result = (await sdk.trigger("mem::smart-search", {})) as {
       mode: string;
@@ -491,6 +676,16 @@ describe("Smart Search Function", () => {
       expect(result.lessons).toBeUndefined();
     });
 
+    it("omits unowned lessons from caller-agent scoped compact search", async () => {
+      const lessonRecall = vi.fn(async () => ({ success: true, lessons: [] }));
+      sdk.registerFunction("mem::lesson-recall", lessonRecall);
+      const result = await sdk.trigger("mem::smart-search", {
+        query: "auth", project: "my-project", callerAgentId: "assigned-agent",
+      }) as { lessons?: unknown };
+      expect(lessonRecall).not.toHaveBeenCalled();
+      expect(result.lessons).toBeUndefined();
+    });
+
     it("forwards project filter to mem::lesson-recall", async () => {
       let receivedPayload: any = null;
       sdk.registerFunction("mem::lesson-recall", async (payload: any) => {
@@ -565,8 +760,12 @@ describe('expansion transport failure contracts', () => {
     registerSmartSearchFunction(sdk as never,kv as never,async()=>[]);
     registerApiTriggers(sdk as never,kv as never,async()=>({context:'',blocks:0,tokens:0}));
     registerMcpEndpoints(sdk as never,kv as never);
-    await expect(sdk.trigger('api::smart-search',{headers:{},body:{project:'P',expandIds:[{obsId:'obs_1',sessionId:'ses_1'}],exactExpansion:true,trackAccess:false}})).rejects.toThrow('storage read failed');
+    const expanded = (project: string) => sdk.trigger('api::smart-search', {headers:{}, body:{
+      project, expandIds:[{obsId:'obs_1',sessionId:'ses_1'}], exactExpansion:true, trackAccess:false,
+    }});
     await kv.set('mem:sessions','ses_1',{id:'ses_1',project:'P'});
+    expect(await expanded('other')).toMatchObject({status_code:200, body:{results:[]}});
+    await expect(expanded('P')).rejects.toThrow('storage read failed');
     const mcp=await sdk.trigger('mcp::tools::call',{headers:{},body:{name:'memory_smart_search',arguments:{project:'P',expandIds:'obs_1',trackAccess:false}}});
     expect(mcp.status_code).toBe(500); expect(mcp.body).toEqual({error:'Internal error'});
   });

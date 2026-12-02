@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { readCodexThreadIndex } from "./codex-source-index.js";
 import type { CodexCaptureExclusion, CompressedObservation, Session } from "../types.js";
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
-import { canonicalCodexCwd } from "./codex-source-identity.js";
+import { canonicalCodexCwd, codexSourceIdentityDigest } from "./codex-source-identity.js";
 import { readCodexWindow } from "../replay/codex-window.js";
 import { matchCodexMessages, unmatchedCodexCaptures } from "../replay/codex-match.js";
 import { readCodexRetainedSources } from "./codex-retained-source.js";
@@ -11,14 +14,71 @@ import { readCodexInventory } from "../replay/codex-inventory.js";
 export interface CodexSourceInspectInput {
   project: string;
   sessionId: string;
-  sourcePath: string;
+  sourcePath?: string;
   limit?: number;
 }
 
+type InspectionScope = { sourceRoot: string; agentId: string };
+
 export async function inspectCodexSource(
   kv: StateKV, input: CodexSourceInspectInput,
-  managed: { sourceRoot: string; agentId: string },
+  managed: InspectionScope,
   readWindow: typeof readCodexWindow = readCodexWindow,
+  readIndex: typeof readCodexThreadIndex = readCodexThreadIndex,
+) {
+  if (input?.sourcePath !== undefined) {
+    return inspectCodexSourceAtPath(kv, input as CodexSourceInspectInput & { sourcePath: string }, managed, readWindow);
+  }
+  try {
+    if (!input || ![input.project, input.sessionId, managed.agentId].every(value =>
+      typeof value === "string" && value.length > 0 && value.length <= 512 && value === value.trim() &&
+      value !== "*" && !/[\x00-\x1f]/.test(value)) || !managed.sourceRoot ||
+      (input.limit !== undefined && (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 200))) throw Error("Invalid indexed inspection scope");
+    const session = await kv.get<Session>(KV.sessions, input.sessionId);
+    if (!session || session.id !== input.sessionId || session.project !== input.project ||
+      session.agentId !== managed.agentId || typeof session.cwd !== "string" || isExcludedCodexAmbientSession(session)) {
+      throw Error("Indexed inspection scope denied");
+    }
+    const initial = structuredClone(session);
+    const page = await readIndex(managed.sourceRoot, { sessionId: input.sessionId, limit: 1, metadataOnly: true });
+    const entry = page.entries[0];
+    if (page.entries.length !== 1 || !entry || entry.status !== "candidate" || entry.sessionId !== input.sessionId ||
+      entry.cwd !== canonicalCodexCwd(session.cwd) ||
+      (session.codexNativeCapture?.source && entry.source !== session.codexNativeCapture.source.source)) {
+      throw Error("Indexed inspection candidate unavailable");
+    }
+    const indexed = structuredClone(entry);
+    const result = await inspectCodexSourceAtPath(kv, { ...input, sourcePath: indexed.sourcePath }, managed, readWindow);
+    const after = await readIndex(managed.sourceRoot, { sessionId: input.sessionId, limit: 1, metadataOnly: true });
+    if (after.entries.length !== 1 || !isDeepStrictEqual(indexed, after.entries[0]) ||
+      !isDeepStrictEqual(initial, await kv.get<Session>(KV.sessions, input.sessionId)) ||
+      result.source.source !== indexed.source || canonicalCodexCwd(result.verifiedCurrentCwd ?? result.source.cwd) !== indexed.cwd ||
+      (initial.codexNativeCapture?.source && codexSourceIdentityDigest(initial.codexNativeCapture.source) !== codexSourceIdentityDigest(result.source))) {
+      throw Error("Indexed inspection binding changed");
+    }
+    return {
+      readOnly: true, sessionId: result.sessionId, project: result.project,
+      indexedSource: true, inspectedAt: result.inspectedAt, status: result.status,
+      sourceResolution: { evidence: "exact_index_and_source_inventory" as const,
+        logicalPathSha256: createHash("sha256").update(indexed.sourcePath).digest("hex"),
+        sourceIdentitySha256: codexSourceIdentityDigest(result.source) },
+      completeNativeInventory: result.completeNativeInventory, ownerReconciliationRequired: result.ownerReconciliationRequired,
+      nativeMessageCount: result.nativeMessageCount, legacyExcludedMessageCount: result.legacyExcludedMessageCount,
+      retainedSourceMessageCount: result.retainedSourceMessageCount, observationCount: result.observationCount,
+      counts: result.counts, sourceHoldCount: result.sourceHoldCount,
+      retainedUnresolvedCaptureCount: result.retainedUnresolvedCaptureCount, unmatchedCaptureCount: result.unmatchedCaptureCount,
+      incompleteTail: result.incompleteTail, waitingForPrimary: result.waitingForPrimary,
+      bytesReadThrough: result.bytesReadThrough, snapshotBytes: result.snapshotBytes,
+      privateDetailsOmitted: true,
+    };
+  } catch {
+    throw Error("Indexed source inspection unavailable, changed or scope denied");
+  }
+}
+
+async function inspectCodexSourceAtPath(
+  kv: StateKV, input: CodexSourceInspectInput & { sourcePath: string },
+  managed: InspectionScope, readWindow: typeof readCodexWindow,
 ) {
   if (!input || ![input.project, input.sessionId, input.sourcePath].every(value =>
     typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 2048) ||

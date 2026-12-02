@@ -165,3 +165,24 @@ it("cannot promote a malformed coverage range to full completion", async () => {
   const state = await f.state();
   expect(graphObservationComplete(state.current, f.row, state.context)).toBe(false);
 });
+
+it.each(["changed key", "unbound legacy chunk"])("restarts partial coverage for %s", async mode => {
+  const codexSource = { version: 1 as const, key: "synthetic-a", kind: "user" as const, nativeMessageId: null, timestamp: "2026-10-15T00:00:00Z", ordinal: 1, byteOffset: 0, textDigest: "a".repeat(64) };
+  const f = await fixture("긴 🪴 내용 ".repeat(2000), { codexSource });
+  await f.step();
+  const resultScope = KV.graphObservationResults(f.session.id);
+  const first = (await f.kv.get<import("../src/types.js").GraphObservationResult>(resultScope, f.row.id))!;
+  expect(first.coverage!.nextOffset).toBeLessThan(first.coverage!.totalLength);
+  if (mode === "changed key") {
+    await f.kv.set(KV.observations(f.session.id), f.row.id, { ...f.row, codexSource: { ...codexSource, key: "synthetic-replacement" } });
+  } else {
+    const { sourceKeyDigest: _digest, ...legacy } = first;
+    await f.kv.set(resultScope, f.row.id, legacy);
+  }
+  await f.step();
+  expect(f.prompts).toHaveLength(2);
+  expect(f.prompts[1]).toEqual(f.prompts[0]);
+  const next = (await f.kv.get<import("../src/types.js").GraphObservationResult>(resultScope, f.row.id))!;
+  expect(next.coverage).toEqual(first.coverage);
+  expect(next.sourceKeyDigest).toMatch(/^[0-9a-f]{64}$/);
+});

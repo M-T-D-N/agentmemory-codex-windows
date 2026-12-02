@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
@@ -22,13 +22,13 @@ function payload(marker: string, sessionId = "ses_capture") {
   };
 }
 
-async function boot(kv: Kv, options: { restPort?: number; durableAfterMs?: number } = {}) {
+async function boot(kv: Kv, options: { restPort?: number; durableAfterMs?: number } = {}, maxObservationsPerSession?: number) {
   const { registerObserveFunction } = await import("../src/functions/observe.js");
   const { registerCaptureFunctions } = await import("../src/functions/capture.js");
   const { DedupMap } = await import("../src/functions/dedup.js");
   const sdk = mockSdk({ looseTrigger: true });
   const dedup = new DedupMap();
-  registerObserveFunction(sdk as never, kv as never, dedup);
+  registerObserveFunction(sdk as never, kv as never, dedup, maxObservationsPerSession);
   const controller = registerCaptureFunctions(sdk as never, kv as never, options);
   const capture = (p: unknown, eventId?: string) =>
     sdk.trigger("mem::capture", { payload: p, eventId }) as Promise<Record<string, unknown>>;
@@ -122,6 +122,43 @@ describe("durable capture", () => {
     expect(observations(kv)).toHaveLength(1);
   });
 
+  it("does not acknowledge a completed marker on a failed observation read", async () => {
+    const kv = mockKV();
+    const { capture } = await boot(kv);
+    const eventId = "evc_000000000041";
+    const body = payload("completed-marker-read-failure");
+    const first = await capture(body, eventId);
+    const scope = KV.observations("ses_capture");
+    const id = first.observationId as string;
+    const rows = kv.store.get(scope)!;
+    const row = rows.get(id);
+    const read = kv.get.bind(kv);
+    const get = vi.spyOn(kv, "get").mockImplementation(async (s, k) => {
+      if (s === scope && k === id) throw new Error("synthetic State lookup interruption");
+      return read(s, k);
+    });
+    const write = vi.spyOn(kv, "set");
+    const remove = vi.spyOn(kv, "delete");
+    try {
+      for (const exists of [true, false]) {
+        if (!exists) rows.delete(id);
+        const retry = await capture(body, eventId);
+        expect(retry).toMatchObject({ status: "rejected", retryable: true, observationId: id });
+        expect(rows.get(id)).toBe(exists ? row : undefined);
+        expect(write).not.toHaveBeenCalled();
+        expect(remove).not.toHaveBeenCalled();
+      }
+    } finally {
+      get.mockRestore();
+      write.mockRestore();
+      remove.mockRestore();
+    }
+    const recovered = await capture(body, eventId);
+    expect(recovered).toMatchObject({ status: "accepted", state: "completed", observationId: id });
+    expect(await capture(body, eventId)).toMatchObject({ status: "duplicate", state: "completed", observationId: id });
+    expect(observations(kv).map(o => o.id)).toEqual([id]);
+  });
+
   it("restores a lost vector when a re-sent event finds its observation already stored", async () => {
     const kv = mockKV();
     const { capture } = await boot(kv);
@@ -192,6 +229,48 @@ describe("durable capture", () => {
     expect(other.status).toBe("accepted");
   });
 
+  it.each(["post_tool_use", "post_tool_failure"])("keeps %s from different subagents when clients send no event id", async (hookType) => {
+    const kv = mockKV();
+    const { capture, dedup } = await boot(kv);
+    const body = {
+      ...payload("identity"), hookType,
+      data: {
+        tool_name: "Bash", tool_input: { command: "echo identity" },
+        ...(hookType === "post_tool_failure" ? { error: "exit 1" } : { tool_output: "identity" }),
+      },
+    };
+    const identities = [
+      {},
+      { agent_id: "agent-a", agent_type: "Explore" },
+      { agent_id: "agent-b", agent_type: "Explore" },
+      { agent_id: "agent-a", agent_type: "Plan" },
+      { agent_type: "Explore" },
+      { agent_id: `${"a".repeat(600)}1` },
+      { agent_id: `${"a".repeat(600)}2` },
+    ];
+    try {
+      for (const identity of identities) {
+        const event = { ...body, data: { ...body.data, ...identity } };
+        expect((await capture(event)).status).toBe("accepted");
+        expect((await capture(event)).status).toBe("duplicate");
+      }
+      for (const invalid of [
+        { agent_id: 42, agent_type: {} }, { agent_id: "", agent_type: "" },
+        { agent_id: "", agent_type: "Explore" }, { agent_id: 42, agent_type: "Explore" },
+      ]) {
+        expect((await capture({ ...body, data: { ...body.data, ...invalid } })).status).toBe("duplicate");
+      }
+      expect(observations(kv)).toHaveLength(identities.length);
+      const identified = { ...body, data: { ...body.data, ...identities[1] } };
+      expect((await capture(identified, "evc_subagent000001")).status).toBe("accepted");
+      expect((await capture(identified, "evc_subagent000002")).status).toBe("accepted");
+      expect((await capture(identified, "evc_subagent000001")).status).toBe("duplicate");
+      expect(observations(kv)).toHaveLength(identities.length + 2);
+    } finally {
+      dedup.stop();
+    }
+  });
+
   it("keeps the 5-minute content dedup for clients that send no event id", async () => {
     const kv = mockKV();
     const { capture } = await boot(kv);
@@ -223,6 +302,30 @@ describe("durable capture", () => {
     expect(inbox(kv)).toHaveLength(0);
     const replay = await second.capture(payload("flaky"), "evc_000000000007");
     expect(replay).toMatchObject({ status: "duplicate", observationId: accepted.observationId });
+  });
+
+  it("keeps a capacity-limited capture retryable and stores it once after capacity returns", async () => {
+    vi.stubEnv("AGENTMEMORY_CAPTURE_MAX_ATTEMPTS", "1");
+    const kv = mockKV();
+    Object.defineProperty(kv, "usesManagedState", { get: () => true });
+    const { sdk, capture, controller, dedup } = await boot(kv, {}, 1);
+    const existing = await capture(payload("retained source"), "evc_000000000098");
+    expect(existing.status).toBe("accepted");
+    const original = structuredClone(observations(kv)[0]);
+    const event = "evc_000000000099";
+    const request = payload("retry capacity");
+    const result = await capture(request, event);
+    expect(result).toMatchObject({ status: "accepted", state: "retrying", attempts: 1 });
+    expect(inbox(kv)).toHaveLength(1);
+    expect(observations(kv)).toEqual([original]);
+    const { registerObserveFunction } = await import("../src/functions/observe.js");
+    registerObserveFunction(sdk as never, kv as never, dedup, 2);
+    vi.useFakeTimers({ now: Date.now() + 60_000, toFake: ["Date"] });
+    expect(await controller.sweep()).toMatchObject({ recovered: 1 });
+    expect(await capture(request, event)).toMatchObject({ status: "duplicate", observationId: result.observationId });
+    expect(observations(kv)).toHaveLength(2);
+    expect(observations(kv)[0]).toEqual(original);
+    expect(inbox(kv)).toHaveLength(0);
   });
 
   it("waits for the backoff before retrying", async () => {
@@ -275,7 +378,7 @@ describe("durable capture", () => {
 
   it("settles a hook delegated to native capture without claiming a stored observation", async () => {
     const kv = mockKV();
-    await kv.set(KV.sessions, "ses_capture", { id: "ses_capture", project: "proj", cwd: "/work/proj", codexNativeCapture: {} });
+    await kv.set(KV.sessions, "ses_capture", { id: "ses_capture", project: "proj", cwd: "/work/proj", codexNativeCapture: { version: 2, source: { sessionId: "ses_capture", relativePath: "fixture/rollout.jsonl" } } });
     const { capture } = await boot(kv);
     const p = { ...payload("native"), hookType: "prompt_submit", data: { prompt: "normal user request", codex_turn_id: "turn-native" } };
     const result = await capture(p, "evc_000000000031");
@@ -283,6 +386,28 @@ describe("durable capture", () => {
     expect(inbox(kv)).toHaveLength(0);
     expect(observations(kv)).toHaveLength(0);
     expect(await capture(p, "evc_000000000031")).toMatchObject({ status: "duplicate", state: "completed" });
+  });
+
+  it("binds a delegated hook receipt to its body and refuses a partial or mismatched native owner", async () => {
+    const kv = mockKV(), sdk = mockSdk({ looseTrigger: true });
+    const { registerCaptureFunctions } = await import("../src/functions/capture.js");
+    const { registerObserveFunction } = await import("../src/functions/observe.js");
+    const captureLocal = registerObserveFunction(sdk as never, kv as never);
+    const controller = registerCaptureFunctions(sdk as never, kv as never, { captureLocal });
+    try {
+      const p = { ...payload("native"), hookType: "prompt_submit", data: { prompt: "synthetic delegated", codex_turn_id: "turn-owned" } };
+      const submit = (value: typeof p) => sdk.trigger("mem::capture", { payload: value, eventId: "evc_000000000042" });
+      const owner = { id:p.sessionId, project:p.project, cwd:p.cwd };
+      await kv.set(KV.sessions, p.sessionId, {...owner, codexNativeCapture: {}});
+      expect(await submit(p)).toMatchObject({status:"rejected", code:"LEGACY_NATIVE_SESSION_HOLD"});
+      await kv.set(KV.sessions, p.sessionId, {...owner, codexNativeCapture:{version:2, source:{sessionId:p.sessionId,relativePath:"fixture/rollout.jsonl"}}});
+      expect(await submit({...p,cwd:"/different"})).toMatchObject({status:"rejected"});
+      expect(await submit(p)).toMatchObject({status:"accepted",skipped:true,reason:"native_source_managed",observationId:""});
+      expect(await submit(p)).toMatchObject({status:"duplicate",observationId:""});
+      expect(await submit({...p,data:{...p.data,prompt:"different body"}})).toMatchObject({status:"rejected",error:"Capture body identity mismatch"});
+      expect(observations(kv)).toHaveLength(0);
+      expect(inbox(kv)).toHaveLength(0);
+    } finally { await controller.stop(); }
   });
 
   it("retries an old false dead letter through the native capture delegation", async () => {
@@ -405,10 +530,10 @@ describe("capture status problems", () => {
     const report = evaluateStatus({
       now: new Date(),
       version: "0",
-      engineVersion: "0",
+      enginePinnedVersion: "0",
       uptimeSeconds: 1,
       stateBackend: "file",
-      ports: { rest: 4811, streams: null, viewer: null },
+      ports: { rest: 4811, viewer: null },
       health: null,
       circuitBreaker: null,
       functionMetrics: [],
@@ -490,6 +615,26 @@ describe("acceptance durability across a restart", () => {
     expect(captureDurableAfterMs("file", ["save_interval_ms: 2000"])).toBe(3500);
     expect(captureDurableAfterMs("file", [])).toBe(6500);
     expect(captureDurableAfterMs("redis", ["save_interval_ms: 2000"])).toBe(1500);
+  });
+
+  it("keeps Docker captures until its Compose state override has flushed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "am-docker-flush-"));
+    vi.stubEnv("AGENTMEMORY_DATA_DIR", dir);
+    vi.stubEnv("AGENTMEMORY_ENV_FILE", join(dir, "missing.env"));
+    vi.stubEnv("AGENTMEMORY_STATE_BACKEND", "file");
+    vi.stubEnv("AGENTMEMORY_STATE_SAVE_INTERVAL_MS", "30000");
+    mkdirSync(join(dir, "config"));
+    writeFileSync(join(dir, "config", "state.yaml"), "id: state\nvalue:\n  triggers_enabled: true\n");
+    writeFileSync(join(dir, "worker-compose.runtime.yaml"), [
+      "containers:", "  state:", "    config_override:", "      adapter:", "        name: kv", "        config:",
+      "          store_method: file_based", '          save_interval_ms: "${AGENTMEMORY_STATE_SAVE_INTERVAL_MS:-2000}"', "",
+    ].join("\n"));
+    try {
+      const { serverDurableAfterMs } = await import("../src/functions/capture.js");
+      expect(serverDurableAfterMs()).toBe(31500);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("re-sends observations a client kept from the previous boot and keeps them under the new boot", async () => {

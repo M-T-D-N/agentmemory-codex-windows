@@ -1,123 +1,51 @@
-# AgentMemory for Codex on Windows — preview.19 installer
+# AgentMemory for Codex on Windows installer
 
-> **Published preview.19/r269.** The [fixed Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) contains four assets whose public downloads were verified by size and SHA-256. Payload build source: `7e66cd75702222aece989ac1c6be4c73aa004e7d`; tag source: `0d9ec592c127eb4c93479452d191b67b0baf3576` with [successful Windows CI](https://github.com/M-T-D-N/agentmemory-codex-windows/actions/runs/41381747290). This subsequent documentation-only main update and its own CI are separate; see the Release for the separate follow-up commit and CI status. The frozen tag and payload are not rebuilt.
-> The immutable TGZ retains its build-time candidate guide. Historical preview.18 retains its fixed guide. See [qualification and limits](../../../docs/PREVIEW_19.md).
+This is the Windows x64 launcher for AgentMemory. It verifies its matching ZIP and invokes the included PowerShell installer. The launcher package has no npm install or postinstall lifecycle script. Its own `release.json` records the downstream version, exact download URL, ZIP size and SHA-256, manifest SHA-256 and source commit.
 
-The independent downstream bundles AgentMemory 0.9.30 and the patched iii
-engine/SDK 0.22.1. You do not need to install upstream first. This launcher
-downloads one version-pinned GitHub ZIP, checks size and SHA-256, verifies its
-manifest and installer, then calls the same Windows installation entry point.
-It has no npm install/postinstall lifecycle scripts and needs no source build.
+**Candidate preview.21 / r294** (`0.1.0-preview.21`) targets AgentMemory 0.9.34. Its planned Release will list the launcher, ZIP, descriptor, checksums and qualification results after publication. Download the files matching this TGZ's `release.json`. The preceding public build is preview.19 / r269 for AgentMemory 0.9.30. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [Published preview.19](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [Tagged preview.19 installer instructions](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md)
 
-Requires native Windows x64, Node.js 24+, Windows PowerShell 5.1 and Codex.
-Use the Windows account that will run Codex. Allow several GB for downloads,
-extraction, installed runtime and recovery backups. Writing managed hooks in
-ProgramData may require elevation as that same user.
+## Prerequisites
 
-## Choose your installation path
+Use Windows 11 x64, Node.js 24+ and Windows PowerShell 5.1 under the account that will run Codex. Allow space for the ZIP, its extracted contents, the managed runtime and any applicable backups. A fresh installation creates current-user Daemon and Watchdog tasks, a CurrentUser DPAPI-protected backend credential and managed hooks. The account needs permission for the chosen installation and managed requirements paths. The package does not install Node.js, a Qwen model or an external LLM service.
 
-| Current state | What preview.19 does |
+## Preview new installation or managed update
+
+Obtain the matching TGZ and ZIP from the selected Windows Release, compare their SHA-256 hashes with its `SHA256SUMS.txt`, and inspect the Release's validation limits. Assign the actual absolute file paths to `$LauncherTgz` and `$WindowsZip`. Set `$InstallRoot`, `$WorkspaceRoot` and `$ProjectRegistryFile` to the intended installation, workspace and an existing registry in it. This command uses the local TGZ and ZIP and previews the operation:
+
+```powershell
+npm exec --offline --yes --package="$LauncherTgz" -- agentmemory-codex-windows --archive "$WindowsZip" --install-root "$InstallRoot" --workspace-root "$WorkspaceRoot" --project-registry "$ProjectRegistryFile"
+```
+
+To use a published HTTPS TGZ URL with npm 12, substitute the exact launcher URL from its release for the local TGZ and use `--allow-remote=root` in place of `--offline`. Omitting `--archive` tells the launcher to fetch the ZIP from its fixed descriptor. The installer is dry-run by default. Add `--execute` to the same verified selection when ready to make the described changes.
+
+| Starting state | Choose this path |
 |---|---|
-| Empty or absent target | Default `--execute` prepares, activates and validates the service |
-| Owned managed installation | Updates that same root and preserves canonical data, authentication and task identity |
-| Original upstream 0.9.29 or 0.9.30, native file-backed state | Explicit source paths enable qualified adoption into a separate target, preserving the original and a checked data copy |
-| Newer unsupported upstream | Refuses a silent downgrade and leaves the source intact |
-| Earlier unqualified, Redis or Docker storage | Direct file adoption is not qualified; retain the source and use an appropriate export/import migration |
+| Empty target | Use an empty or absent installation root. The default execution prepares, activates, starts and validates the new instance. To perform these phases separately, use `--fresh` (preparation only), `--activate-prepared` (tasks and managed hooks), then validate the service. |
+| Existing managed installation, including private preview.20 / r293 | Select the original owned installation root for a normal update. Inspect the current and target identities. An update preserves canonical data and instance ownership. It must retain the owning user and the actual workspace, registry and DPAPI identity. |
+| Original upstream file-backed store | Use a separate empty managed target. Add `--upstream-package-root`, `--upstream-data-dir` and the original `--upstream-home`; add `--upstream-runtime-dir` when it differs. The 0.9.34 source accepts 0.9.29 through 0.9.34 after checks of the original configuration, quiescent source, physical State directory and supported native or Compose layout. Published older versions retain their own limits. |
+| Portable package or standalone MCP state only | A package directory or `standalone.json` alone does not identify a full file-backed installation. Keep the originals. A standalone client without the worker cannot produce a full portable backup. |
 
-All commands default to **dry-run**. Add `--execute` after inspecting the target
-and proposed operation. GitHub TGZ execution needs no npm-registry publication.
+For a new install the default REST/stream/viewer/MCP ports are 3111–3114 and the default engine port is 49134, all on loopback. `--port` selects the fresh REST base. Adoption validates the source listener configuration. If an owner, writer, port, version, state path or manifest cannot be verified, preserve the original and identify the failing phase. Redis and Docker require a separate migration procedure. An updater can withhold automatic rollback after candidate startup or a data-contract transition; a code/config backup is not equivalent to a copy of canonical state.
 
-npm 12 rejects remote TGZ packages by default. `--allow-remote=root` permits
-the explicitly selected launcher for this command; it changes no global npm
-settings. If a versioned guide or packaged README has an older command without
-this option, add it when using npm 12. The [npm policy](https://docs.npmjs.com/cli/install/#allow-remote)
-and the [versioned preview.19 release instructions](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19)
-explain the same compatibility requirement.
+## Check the service and connect Codex
 
-## New installation or managed update
-
-Replace the example paths with your own. For a new installation choose an empty
-target; for an update use the existing owned root. Do not create a second root
-to update an existing service.
+First validate the installation under the owning account:
 
 ```powershell
-npm exec --yes --allow-remote=root --package="https://github.com/M-T-D-N/agentmemory-codex-windows/releases/download/v0.1.0-preview.19/agentmemory-codex-windows-0.1.0-preview.19.tgz" -- agentmemory-codex-windows --install-root "C:\AgentMemoryCodex" --workspace-root "D:\Work" --project-registry "D:\Work\projects.json"
+& (Join-Path $InstallRoot 'scripts/agentmemory-mcp.ps1') -Root $InstallRoot -ValidateOnly
 ```
 
-`projects.json` is your project registry within that workspace. A minimal
-example for a repository at `D:\Work\my-project` is:
-
-```json
-{"schema_version":2,"projects":[{"id":"my-project","path":"my-project"}]}
-```
-
-For an empty target, `--execute` creates the verified runtime, empty canonical
-data directories, a CurrentUser DPAPI-protected backend secret and configuration,
-registers the daemon/watchdog tasks and four managed hooks, then starts and
-validates the service. It refuses unrelated existing content, conflicting task
-names/ports and existing managed requirements. A preparation failure retains
-the partial root for inspection; a partial root is not an installed service.
-
-For separate phases, use `--fresh` (prepare only), then `--activate-prepared`
-(tasks/hooks only), adding `--execute` to each after its dry-run. Then invoke
-the service validation command below. Activation checks the same user and exact
-prepared payload; it rolls back only the registrations/requirements it created.
-
-Managed updates retain existing operational settings and a predecessor
-code/config backup. Data-contract changes can prevent automatic binary rollback:
-a code/config archive alone does not restore data. Follow the
-[operating recovery guide](../README.md#existing-install-cutover).
-
-## Adopt an existing original upstream installation
-
-Identify the actual original package, canonical data and `.agentmemory` settings;
-a global package by itself does not identify the data. The target must be
-separate from every source directory. Do not combine these options with
-`--fresh` or `--activate-prepared`.
+After successful validation, use the installed MCP URL and approve the local OAuth connection. For a fresh default port, these are the Codex commands:
 
 ```powershell
-npm exec --yes --allow-remote=root --package="https://github.com/M-T-D-N/agentmemory-codex-windows/releases/download/v0.1.0-preview.19/agentmemory-codex-windows-0.1.0-preview.19.tgz" -- agentmemory-codex-windows --install-root "C:\AgentMemoryCodex" --workspace-root "D:\Work" --project-registry "D:\Work\projects.json" --upstream-package-root "D:\OriginalAgentMemory\package" --upstream-data-dir "D:\OriginalAgentMemory\data" --upstream-home "C:\Users\YourName\.agentmemory"
-```
-
-If instance lifecycle metadata lives elsewhere, also pass
-`--upstream-runtime-dir "D:\OriginalAgentMemory\runtime"`. With `--execute`,
-the installer stops only the verified source, retains original files and a data
-copy, and adopts authentication/listener ports and supported storage/retention/
-search settings. Providers switch to the managed graph-only local-Qwen profile.
-Failure recovery follows the source/candidate phases in the operating guide;
-do not manually point predecessor binaries at upgraded data.
-
-## Verify service and connect Codex
-
-```powershell
-powershell.exe -NoProfile -File "C:\AgentMemoryCodex\scripts\agentmemory-mcp.ps1" -Root "C:\AgentMemoryCodex" -ValidateOnly
 codex mcp add AgentMemoryCodex --url http://127.0.0.1:3114/mcp
 codex mcp login AgentMemoryCodex
 ```
 
-Expect successful service validation before connecting MCP. `3114` is the
-default MCP port; adoption retains the original ports, so use the installed
-MCP URL when different. Review the local OAuth consent screen. The installer
-does not replace an existing MCP registration or OAuth credentials. If the
-managed hooks were newly registered, reopen Codex so it loads them.
+Inspect an existing registration before changing it. Reopen Codex when needed to load newly registered hooks. The supported managed profile uses loopback authentication; optional local Qwen provides graph extraction only. Recall or capture can succeed while a new graph sample is pending.
 
-Local Qwen is optional and is not installed by this package. A configured
-existing Windows LocalAI integration may receive conditional startup requests
-for graph backlog. Other LLM features remain disabled in this profile. See
-[Codex MCP documentation](https://developers.openai.com/codex/mcp) and the
-[full operating guide](../README.md) for provider scope, privacy and recovery.
+## Verification, support and notices
 
-## Offline use and verification limits
+A packet of files with matching checksums establishes artifact integrity. For installation, update, restart, failure recovery, native Codex and Qwen results use the actual source, payload and scope in the selected Release. A diagnostic build or a sample cannot establish full recovery or complete graph extraction. Earlier public results and their limitations remain in the [preview.19 records](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/docs/PREVIEW_19.md).
 
-`--archive "D:\Downloads\agentmemory-codex-windows-0.1.0-preview.19-win32-x64.zip"`
-uses an existing ZIP with the same version-pinned hash check. `--help` reads
-options without downloading. Release assets also include `release.json` and
-`SHA256SUMS.txt` for inspection. No mutable latest-download URL is used.
-
-The launcher/adapter use Apache-2.0; iii engine uses Elastic License 2.0.
-See [third-party notices](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/licenses/THIRD-PARTY-NOTICES.md) and
-[the engine license](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/licenses/iii-LICENSE_ELv2). Binaries remain unsigned.
-SHA-256 verifies integrity, not Authenticode signing or independent audit.
-Most downstream changes were generated with OpenAI Codex. Validation consists
-of automated checks and selected real flows on the owner's Windows host;
-see [release qualification and limits](../../../docs/PREVIEW_19.md#evidence-required-before-distribution).
+For help, report the version, failing phase and exit status with redacted diagnostics. Keep credentials, user data and conversation text local. The package includes `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES.md` and `iii-LICENSE_ELv2`. The Windows ZIP includes the runtime's additional component notices and corresponding native source material.

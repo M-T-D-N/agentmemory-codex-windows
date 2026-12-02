@@ -4,6 +4,9 @@
 /plugin/skills/**/REFERENCE.md text eol=lf
 /plugin/scripts/*.mjs text eol=lf
 /packaging/windows-codex/licenses/iii-LICENSE_ELv2 -text
+/packaging/windows-codex/licenses/iii-workers-LICENSE -text
+/packaging/windows-codex/licenses/iii-NOTICE -text
+/packaging/windows-codex/licenses/iii-PATENTS -text
 /packaging/windows-codex/patches/*.patch text eol=lf whitespace=-blank-at-eol
 /patches/*.patch text eol=lf whitespace=-space-before-tab,-blank-at-eol
 /packaging/windows-codex/patches/iii-0.22.1-Cargo.lock text eol=lf

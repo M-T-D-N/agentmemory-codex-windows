@@ -1,6 +1,14 @@
-import { describe, it, expect } from "vitest";
-import { writeFileSync, readFileSync, mkdirSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import {
+  copyFileSync,
+  writeFileSync,
+  readFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  existsSync,
+} from "node:fs";
+import { join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import {
   buildMergedHooks,
@@ -24,7 +32,7 @@ describe("buildMergedHooks", () => {
       for (const entry of entries) {
         for (const handler of entry.hooks) {
           expect(handler.command).not.toContain("${CLAUDE_PLUGIN_ROOT}");
-          expect(handler.command).toContain(`${PLUGIN_ROOT}/scripts/`);
+          expect(handler.command).toContain(`${PLUGIN_ROOT.split(sep).join("/")}/scripts/`);
         }
       }
     }
@@ -36,6 +44,29 @@ describe("buildMergedHooks", () => {
     expect(preToolUse).toBeDefined();
     expect(preToolUse!.length).toBeGreaterThan(0);
     expect(preToolUse![0].matcher).toBe("Edit|Write|Read|Glob|Grep");
+  });
+
+  it("keeps handler fields other than the command, such as statusMessage", () => {
+    const merged = buildMergedHooks(null, PLUGIN_ROOT);
+    expect(merged.hooks["SessionStart"]![0]!.hooks[0]!.statusMessage).toBe(
+      "agentmemory: loading session context",
+    );
+  });
+
+  it("keeps a pluginRoot containing $-replacement patterns literal", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "am-codex-hooks-"));
+    try {
+      const oddRoot = join(tmp, "plug$&$$in");
+      mkdirSync(join(oddRoot, "hooks"), { recursive: true });
+      copyFileSync(
+        join(PLUGIN_ROOT, "hooks", "hooks.codex.json"),
+        join(oddRoot, "hooks", "hooks.codex.json"),
+      );
+      const command = buildMergedHooks(null, oddRoot).hooks["Stop"]![0]!.hooks[0]!.command;
+      expect(command).toContain(`${oddRoot.split(sep).join("/")}/scripts/`);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("includes all six expected lifecycle events", () => {
@@ -74,7 +105,7 @@ describe("buildMergedHooks", () => {
     );
     expect(userHook, "user's SessionStart hook should survive").toBeDefined();
     const ours = sessionStart.find((e) =>
-      e.hooks.some((h) => h.command.includes(`${PLUGIN_ROOT}/scripts/session-start.mjs`)),
+      e.hooks.some((h) => h.command.includes(`${PLUGIN_ROOT.split(sep).join("/")}/scripts/session-start.mjs`)),
     );
     expect(ours, "agentmemory SessionStart hook should be appended").toBeDefined();
   });
@@ -133,5 +164,34 @@ describe("buildMergedHooks file round-trip", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("connect codex --with-hooks on an already-wired config", () => {
+  let home: string;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "am-codex-wired-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("installs the requested hooks and reports them before returning already-wired", async () => {
+    const { adapter } = await import("../src/cli/connect/codex.js");
+    expect(await adapter.install({ dryRun: false, force: false })).toMatchObject({ kind: "installed" });
+    const hooksPath = join(home, ".codex", "hooks.json");
+    expect(existsSync(hooksPath)).toBe(false);
+
+    const result = await adapter.install({ dryRun: false, force: false, withHooks: true });
+    expect(result).toMatchObject({ kind: "already-wired", hooks: "installed" });
+    const hooks = JSON.parse(readFileSync(hooksPath, "utf-8")) as HookManifest;
+    expect(Object.keys(hooks.hooks)).toContain("SessionStart");
   });
 });

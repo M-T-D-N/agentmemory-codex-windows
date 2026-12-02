@@ -2,8 +2,11 @@ import type { IIIClient } from "iii-sdk";
 import type { Memory, GovernanceFilter, AuditEntry } from "../types.js";
 import { KV } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
+import { collectAll } from "../state/kv.js";
+import { withReentrantKeyedLock } from "../state/keyed-mutex.js";
 import { recordAudit, safeAudit, queryAudit } from "./audit.js";
 import { deleteAccessLog } from "./access-tracker.js";
+import { deleteFacetsForTargets } from "./facets.js";
 import { getSearchIndex, vectorIndexRemove, flushIndexSave } from "./search.js";
 import { logger } from "../logger.js";
 import { registerObservationWriter } from "../state/observation-write.js";
@@ -14,9 +17,9 @@ const bulkKeys = new Set(["type", "dateFrom", "dateTo", "project", "qualityBelow
 
 export function registerGovernanceFunction(sdk: IIIClient, kv: StateKV): void {
   registerObservationWriter(sdk, "mem::governance-delete",
-    async (data: { memoryIds: string[]; reason?: string; project?: string }) => {
+    async (data: { memoryIds: string[]; reason?: string; project?: string }) => withReentrantKeyedLock("mem:remember", async () => {
       if (
-        !data.memoryIds ||
+        !data?.memoryIds ||
         !Array.isArray(data.memoryIds) ||
         data.memoryIds.length === 0 || data.memoryIds.some(id => typeof id !== "string" || !id.trim())
       ) {
@@ -43,6 +46,10 @@ export function registerGovernanceFunction(sdk: IIIClient, kv: StateKV): void {
             archiveStatesRemoved += await finishArchive({ kind: "memory", id });
             continue;
           }
+          if (data.project !== undefined && mem.project !== data.project) {
+            failures.push({ id, error: "memory project mismatch" });
+            continue;
+          }
           await kv.delete(KV.memories, id);
           deletedIds.push(id);
           getSearchIndex().remove(id);
@@ -58,9 +65,10 @@ export function registerGovernanceFunction(sdk: IIIClient, kv: StateKV): void {
       }
       const deleted = deletedIds.length;
 
+      await deleteFacetsForTargets(kv, [...deletedIds, ...notFound]);
       if (deleted > 0) await flushIndexSave();
 
-      if (deleted > 0) await recordAudit(
+      if (deleted > 0 || failures.length > 0) await recordAudit(
         kv,
         "delete",
         "mem::governance-delete",
@@ -78,11 +86,12 @@ export function registerGovernanceFunction(sdk: IIIClient, kv: StateKV): void {
         deleted,
       });
       return { success: failures.length === 0, deleted, notFound, failed: failures.length, failures: failures.length ? failures : undefined, total: data.memoryIds.length, ...(archiveStatesRemoved ? { archiveStatesRemoved } : {}) };
-    },
+    }),
   );
 
   registerObservationWriter(sdk, "mem::governance-bulk",
-    async (data: GovernanceFilter & { dryRun?: boolean }) => {
+    async (data: GovernanceFilter & { dryRun?: boolean }) => withReentrantKeyedLock("mem:remember", async () => {
+      if (!data || typeof data !== "object") return { success: false, error: "At least one filter is required" };
       const unknown = Object.keys(data).filter(key => !bulkKeys.has(key));
       if (unknown.length) return { success: false, error: `Unsupported bulk delete filter: ${unknown.join(", ")}` };
       const hasFilter =
@@ -98,7 +107,7 @@ export function registerGovernanceFunction(sdk: IIIClient, kv: StateKV): void {
         };
       }
 
-      const memories = await kv.list<Memory>(KV.memories);
+      const memories = await collectAll<Memory>(kv, KV.memories);
       let candidates = data.project === undefined ? memories : memories.filter(memory => memory.project === data.project);
 
       if (data.type && data.type.length > 0) {
@@ -182,9 +191,11 @@ export function registerGovernanceFunction(sdk: IIIClient, kv: StateKV): void {
         });
       }
 
+      await deleteFacetsForTargets(kv, [...successfulIds, ...notFound]);
+
       if (successfulIds.length > 0) await flushIndexSave();
 
-      if (successfulIds.length > 0) await safeAudit(
+      if (successfulIds.length > 0 || failures.length > 0) await safeAudit(
         kv,
         "delete",
         "mem::governance-bulk",
@@ -210,7 +221,7 @@ export function registerGovernanceFunction(sdk: IIIClient, kv: StateKV): void {
         failures: failures.length > 0 ? failures : undefined,
         ...(archiveStatesRemoved ? { archiveStatesRemoved } : {}),
       };
-    },
+    }),
   );
 
   sdk.registerFunction("mem::audit-query", 

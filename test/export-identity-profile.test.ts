@@ -19,7 +19,7 @@ function fixture(managed=false){
   const entries=[...(kv.store.get(scope)?.entries()??[])].slice(offset,offset+2).map(([key,value])=>({key,value:value as T}));
   const total=kv.store.get(scope)?.size??0;return {entries,total,next_offset:offset+entries.length<total?offset+entries.length:null};
  }});
- const sdk=mockSdk();registerExportImportFunction(sdk as never,kv as never);
+ const sdk=mockSdk();registerExportImportFunction(sdk as never,kv as never,{transfer:"windows-lifecycle",blockReplace:false});
  const call=(data:ExportData,strategy="merge")=>sdk.trigger("mem::import",{exportData:data,strategy});
  return {kv,sdk,call};
 }
@@ -148,4 +148,14 @@ describe("registered export preserves profiles in its selected session-project p
   const f=fixture(true);await f.kv.set(KV.sessions,"sA",session());for(const agent of ["A","B"])await f.kv.set(KV.profiles,profileCacheKey("P",agent),{...profile("P",agent),summary:"x".repeat(Math.ceil(SAFE_PAYLOAD_BYTES/2))});
   const list=vi.spyOn(f.kv,"list");expect(await f.sdk.trigger("mem::export",{})).toMatchObject({success:false,oversized:true,stoppedAt:"profiles"});expect(list.mock.calls.map(([scope])=>scope)).not.toContain(KV.graphNodes);
  });
+});
+
+
+it("refuses disabled replace without consulting graph state", async () => {
+  const kv = mockKV(), sdk = mockSdk();
+  const read = vi.spyOn(kv, "get").mockRejectedValue(new Error("store offline"));
+  registerExportImportFunction(sdk as never, kv as never, { transfer: "windows-lifecycle", blockReplace: true });
+  await expect(sdk.trigger("mem::import", { exportData: empty(), strategy: "replace" }))
+    .resolves.toMatchObject({ success: false, code: "IMPORT_REPLACE_INVENTORY_UNVERIFIED" });
+  expect(read).not.toHaveBeenCalled();
 });

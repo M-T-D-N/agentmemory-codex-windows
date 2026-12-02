@@ -84,19 +84,19 @@ if ($installManifestPresent) {
         $null -ne $installManifest.source_hashes
     )
 }
-$runLogs = @()
-if ($runtimeState -and $runtimeState.run_id) {
-    $runId = [string]$runtimeState.run_id
-    foreach ($name in @("engine-$runId.stdout.log", "engine-$runId.stderr.log", "worker-$runId.stdout.log", "worker-$runId.stderr.log")) {
-        $path = Join-Path $resolvedRoot "logs\$name"
-        $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
-        $runLogs += [ordered]@{
-            name = $name
-            present = $null -ne $item
-            bytes = if ($item) { [long]$item.Length } else { 0 }
+function Get-AgentMemoryCurrentRunLogs {
+    param([string]$Root, [string]$RunId)
+    if ([string]::IsNullOrWhiteSpace($RunId) -or $RunId.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { return }
+    foreach ($role in @('engine', 'worker', 'state', 'http')) {
+        foreach ($stream in @('stdout', 'stderr')) {
+            $name = "$role-$RunId.$stream.log"
+            $item = Get-Item -LiteralPath (Join-Path $Root "logs\$name") -ErrorAction SilentlyContinue
+            [ordered]@{ name = $name; present = $null -ne $item; bytes = if ($item) { [long]$item.Length } else { 0 } }
         }
     }
 }
+$runLogs = @()
+if ($runtimeState -and $runtimeState.run_id) { $runLogs = @(Get-AgentMemoryCurrentRunLogs $resolvedRoot $runtimeState.run_id) }
 
 [ordered]@{
     healthy = $health -and $mcpHealth -and $runtimeStateValid -and $installManifestValid

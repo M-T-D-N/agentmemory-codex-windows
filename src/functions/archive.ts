@@ -1,3 +1,4 @@
+import { assertRetainedArchiveRoster } from "./archive-keyed-read.js";
 import { createHash } from "node:crypto";
 import type { ArchiveState, ArchiveTarget, Session } from "../types.js";
 import type { StateKV } from "../state/kv.js";
@@ -6,7 +7,7 @@ import { KV } from "../state/schema.js";
 import { withObservationRecovery } from "../state/observation-write.js";
 import { recordAudit } from "./audit.js";
 
-const exact = (value: unknown): value is string => typeof value === "string" && Boolean(value) && value.trim() === value && value !== "*" && value.length <= 512 && !value.includes("\0");
+const exact = (value: unknown, maxLength = 512): value is string => typeof value === "string" && Boolean(value) && value.trim() === value && value !== "*" && value.length <= maxLength && !value.includes("\0");
 const scopes = { memory: KV.memories, semantic: KV.semantic, procedural: KV.procedural, lesson: KV.lessons,
   session: KV.sessions, graph_node: KV.graphNodes, graph_edge: KV.graphEdges };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -17,12 +18,21 @@ function canonical(value: unknown): string {
 }
 export const archiveTargetDigest = (record: unknown) => hash(canonical(JSON.parse(JSON.stringify(record))));
 
-export function archiveTargetAddress(value: unknown): { target: ArchiveTarget; scope: string; key: string } {
+export function archiveTargetAddress(value: unknown) {
+  return targetAddress(value, 512);
+}
+
+// Existing canonical record IDs may predate the archive command's input length limit.
+export function archiveReadKey(value: ArchiveTarget): string {
+  return targetAddress(value, Infinity).key;
+}
+
+function targetAddress(value: unknown, maxIdLength: number): { target: ArchiveTarget; scope: string; key: string } {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("An exact archive target is required");
   const target = value as ArchiveTarget;
-  if (!exact(target.id) || ![...Object.keys(scopes), "observation"].includes(target.kind) ||
+  if (!exact(target.id, maxIdLength) || ![...Object.keys(scopes), "observation"].includes(target.kind) ||
       Object.keys(target).some(key => !["kind", "id", "sessionId"].includes(key)) ||
-      (target.kind === "observation" ? !exact(target.sessionId) : target.sessionId !== undefined)) throw Error("Invalid archive target");
+      (target.kind === "observation" ? !exact(target.sessionId, maxIdLength) : target.sessionId !== undefined)) throw Error("Invalid archive target");
   const normalized: ArchiveTarget = { kind: target.kind, id: target.id, ...(target.kind === "observation" ? { sessionId: target.sessionId } : {}) };
   return { target: normalized, scope: target.kind === "observation" ? KV.observations(target.sessionId!) : scopes[target.kind],
     key: hash(JSON.stringify([normalized.kind, normalized.id, normalized.sessionId ?? null])) };
@@ -93,8 +103,9 @@ export async function readArchiveVisibility(kv: Pick<StateKV, "list">): Promise<
     states.set(state.id, state);
     if (state.target.kind === "observation" && (state.state === "archived" || state.importPendingDigest)) observationSessions.add(state.target.sessionId!);
   }
+  assertRetainedArchiveRoster(kv, states);
   const direct = (target: ArchiveTarget) => {
-    const state = states.get(archiveTargetAddress(target).key);
+    const state = states.get(archiveReadKey(target));
     return state?.state === "archived" || Boolean(state?.importPendingDigest);
   };
   const graphStates = [...states.values()].filter(state => state.target.kind === "graph_node" || state.target.kind === "graph_edge")
@@ -109,6 +120,7 @@ export async function readArchiveVisibility(kv: Pick<StateKV, "list">): Promise<
 export async function readArchiveCleanupProtection(kv: Pick<StateKV, "get" | "list">) {
   const targets = new Set<string>(), sessions = new Set<string>();
   const states = (await kv.list<ArchiveState>(KV.archiveStates)).map(validateArchiveState);
+  assertRetainedArchiveRoster(kv, new Map(states.map(state => [state.id, state])));
   for (let offset = 0; offset < states.length; offset += 8) {
     const batch = states.slice(offset, offset + 8);
     const originals = await Promise.all(batch.map(state => {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 import type { StateKV } from "../src/state/kv.js";
 import { KV } from "../src/state/schema.js";
@@ -6,9 +6,9 @@ import { changeArchiveState } from "../src/functions/archive.js";
 import { registerMeshFunction } from "../src/functions/mesh.js";
 import { registerClaudeBridgeFunction } from "../src/functions/claude-bridge.js";
 import { registerApiTriggers } from "../src/triggers/api.js";
-import { writeFileSync } from "node:fs";
-
-vi.mock("node:fs", async () => ({ ...(await vi.importActual("node:fs")), writeFileSync: vi.fn(), mkdirSync: vi.fn() }));
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 vi.mock("../src/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 
 const timestamp = "2026-09-13T00:00:00Z";
@@ -16,12 +16,15 @@ const memory = { id: "m", project: "p", title: "private decision", content: "hid
   isLatest: true, strength: 1, createdAt: timestamp, updatedAt: timestamp };
 const request = { headers: { authorization: "Bearer test-secret" }, query_params: {} };
 async function fixture() {
+  const directory = mkdtempSync(join(tmpdir(), "am-archive-exchange-"));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  const memoryFilePath = join(directory, "MEMORY.md");
   const backing = mockKV();
   const kv = { ...backing, assertRecoveryImportAllowed() {} } as unknown as StateKV;
   const sdk = mockSdk();
   registerMeshFunction(sdk as never, kv, "test-secret");
   registerApiTriggers(sdk as never, kv, async () => ({ context: "", blocks: 0, tokens: 0 }), "test-secret");
-  registerClaudeBridgeFunction(sdk as never, kv, { enabled: true, memoryFilePath: "memory.md", projectPath: "", lineBudget: 200 });
+  registerClaudeBridgeFunction(sdk as never, kv, { enabled: true, memoryFilePath, projectPath: "p", lineBudget: 200 });
   await kv.set(KV.memories, "m", structuredClone(memory));
   const change = async (action: "archive" | "restore" = "archive") => {
     const target = { kind: "memory" as const, id: "m" };
@@ -29,7 +32,7 @@ async function fixture() {
     return changeArchiveState(kv, { target, project: "p", action, dryRun: false,
       expectedDigest: preview.expectedDigest, expectedRevision: preview.expectedRevision, reason: "reviewed" });
   };
-  return { kv, backing, sdk, change };
+  return { kv, backing, sdk, change, memoryFilePath };
 }
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
@@ -66,13 +69,18 @@ describe("archive boundaries for legacy exchange", () => {
     await f.kv.set(KV.memories, "visible", { ...memory, id: "visible", title: "current", content: "visible decision" });
     await f.change();
     expect(await f.sdk.trigger("mem::claude-bridge-sync", {})).toMatchObject({ success: true });
-    const output = String(vi.mocked(writeFileSync).mock.calls.at(-1)?.[1]);
+    const output = readFileSync(f.memoryFilePath, "utf8");
     expect(output).toContain("visible decision");
     expect(output).not.toContain("hidden original");
     expect(await f.kv.get(KV.memories, "m")).toEqual(memory);
     await f.change("restore");
+    expect(await f.sdk.trigger("mem::claude-bridge-sync", {})).toMatchObject({
+      success: false, error: expect.stringContaining("Refusing to replace"),
+    });
+    expect(readFileSync(f.memoryFilePath, "utf8")).toBe(output);
+    unlinkSync(f.memoryFilePath);
     expect(await f.sdk.trigger("mem::claude-bridge-sync", {})).toMatchObject({ success: true });
-    expect(String(vi.mocked(writeFileSync).mock.calls.at(-1)?.[1])).toContain("hidden original");
+    expect(readFileSync(f.memoryFilePath, "utf8")).toContain("hidden original");
   });
 
   it("keeps the sync cursor unchanged when a peer rejects a push in a successful HTTP response", async () => {
@@ -89,7 +97,7 @@ describe("archive boundaries for legacy exchange", () => {
     f.kv.list = async (scope, options) => { if (scope === KV.archiveStates) throw Error("archive read failed"); return list(scope, options); };
     await expect(f.sdk.trigger("api::mesh-export", request)).rejects.toThrow("archive read failed");
     expect(await f.sdk.trigger("mem::claude-bridge-sync", {})).toMatchObject({ success: false, error: "archive read failed" });
-    expect(writeFileSync).not.toHaveBeenCalled();
+    expect(existsSync(f.memoryFilePath)).toBe(false);
   });
 
   it.each(["api::mesh-export", "mem::claude-bridge-sync"])("prevents a concurrent archive transition during %s", async functionId => {

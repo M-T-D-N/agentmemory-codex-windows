@@ -6,6 +6,7 @@ import { KV, fingerprintId } from "../state/schema.js";
 import type { Lesson } from "../types.js";
 import { SearchIndex } from "../state/search-index.js";
 import { lessonToObservation } from "../state/memory-utils.js";
+import { deleteFacetsForTargets } from "./facets.js";
 import { recordAudit, safeAudit } from "./audit.js";
 import { readArchiveVisibility, readArchiveCleanupProtection, assertArchiveTargetOwnership, archiveTargetAddress, validateArchiveState } from "./archive.js";
 import { registerObservationWriter } from "../state/observation-write.js";
@@ -48,7 +49,7 @@ async function ensureLessonIndex(kv: StateKV): Promise<SearchIndex> {
       if (generation !== lessonIndexGeneration) return;
       for (const l of all) {
         if (!l.deleted) {
-          idx.add(lessonToObservation(l));
+          idx.add(lessonToObservation(l), "lesson");
           lessonRecords.set(l.id, l);
         }
       }
@@ -205,7 +206,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
         lessonRecords.set(existing.id, existing);
         if (indexedTextChanged && lessonIndex) {
           lessonIndex.remove(existing.id);
-          lessonIndex.add(lessonToObservation(existing));
+          lessonIndex.add(lessonToObservation(existing), "lesson");
         }
         noteLessonMutation();
 
@@ -249,7 +250,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
 
       await kv.set(KV.lessons, lesson.id, lesson);
       lessonRecords.set(lesson.id, lesson);
-      if (lessonIndex) lessonIndex.add(lessonToObservation(lesson));
+      if (lessonIndex) lessonIndex.add(lessonToObservation(lesson), "lesson");
       noteLessonMutation();
 
       try {
@@ -277,20 +278,21 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
 
       const idx = await ensureLessonIndex(kv);
       const archived = await readArchiveVisibility(kv);
-      const hits = idx.search(data.query, Number.MAX_SAFE_INTEGER).filter(hit => {
-        const lesson = lessonRecords.get(hit.obsId);
-        return lesson && !lesson.deleted && lesson.confidence >= minConfidence &&
-          !archived({ kind: "lesson", id: lesson.id }) && (!data.project || data.project === "*" || lesson.project === data.project);
+      const filtering = !!data.project || minConfidence > 0.1;
+      const fetchLimit = filtering
+        ? Math.max(limit * 10, 100)
+        : Math.max(limit * 5, 50);
+      const hits = idx.search(data.query, fetchLimit, "all", (id) => {
+        const lesson = lessonRecords.get(id);
+        if (!lesson || lesson.deleted || lesson.confidence < minConfidence || archived({ kind: "lesson", id })) return false;
+        return !data.project || data.project === "*" || lesson.project === data.project;
       });
       const maxHit = hits.length > 0 ? hits[0].score : 0;
 
       const scored: Array<{ lesson: Lesson; score: number }> = [];
       for (let i = 0; i < hits.length; i++) {
         const l = lessonRecords.get(hits[i].obsId);
-        if (!l || l.deleted || l.confidence < minConfidence) continue;
-        if (data.project && data.project !== "*" && l.project !== data.project) {
-          continue;
-        }
+        if (!l) continue;
 
         const relevance = maxHit > 0 ? hits[i].score / maxHit : 0;
         const daysSinceReinforced = l.lastReinforcedAt
@@ -403,6 +405,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
       if (lessonIndex) lessonIndex.remove(lesson.id);
       noteLessonMutation();
       const archiveStatesRemoved = await finishArchive();
+      await deleteFacetsForTargets(kv, [lesson.id]);
 
       try {
         await recordAudit(kv, "lesson_delete", "mem::lesson-delete", [
@@ -481,6 +484,8 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
         });
       }
 
+      const softDeletedIds = dirty.filter(lesson => lesson.deleted).map(lesson => lesson.id);
+      if (softDeletedIds.length) await deleteFacetsForTargets(kv, softDeletedIds);
       await Promise.all(
         auditEvents.map((event) =>
           safeAudit(kv, "lesson_strengthen", "mem::lesson-decay-sweep", [event.id], {

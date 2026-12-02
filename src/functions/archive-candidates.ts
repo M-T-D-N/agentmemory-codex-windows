@@ -1,5 +1,5 @@
 import type { ArchiveTarget, Memory, SemanticMemory, Session } from "../types.js";
-import type { StateKV } from "../state/kv.js";
+import { collectAll, type StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { readArchiveVisibility } from "./archive.js";
 import { emptyAccessLog, normalizeAccessLog } from "./access-tracker.js";
@@ -17,7 +17,7 @@ export interface ArchiveCandidateQuery {
 export async function listArchiveCandidates(kv: StateKV, query: ArchiveCandidateQuery) {
   const now = Date.now();
   const [memories, semantic, rawLogs, hidden] = await Promise.all([
-    kv.list<Memory>(KV.memories), query.policy === "ttl" ? [] : kv.list<SemanticMemory>(KV.semantic),
+    collectAll<Memory>(kv, KV.memories), query.policy === "ttl" ? [] : collectAll<SemanticMemory>(kv, KV.semantic),
     query.policy === "ttl" ? [] : kv.list<unknown>(KV.accessLog), readArchiveVisibility(kv),
   ]);
   const logs = new Map(rawLogs.map(normalizeAccessLog).map(log => [log.memoryId, log]));

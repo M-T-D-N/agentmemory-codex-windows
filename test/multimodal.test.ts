@@ -56,11 +56,13 @@ const originalUserProfile = process.env["USERPROFILE"];
 const testHome = mkdtempSync(join(tmpdir(), "agentmemory-multimodal-"));
 
 beforeAll(() => {
+  vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "true");
   process.env["HOME"] = testHome;
   process.env["USERPROFILE"] = testHome;
 });
 
 afterAll(() => {
+  vi.unstubAllEnvs();
   if (originalHome === undefined) delete process.env["HOME"];
   else process.env["HOME"] = originalHome;
   if (originalUserProfile === undefined) delete process.env["USERPROFILE"];
@@ -68,14 +70,14 @@ afterAll(() => {
   rmSync(testHome, { recursive: true, force: true });
 });
 
-const VALID_COMPRESS_XML = `<type>image</type>
+const VALID_COMPRESS_XML = `<observation><type>image</type>
 <title>Screenshot of Red Dot</title>
 <subtitle>Test image observation</subtitle>
 <facts><fact>Image shows a single red pixel on white background</fact></facts>
 <narrative>A vision model described a screenshot showing a red dot on a white background</narrative>
 <concepts><concept>testing</concept><concept>screenshot</concept></concepts>
 <files></files>
-<importance>5</importance>`;
+<importance>5</importance></observation>`;
 
 describe("End-to-End Multimodal Flow", () => {
   let savedImagePath: string | undefined;
@@ -165,7 +167,6 @@ describe("End-to-End Multimodal Flow", () => {
     const result = await compressCallback({
       observationId: raw.id,
       sessionId: raw.sessionId,
-      raw,
     });
 
     expect(result.success).toBe(true);
@@ -398,5 +399,50 @@ describe("Image Store", () => {
     const result = await saveImageToDisk("");
     expect(result.filePath).toBe("");
     expect(result.bytesWritten).toBe(0);
+  });
+});
+
+describe("mem::compress image descriptions", () => {
+  const leakyUrl = `postgres://${["deploy", "hunter2pass"].join(":")}@db.internal:5432/app`;
+
+  async function compressImage(provider: MemoryProvider): Promise<CompressedObservation> {
+    const { registerCompressFunction } = await import("../src/functions/compress.js");
+    let handler: any = null;
+    const sdk = { ...mockSdk, registerFunction: vi.fn((id, cb) => { if (id === "mem::compress") handler = cb; }) };
+    const store = mockKV() as any;
+    registerCompressFunction(sdk, store, provider);
+    const raw = {
+      id: "obs_img_scrub",
+      sessionId: "ses_img_scrub",
+      timestamp: new Date().toISOString(),
+      hookType: "post_tool_use",
+      toolName: "screenshot",
+      modality: "image",
+      imageData: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    } as unknown as RawObservation;
+    await store.set(`mem:obs:${raw.sessionId}`, raw.id, raw);
+    const result = await handler({ observationId: raw.id, sessionId: raw.sessionId, raw });
+    expect(result.success).toBe(true);
+    return (await store.get("mem:obs:ses_img_scrub", "obs_img_scrub")) as CompressedObservation;
+  }
+
+  it("scrubs credentials from the vision description before storing it", async () => {
+    const stored = await compressImage({
+      name: "mock-vision",
+      compress: async () => VALID_COMPRESS_XML,
+      summarize: async () => "",
+      describeImage: async () => `terminal shows ${leakyUrl}`,
+    });
+    expect(stored.imageDescription).toBe("terminal shows postgres://[REDACTED_SECRET]@db.internal:5432/app");
+    expect(JSON.stringify(stored)).not.toContain("hunter2pass");
+  });
+
+  it("omits imageDescription when no description was produced", async () => {
+    const stored = await compressImage({
+      name: "mock-text",
+      compress: async () => VALID_COMPRESS_XML,
+      summarize: async () => "",
+    });
+    expect(stored).not.toHaveProperty("imageDescription");
   });
 });

@@ -6,18 +6,38 @@ import { join, resolve, sep } from "node:path";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 import { discoverCodexSession } from "../src/functions/codex-source-discovery.js";
 import { captureCodexSourceWindow } from "../src/functions/codex-source-capture.js";
-import { registerCodexSourceBacklog } from "../src/functions/codex-source-backlog.js";
+import { codexDiscoveryFailureReason, registerCodexSourceBacklog } from "../src/functions/codex-source-backlog.js";
 import { canonicalCodexCwd } from "../src/functions/codex-source-identity.js";
 import { readCodexThreadIndex, type CodexThreadCandidate } from "../src/functions/codex-source-index.js";
 import { changeArchiveState, readArchiveVisibility } from "../src/functions/archive.js";
 import { readCodexSourceStatus } from "../src/functions/codex-source-status.js";
+import { CodexCursorValidationError } from "../src/replay/codex-window.js";
+import { CodexMetadataOnlyError } from "../src/functions/codex-source-metadata.js";
 import { KV } from "../src/state/schema.js";
 import type { Session } from "../src/types.js";
 
-vi.mock("../src/functions/codex-source-index.js", () => ({ readCodexThreadIndex: vi.fn() }));
+vi.mock("../src/functions/codex-source-index.js", () => {
+  const readCodexThreadIndex = vi.fn();
+  return { readCodexThreadIndex, async *iterateCodexThreadIndex(...args: unknown[]) {
+    const page = await readCodexThreadIndex(...args);
+    for (let index = 0; index < page.entries.length; index++) yield {
+      entry: page.entries[index], hasMore: index + 1 < page.entries.length || Boolean(page.nextAfterId),
+    };
+  } };
+});
+
+function discoveryKV() {
+  let uncertain = false;
+  return Object.assign(mockKV(), {
+    initializeObservationRecovery: vi.fn(async () => {}),
+    requiresWriteRecovery: () => uncertain,
+    markWriteRecoveryRequired: () => { uncertain = true; },
+    flush: vi.fn(async () => {}),
+  });
+}
 
 describe("source discovery without a prior Codex hook", () => {
-  let parent: string, root: string, cwd: string, candidate: CodexThreadCandidate, kv: ReturnType<typeof mockKV>;
+  let parent: string, root: string, cwd: string, candidate: CodexThreadCandidate, kv: ReturnType<typeof discoveryKV>;
   const stamp = "2026-09-13T00:00:00.000Z";
   const projectForCwd = vi.fn(() => "registered-project");
   const managed = () => ({ sourceRoot: root, agentId: "codex-main", projectForCwd });
@@ -35,7 +55,7 @@ describe("source discovery without a prior Codex hook", () => {
     await mkdir(cwd); await mkdir(join(root, "sessions"));
     candidate = { status: "candidate", sessionId: "new-task", sourcePath: "sessions/rollout-new.jsonl", cwd: canonicalCodexCwd(cwd),
       source: "vscode", threadSource: "user", createdAt: "2026-09-13T00:00:01.000Z", updatedAt: "2026-09-13T00:00:02.000Z", archived: false };
-    kv = mockKV(); projectForCwd.mockClear();
+    kv = discoveryKV(); projectForCwd.mockClear();
     await writeSource([header(), { type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } }, user, assistant]);
   });
   afterEach(async () => {
@@ -340,6 +360,107 @@ describe("source discovery without a prior Codex hook", () => {
     expect(await kv.list(KV.observations(candidate.sessionId))).toEqual(rows);
     expect(await kv.get(KV.sessions, candidate.sessionId)).toMatchObject({ project: scope.project, cwd,
       codexNativeCapture: { source: { cwd: originalCwd, relativePath: sourcePath }, captureCwd: candidate.cwd } });
+  });
+  it("keeps a same-zstd relocation without archived index authorization closed", async () => {
+    const original = await readFile(join(root, candidate.sourcePath));
+    await rm(join(root, candidate.sourcePath));
+    const packed = zstdCompressSync(original);
+    await writeFile(join(root, candidate.sourcePath + ".zst"), packed);
+    const scope = { sessionId: candidate.sessionId, project: "registered-project" };
+    await discoverCodexSession(kv as never, candidate, managed());
+    await captureCodexSourceWindow(kv as never, scope, managed());
+    const cursor = structuredClone((await kv.get<Session>(KV.sessions, candidate.sessionId))!.codexNativeCapture!.cursor);
+    expect(cursor!.fileIdentity.startsWith("zstd:")).toBe(true);
+    await mkdir(join(root, "archived_sessions"));
+    const moved = { ...candidate, sourcePath: "archived_sessions/rollout-same-zstd.jsonl", archived: false };
+    await rename(join(root, candidate.sourcePath + ".zst"), join(root, moved.sourcePath + ".zst"));
+    expect(await readFile(join(root, moved.sourcePath + ".zst"))).toEqual(packed);
+    await expect(captureCodexSourceWindow(kv as never, scope, managed())).rejects.toMatchObject({ code: "ENOENT" });
+    const before = structuredClone(kv.store);
+    const observations = structuredClone(await kv.list(KV.observations(candidate.sessionId), { includeDeleted: true }));
+    let rejected: unknown;
+    try { await discoverCodexSession(kv as never, moved, managed()); } catch (error) { rejected = error; }
+    expect(rejected).toBeInstanceOf(CodexCursorValidationError);
+    expect((rejected as CodexCursorValidationError).diagnostic.reason).toBe("file_identity");
+    expect(kv.store).toEqual(before);
+    expect((await kv.get<Session>(KV.sessions, candidate.sessionId))!.codexNativeCapture!.cursor).toEqual(cursor);
+    expect(await kv.list(KV.observations(candidate.sessionId), { includeDeleted: true })).toEqual(observations);
+    expect(codexDiscoveryFailureReason(rejected)).toBe("native_source_cursor_invalid_file_identity");
+  });
+  async function movedCompressedSource() {
+    const original = await readFile(join(root, candidate.sourcePath));
+    await writeFile(join(root, candidate.sourcePath + ".zst"), zstdCompressSync(original));
+    await rm(join(root, candidate.sourcePath));
+    const scope = { sessionId: candidate.sessionId, project: "registered-project" };
+    await discoverCodexSession(kv as never, candidate, managed());
+    await captureCodexSourceWindow(kv as never, scope, managed());
+    const captured = (await kv.get<Session>(KV.sessions, scope.sessionId))!;
+    await kv.set(KV.sessions, scope.sessionId, { ...captured, status: "completed", endedAt: stamp,
+      lastActivityAt: stamp, summary: "synthetic preserved summary", semanticGraphStatus: "complete" });
+    await kv.set(KV.graphNodes, "synthetic-preserved-node", { id: "synthetic-preserved-node", project: scope.project });
+    await mkdir(join(root, "archived_sessions"));
+    const moved = { ...candidate, sourcePath: "archived_sessions/rollout-same-zstd.jsonl", archived: true };
+    await rename(join(root, candidate.sourcePath + ".zst"), join(root, moved.sourcePath + ".zst"));
+    const page = () => ({ version: 5 as const, checkedAt: stamp, nextAfterId: null, entries: [moved] });
+    vi.mocked(readCodexThreadIndex).mockImplementation(async () => page());
+    return { scope, moved, page, original };
+  }
+  it("rebinds a complete unchanged compressed archive while preserving observations, activity and graph state", async () => {
+    const { scope, moved } = await movedCompressedSource();
+    const before = structuredClone(kv.store), original = structuredClone((await kv.get<Session>(KV.sessions, scope.sessionId))!);
+    expect(await discoverCodexSession(kv as never, moved, managed())).toEqual({ status: "relocated", project: scope.project });
+    const after = structuredClone((await kv.get<Session>(KV.sessions, scope.sessionId))!);
+    expect(after.codexNativeCapture!.source).toEqual({ ...original.codexNativeCapture!.source, relativePath: moved.sourcePath });
+    expect(after.codexNativeCapture!.cursor).toEqual({ ...original.codexNativeCapture!.cursor,
+      fileIdentity: after.codexNativeCapture!.cursor!.fileIdentity });
+    expect(after.codexNativeCapture!.cursor!.fileIdentity).not.toBe(original.codexNativeCapture!.cursor!.fileIdentity);
+    after.updatedAt = original.updatedAt; after.codexNativeCapture = original.codexNativeCapture;
+    expect(after).toEqual(original);
+    for (const [group, rows] of before) if (group !== KV.sessions && !group.startsWith("mem:audit")) expect(kv.store.get(group)).toEqual(rows);
+    expect(await captureCodexSourceWindow(kv as never, scope, managed())).toMatchObject({ inserted: 0, status: "caught_up" });
+    expect(await kv.list(KV.observations(scope.sessionId))).toEqual([...before.get(KV.observations(scope.sessionId))!.values()]);
+  });
+  it.each(["content", "session", "owner", "cursor", "index-race"] as const)(
+    "preserves canonical state when compressed relocation has %s disagreement", async fault => {
+      const { scope, moved, page, original } = await movedCompressedSource();
+      if (fault === "content") await writeFile(join(root, moved.sourcePath + ".zst"), zstdCompressSync(
+        original.toString().replace("Implement the agreed parser change", "Replace the agreed parser change")));
+      if (fault === "session") await writeFile(join(root, moved.sourcePath + ".zst"), zstdCompressSync(
+        original.toString().replace('"id":"new-task"', '"id":"another-task"')));
+      if (fault === "owner") (await kv.get<Session>(KV.sessions, scope.sessionId))!.agentId = "another-owner";
+      if (fault === "cursor") (await kv.get<Session>(KV.sessions, scope.sessionId))!.codexNativeCapture!.cursor!.anchor = "0".repeat(64);
+      if (fault === "index-race") {
+        let reads = 0;
+        vi.mocked(readCodexThreadIndex).mockImplementation(async () => ({ ...page(),
+          entries: [{ ...moved, updatedAt: ++reads > 2 ? "2026-09-14T00:00:00.000Z" : moved.updatedAt }] }));
+      }
+      const before = structuredClone(kv.store);
+      if (fault === "owner") expect(await discoverCodexSession(kv as never, moved, managed())).toEqual({ status: "reconcile_required" });
+      else await expect(discoverCodexSession(kv as never, moved, managed())).rejects.toBeInstanceOf(CodexMetadataOnlyError);
+      expect(kv.store).toEqual(before);
+    });
+  it.each([0, 1, 2, 3, 4])("rejects archive status lost after %i index reads without canonical or audit writes", async changedAfterReads => {
+    const { moved, page } = await movedCompressedSource();
+    let reads = 0;
+    vi.mocked(readCodexThreadIndex).mockImplementation(async () => ({ ...page(),
+      entries: [{ ...moved, archived: ++reads <= changedAfterReads }] }));
+    const before = structuredClone(kv.store), writes = vi.spyOn(kv, "set");
+    await expect(discoverCodexSession(kv as never, moved, managed())).rejects.toMatchObject({ code: "metadata_only_rejected" });
+    expect(kv.store).toEqual(before);
+    expect(writes).not.toHaveBeenCalled();
+  });
+  it("holds repeated automatic relocation after an uncertain session write", async () => {
+    const { moved } = await movedCompressedSource();
+    let attempts = 0;
+    vi.spyOn(kv, "set").mockImplementation(async () => {
+      attempts++; kv.markWriteRecoveryRequired(); throw Error("synthetic uncertain backend write");
+    });
+    let failure: unknown;
+    try { await discoverCodexSession(kv as never, moved, managed()); } catch (error) { failure = error; }
+    expect(failure).toMatchObject({ code: "metadata_only_unknown" });
+    expect(codexDiscoveryFailureReason(failure)).toBe("native_source_metadata_outcome_unknown");
+    await expect(discoverCodexSession(kv as never, moved, managed())).rejects.toMatchObject({ code: "metadata_only_rejected" });
+    expect(attempts).toBe(1);
   });
   it.each([false, true])("recovers a relocated source with simultaneous compression transition (compressed=%s)", async compressed => {
     const original = await readFile(join(root, candidate.sourcePath));

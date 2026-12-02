@@ -1,22 +1,26 @@
 #!/usr/bin/env node
+import { hookAuthHeaders, reportBlockedTransport, resolveHookEndpoint } from "./_endpoint.js";
 import { resolveProject, hookCwd } from "./_project.js";
-import { REST_URL, authHeaders, isSdkChildContext } from "./_runtime.js";
 
-// Session-start hook.
-//
-// Always registers the session for observation tracking (so memories
-// captured on PostToolUse get attached to the right session). Only writes
-// project context to stdout — which Claude Code prepends to the very first
-// turn — when AGENTMEMORY_INJECT_CONTEXT=true. Default off as of 0.8.10
-// (#143); see pre-tool-use.ts for the full explanation.
+// Inlined from ./sdk-guard so each hook bundles to a single self-contained
+// .mjs (matches the pattern used by every other hook entry in tsdown.config).
+function isSdkChildContext(payload: unknown): boolean {
+  if (process.env["AGENTMEMORY_SDK_CHILD"] === "1") return true;
+  if (!payload || typeof payload !== "object") return false;
+  return (payload as { entrypoint?: unknown }).entrypoint === "sdk-ts";
+}
+
 const INJECT_CONTEXT = process.env["AGENTMEMORY_INJECT_CONTEXT"] === "true";
 
-// When the server is unreachable a 5s timeout multiplies hard under
-// concurrent fan-out (Slack bots, multi-agent harnesses) and becomes a
-// positive feedback loop that OOM-kills iii-engine (#221). Cap tight on
-// both paths and skip the await entirely when the response is unused.
+const ENDPOINT = resolveHookEndpoint();
+const REST_URL = ENDPOINT.url;
+
 const INJECT_TIMEOUT_MS = 1500;
 const REGISTER_TIMEOUT_MS = 800;
+
+function authHeaders(): Record<string, string> {
+  return hookAuthHeaders(ENDPOINT);
+}
 
 function isPlainTextHost(): boolean {
   return Boolean(
@@ -67,6 +71,7 @@ async function main() {
 
   if (!data || typeof data !== "object") return;
   if (isSdkChildContext(data)) return;
+  if (reportBlockedTransport(ENDPOINT)) return;
 
   const sessionId =
     ((data.session_id || data.sessionId || data.conversation_id) as string) ||
@@ -77,6 +82,7 @@ async function main() {
   const url = `${REST_URL}/agentmemory/session/start`;
   const init: RequestInit = {
     method: "POST",
+    redirect: "error",
     headers: authHeaders(),
     body: JSON.stringify({ sessionId, project, cwd }),
   };

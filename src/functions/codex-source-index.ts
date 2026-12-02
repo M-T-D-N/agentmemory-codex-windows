@@ -3,7 +3,13 @@ import { throwIfNativeSourceStopping } from "../shutdown.js";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { canonicalCodexCwd, codexSourceRelativePath, parseCodexSourceIdentity, rejectLinkedComponents, withReadOnlyCodexPhysicalSource } from "./codex-source-identity.js";
+import { createHash } from "node:crypto";
+import type { Session } from "../types.js";
+import type { StateKV } from "../state/kv.js";
+import { KV } from "../state/schema.js";
+import { metadataAuditDigest } from "./metadata-audit-digest.js";
+import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
+import { canonicalCodexCwd, codexSourceRelativePath, parseCodexSourceIdentity, rejectLinkedComponents, validateCodexContinuation, withReadOnlyCodexPhysicalSource } from "./codex-source-identity.js";
 
 export interface CodexThreadCandidate {
   status: "candidate";
@@ -82,8 +88,9 @@ async function classifyIndexedThread(row: Record<string, unknown>, root: string,
   } catch (error) { throwIfNativeSourceStopping(signal); return classified; }
 }
 
-/** A bounded view of Codex's source index; candidates are not ownership or capture authorization. */
-export async function readCodexThreadIndex(sourceRoot: string, input: { afterId?: string; sessionId?: string; limit?: number; signal?: AbortSignal } = {}) {
+type CodexThreadIndexInput = { afterId?: string; sessionId?: string; limit?: number; signal?: AbortSignal; metadataOnly?: boolean };
+
+async function readCodexThreadIndexRows(sourceRoot: string, input: CodexThreadIndexInput) {
   throwIfNativeSourceStopping(input.signal);
   if (!sourceRoot || !isAbsolute(sourceRoot)) throw Error("Codex source root is not configured");
   const limit = input.limit ?? 200;
@@ -127,19 +134,129 @@ export async function readCodexThreadIndex(sourceRoot: string, input: { afterId?
     const columns = db.prepare("PRAGMA table_info(threads)").all();
     if (!columns.some(column => column.name === "id" && column.type === "TEXT" && column.pk === 1) ||
         columns.some(column => column.name !== "id" && column.pk !== 0)) throw Error("Unsupported Codex thread index identity schema");
-    const hasEvidenceColumns = ["has_user_event", "tokens_used", "first_user_message"].every(name => columns.some(column => column.name === name));
+    const hasEvidenceColumns = !input.metadataOnly && ["has_user_event", "tokens_used", "first_user_message"].every(name => columns.some(column => column.name === name));
     const evidence = hasEvidenceColumns ? ", CASE WHEN has_user_event = 0 AND tokens_used = 0 AND first_user_message = '' THEN 0 WHEN has_user_event = 1 OR tokens_used > 0 OR length(first_user_message) > 0 THEN 1 ELSE NULL END AS has_conversation_evidence" : "";
     rows = db.prepare(`SELECT id, rollout_path, cwd, source, thread_source, created_at_ms, updated_at_ms, archived${evidence}
       FROM threads WHERE (? IS NULL OR id = ?) AND (? IS NULL OR id > ?) ORDER BY id LIMIT ?`)
       .all(input.sessionId ?? null, input.sessionId ?? null, input.afterId ?? null, input.afterId ?? null, limit + 1);
   } finally { db.close(); }
   await verifyPath();
-  const hasMore = rows.length > limit;
-  const entries: CodexThreadIndexEntry[] = [];
-  for (const row of rows.slice(0, limit)) {
+  return { root, rows, limit };
+}
+
+export async function* iterateCodexThreadIndex(sourceRoot: string, input: CodexThreadIndexInput = {}) {
+  const { root, rows, limit } = await readCodexThreadIndexRows(sourceRoot, input);
+  for (let index = 0; index < Math.min(rows.length, limit); index++) {
     throwIfNativeSourceStopping(input.signal);
-    entries.push(await classifyIndexedThread(row, root, input.signal));
+    const row = rows[index]!;
+    const entry = input.metadataOnly ? classifyThread(row, root) : await classifyIndexedThread(row, root, input.signal);
+    yield { entry, hasMore: index + 1 < rows.length };
+  }
+}
+
+/** A bounded view of Codex's source index; candidates are not ownership or capture authorization. */
+export async function readCodexThreadIndex(sourceRoot: string, input: CodexThreadIndexInput = {}) {
+  const entries: CodexThreadIndexEntry[] = [];
+  let hasMore = false;
+  for await (const next of iterateCodexThreadIndex(sourceRoot, input)) {
+    entries.push(next.entry); hasMore = next.hasMore;
   }
   return { version: 5 as const, checkedAt: new Date().toISOString(), entries,
     nextAfterId: hasMore ? entries.at(-1)!.sessionId : null };
+}
+
+/** Exact, scoped metadata lookup. It never opens a rollout or authorizes capture/repair. */
+export async function lookupCodexSourceIndex(kv: StateKV, input: { project?: unknown; sessionId?: unknown },
+  managed: { sourceRoot: string; agentId: string }, signal?: AbortSignal, readIndex: typeof readCodexThreadIndex = readCodexThreadIndex) {
+  if (!identifier(input.project) || !identifier(input.sessionId) || !identifier(managed.agentId)) {
+    throw Error("Exact project, session and managed agent are required");
+  }
+  const { project, sessionId } = input;
+  const scope = (session: Session | null) => {
+    if (!session || session.id !== sessionId || session.project !== project || session.agentId !== managed.agentId ||
+        typeof session.cwd !== "string" || isExcludedCodexAmbientSession(session)) throw Error("Source index scope denied");
+    const state = session.codexNativeCapture, source = state?.source;
+    return structuredClone({ cwd: canonicalCodexCwd(session.cwd),
+      source: source && { sessionId: source.sessionId, relativePath: source.relativePath, continuation: source.continuation },
+      cursor: state?.cursor && { version: state.cursor.version, fileIdentity: state.cursor.fileIdentity },
+      cursorReason: state?.cursorDiagnostic?.reason,
+      ...(state?.metadataIntent !== undefined ? { pendingMetadataVersion: metadataAuditDigest(state.metadataIntent) } : {}) });
+  };
+  const before = scope(await kv.get<Session>(KV.sessions, sessionId));
+  const page = await readIndex(managed.sourceRoot, { sessionId, limit: 1, metadataOnly: true, signal });
+  const indexed = structuredClone({ version: page.version, entries: page.entries, nextAfterId: page.nextAfterId });
+  const entry = page.entries[0];
+  const base = { readOnly: true as const, sessionId, project, checkedAt: page.checkedAt,
+    evidence: "index_and_file_metadata_only" as const, contentIdentityVerified: false as const };
+  const unchanged = async () => {
+    throwIfNativeSourceStopping(signal);
+    const after = await readIndex(managed.sourceRoot, { sessionId, limit: 1, metadataOnly: true, signal });
+    if (!isDeepStrictEqual(indexed, { version: after.version, entries: after.entries, nextAfterId: after.nextAfterId })) throw Error("Source index binding changed");
+    if (!isDeepStrictEqual(before, scope(await kv.get<Session>(KV.sessions, sessionId)))) throw Error("Source index scope changed");
+  };
+  const captureMetadata = (files?: { jsonl: boolean; zstd: boolean }, recordedPath?: string, indexedPath?: string) => {
+    let hasContinuation: boolean | null = null;
+    let storedCursorRepresentation: "zstd" | "plain_file" | "continuation" | "unknown" = "unknown";
+    if (before.source?.sessionId === sessionId) {
+      if (before.source.continuation === undefined) hasContinuation = false;
+      else {
+        try { validateCodexContinuation(before.source.continuation); hasContinuation = true; }
+        catch { /* Malformed saved metadata stays unknown. */ }
+      }
+      const cursor = before.cursor, identity = cursor?.fileIdentity;
+      if (cursor && [1, 2].includes(cursor.version) && typeof identity === "string") {
+        if (hasContinuation === true && /^[a-f0-9]{64}$/.test(identity)) storedCursorRepresentation = "continuation";
+        else if (hasContinuation === false) {
+          const plain = /^((?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?):((?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?)$/.exec(identity);
+          const zstd = /^zstd:\["(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))+",((?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?),((?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?),((?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?),(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?)\]$/.exec(identity);
+          const canonicalInteger = (token: string, serialize: (value: number) => string | undefined) => {
+            const value = Number(token);
+            return Number.isFinite(value) && Number.isInteger(value) && value >= 0 && serialize(value) === token;
+          };
+          const mtime = zstd ? Number(zstd[4]) : Number.NaN;
+          if (plain && plain.slice(1).every(value => canonicalInteger(value, String))) storedCursorRepresentation = "plain_file";
+          else if (zstd && zstd.slice(1, 4).every(value => canonicalInteger(value, JSON.stringify)) &&
+              Number.isFinite(mtime) && JSON.stringify(mtime) === zstd[4]) storedCursorRepresentation = "zstd";
+        }
+      }
+    }
+    const savedCursorReason = ["version", "hold_mode", "file_identity", "source_identity", "byte_offset", "ordinal", "anchor", "parser"].includes(before.cursorReason ?? "")
+      ? before.cursorReason : null;
+    return { ...(before.pendingMetadataVersion ? { pendingMetadataVersion: before.pendingMetadataVersion } : {}),
+      recordedPathMatchesIndexed: recordedPath !== undefined && indexedPath !== undefined ? recordedPath === indexedPath : null,
+      storedCursorRepresentation, indexedTransport: !files ? "unknown" : files.jsonl ? files.zstd ? "both" : "plain" : files.zstd ? "zstd" : "none",
+      hasContinuation, savedCursorReason };
+  };
+  if (!entry || entry.status !== "candidate") {
+    await unchanged();
+    return { ...base, status: entry?.status ?? "not_indexed", ...(entry && { reason: entry.reason }), captureMetadata: captureMetadata() };
+  }
+  if (entry.sessionId !== sessionId || entry.cwd !== before.cwd) throw Error("Source index scope denied");
+  const present = async (suffix: string) => {
+    throwIfNativeSourceStopping(signal);
+    const path = join(managed.sourceRoot, entry.sourcePath + suffix);
+    try {
+      await rejectLinkedComponents(path);
+      const stat = await lstat(path);
+      if (!stat.isFile() || stat.isSymbolicLink() || canonicalCodexCwd(await realpath(path)) !== canonicalCodexCwd(path)) {
+        throw Error("Unsafe indexed source path");
+      }
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+  };
+  const files = { jsonl: await present(""), zstd: await present(".zst") };
+  let recordedPath: string | undefined;
+  if (before.source?.sessionId === sessionId) {
+    try { recordedPath = codexSourceRelativePath(managed.sourceRoot, join(managed.sourceRoot, before.source.relativePath)); }
+    catch { /* Invalid previous provenance cannot support a path comparison. */ }
+  }
+  await unchanged();
+  return { ...base, status: "indexed", indexedArchived: entry.archived,
+    location: entry.sourcePath.startsWith("archived_sessions/") ? "archived_sessions" : "sessions",
+    logicalPathSha256: createHash("sha256").update(entry.sourcePath).digest("hex"),
+    differsFromRecordedPath: recordedPath === undefined ? null : recordedPath !== entry.sourcePath,
+    files, captureMetadata: captureMetadata(files, recordedPath, entry.sourcePath) };
 }

@@ -41,6 +41,8 @@ function mockKV() {
       const entries = store.get(scope);
       return entries ? (Array.from(entries.values()) as T[]) : [];
     },
+    listGroups: async (): Promise<string[]> =>
+      [...store].filter(([, entries]) => entries.size > 0).map(([scope]) => scope).sort(),
   };
 }
 
@@ -1377,5 +1379,46 @@ describe("IndexPersistence", () => {
     );
 
     await expect(persistence.load()).resolves.toBeDefined();
+  });
+});
+
+describe("managed Windows index checkpoint", () => {
+  it("requires an unsaved keyword revision to be flushed before the writer can close", async () => {
+    const kv = mockKV();
+    const keywords = makeBm25("first", "first keyword generation");
+    const persistence = new IndexPersistence(kv as never, keywords, null, { managedClose: true });
+    await persistence.save({ requireSuccess: true });
+    keywords.add(makeObs({ id: "second", title: "unflushed keyword generation" }));
+    expect(await persistence.checkpointForManagedClose(performance.now() + 5000)).toMatchObject({ kind: "unknown" });
+  });
+
+  it("checkpoints a retained embedding buffer and verifies its bytes on a cold read", async () => {
+    const kv = mockKV();
+    const vectors = new VectorIndex();
+    const persistence = new IndexPersistence(kv as never, vectors, { managedClose: true });
+    const values = new Float32Array([1, 2, 3]);
+    vectors.add("retained", "session", values);
+    await persistence.save({ requireSuccess: true });
+    values[0] = 7;
+    expect(await persistence.checkpointForManagedClose(performance.now() + 5000)).toEqual({ kind: "index_kv_acks_complete" });
+    const boot = new IndexPersistence(kv as never, new VectorIndex());
+    try { expect([...(await boot.load()).vector!.get("retained")!.embedding]).toEqual([7, 2, 3]); }
+    finally { boot.stop(); }
+  });
+
+  it("holds acknowledgement when an embedding changes in place during the last write", async () => {
+    const kv = mockKV();
+    const vectors = new VectorIndex();
+    const values = new Float32Array([1, 2, 3]);
+    const persistence = new IndexPersistence(kv as never, vectors, { managedClose: true });
+    vectors.add("retained", "session", values);
+    await persistence.flushPendingLog();
+    const set = kv.set;
+    kv.set = async (scope, key, row) => {
+      const result = await set(scope, key, row);
+      if (key === "vectors:meta") values[0] = 9;
+      return result;
+    };
+    expect(await persistence.checkpointForManagedClose(performance.now() + 5000)).toMatchObject({ kind: "unknown" });
   });
 });

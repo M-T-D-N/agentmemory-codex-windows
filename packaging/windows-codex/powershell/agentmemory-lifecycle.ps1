@@ -24,7 +24,7 @@ function Test-AgentMemoryRecordedRunExited {
     )
     $count = 0
     $exited = $true
-    foreach ($role in @('daemon', 'engine', 'worker')) {
+    foreach ($role in @('daemon', 'engine', 'state_worker', 'http_worker', 'worker')) {
         $property = $RuntimeState.PSObject.Properties[$role]
         # Failed starts may have no worker, but every recorded identity matters.
         if ($null -eq $property -or $null -eq $property.Value) { continue }

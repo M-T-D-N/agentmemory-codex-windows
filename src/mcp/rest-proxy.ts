@@ -1,10 +1,9 @@
-import { resolveClientSecret } from "../secret-store.js";
+import { hookSetting, resolveSettingSecret, secretTransportAllowed } from "../hooks/_endpoint.js";
+import { readEnvFileValue } from "../secret-store.js";
 const DEFAULT_URL = "http://localhost:3111";
 const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 2_000;
-// Match the iii-http and worker invocation contracts. Aborting the loopback
-// fetch at 15s can tear down the worker WebSocket while a valid large-index
-// operation is still running, unregistering the entire MCP surface.
-const CALL_TIMEOUT_MS = 180_000;
+const DEFAULT_CALL_TIMEOUT_MS = 190_000;
+const MAX_TIMER_MS = 2_147_483_647;
 const LOCAL_MODE_TTL_MS = 30_000;
 
 function probeTimeoutMs(): number {
@@ -14,10 +13,19 @@ function probeTimeoutMs(): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_HEALTH_PROBE_TIMEOUT_MS;
 }
 
-export function isForceProxyEnabled(): boolean {
+export function callTimeoutMs(): number {
+  const name = "AGENTMEMORY_CALL_TIMEOUT_MS";
+  const raw = (resolveEnvOrEmpty(name) || readEnvFileValue(name)).trim();
+  const n = /^\d+$/.test(raw) ? Number(raw) : 0;
+  return n >= 1 && n <= MAX_TIMER_MS ? n : DEFAULT_CALL_TIMEOUT_MS;
+}
+
+export function isProxyRequired(): boolean {
   const raw = process.env["AGENTMEMORY_FORCE_PROXY"];
   return raw === "1" || raw === "true";
 }
+
+export { isProxyRequired as isForceProxyEnabled };
 
 export interface ProxyHandle {
   mode: "proxy";
@@ -44,8 +52,9 @@ export interface LocalHandle {
 export type Handle = ProxyHandle | LocalHandle;
 
 let cached: Handle | null = null;
+let cachedUrl: string | null = null;
 let cachedAt = 0;
-let probeInFlight: Promise<Handle> | null = null;
+let probeInFlight: { url: string; forceProxy: boolean; promise: Promise<Handle> } | null = null;
 
 // `${VAR}`-style placeholders ship in plugin/.mcp.json so MCP hosts that
 // expand them (Claude Code, Cursor) substitute the user's shell value.
@@ -55,18 +64,28 @@ let probeInFlight: Promise<Handle> | null = null;
 // (DNS failure). Strip any literal placeholder we see so the fallback
 // engages instead.
 export function resolveEnvOrEmpty(name: string): string {
-  const raw = process.env[name];
-  if (!raw) return "";
-  if (raw.startsWith("${") && raw.endsWith("}")) return "";
-  return raw;
+  return hookSetting(name) ?? "";
 }
 
 export function getAgentMemoryBaseUrl(): string {
-  return (resolveEnvOrEmpty("AGENTMEMORY_URL") || DEFAULT_URL).replace(/\/+$/, "");
+  const value = resolveEnvOrEmpty("AGENTMEMORY_URL") || DEFAULT_URL;
+  try {
+    const parsed = new URL(value);
+    if (!["http:", "https:"].includes(parsed.protocol) || !parsed.hostname ||
+        parsed.username || parsed.password || /[?#\s]/.test(value)) {
+      throw new Error();
+    }
+    return value.replace(/\/+$/, "");
+  } catch {
+    throw new Error("AGENTMEMORY_URL must be an HTTP(S) URL without credentials, query, or fragment");
+  }
 }
 
-function authHeader(): Record<string, string> {
-  const secret = resolveClientSecret(getAgentMemoryBaseUrl());
+function authHeader(url: string): Record<string, string> {
+  const secret = resolveSettingSecret(url);
+  if (secret && !secretTransportAllowed(url)) {
+    throw new Error("An authenticated remote AgentMemory endpoint must use HTTPS.");
+  }
   return secret ? { authorization: `Bearer ${secret}` } : {};
 }
 
@@ -81,6 +100,7 @@ const defaultLivezProbe: LivezProbe = async (url, timeoutMs, headers) => {
     method: "GET",
     headers,
     signal: AbortSignal.timeout(timeoutMs),
+    redirect: "error",
   });
   return { ok: res.ok, status: res.status, statusText: res.statusText };
 };
@@ -100,7 +120,7 @@ export function setLivezProbe(fn?: LivezProbe): void {
 async function probe(url: string): Promise<boolean> {
   const timeout = probeTimeoutMs();
   try {
-    const res = await livezProbe(url, timeout, authHeader());
+    const res = await livezProbe(url, timeout, authHeader(url));
     if (!res.ok) {
       process.stderr.write(
         `[@agentmemory/mcp] livez probe ${url}/agentmemory/livez -> ${res.status ?? "?"} ${res.statusText ?? ""}; falling back to local InMemoryKV (set AGENTMEMORY_FORCE_PROXY=1 to skip the probe)\n`,
@@ -117,11 +137,15 @@ async function probe(url: string): Promise<boolean> {
 
 export function invalidateHandle(): void {
   cached = null;
+  cachedUrl = null;
   cachedAt = 0;
 }
 
 export async function resolveHandle(): Promise<Handle> {
   const now = Date.now();
+  const url = getAgentMemoryBaseUrl();
+  if (!secretTransportAllowed(url)) authHeader(url);
+  if (cached && (cachedUrl !== url || (cached.mode === "local" && isProxyRequired()))) invalidateHandle();
   if (cached) {
     if (cached.mode === "local" && now - cachedAt >= LOCAL_MODE_TTL_MS) {
       cached = null;
@@ -130,11 +154,11 @@ export async function resolveHandle(): Promise<Handle> {
       return cached;
     }
   }
-  if (probeInFlight) return probeInFlight;
-  const url = getAgentMemoryBaseUrl();
-  const skipProbe = isForceProxyEnabled();
-  probeInFlight = (async () => {
+  const skipProbe = isProxyRequired();
+  if (probeInFlight?.url === url && probeInFlight.forceProxy === skipProbe) return probeInFlight.promise;
+  const pending = (async () => {
     const up = skipProbe ? true : await probe(url);
+    if (getAgentMemoryBaseUrl() !== url || isProxyRequired() !== skipProbe) return resolveHandle();
     if (skipProbe) {
       process.stderr.write(
         `[@agentmemory/mcp] AGENTMEMORY_FORCE_PROXY set; skipping livez probe and trusting ${url}\n`,
@@ -145,14 +169,18 @@ export async function resolveHandle(): Promise<Handle> {
         mode: "proxy",
         baseUrl: url,
         call: async (path, init) => {
+          if (getAgentMemoryBaseUrl() !== url) {
+            throw new Error("AgentMemory endpoint changed; resolve a new proxy handle before retrying.");
+          }
           const res = await fetch(`${url}${path}`, {
             ...init,
             headers: {
               "content-type": "application/json",
-              ...authHeader(),
+              ...authHeader(url),
               ...(init?.headers as Record<string, string> | undefined),
             },
-            signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+            signal: AbortSignal.timeout(callTimeoutMs()),
+            redirect: "error",
           });
           if (!res.ok) {
             const errText = await res.text().catch(() => "");
@@ -175,23 +203,27 @@ export async function resolveHandle(): Promise<Handle> {
         },
       };
       cached = handle;
+      cachedUrl = url;
       cachedAt = Date.now();
       return handle;
     }
     const local: LocalHandle = { mode: "local" };
     cached = local;
+    cachedUrl = url;
     cachedAt = Date.now();
     return local;
   })();
+  probeInFlight = { url, forceProxy: skipProbe, promise: pending };
   try {
-    return await probeInFlight;
+    return await pending;
   } finally {
-    probeInFlight = null;
+    if (probeInFlight?.promise === pending) probeInFlight = null;
   }
 }
 
 export function resetHandleForTests(): void {
   cached = null;
+  cachedUrl = null;
   cachedAt = 0;
   probeInFlight = null;
   livezProbe = defaultLivezProbe;

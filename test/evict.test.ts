@@ -1,17 +1,26 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { deleteImage } from "../src/utils/image-store.js";
-import { describe, expect, it, vi } from "vitest";
 import type {
   CompressedObservation,
   RawObservation,
   Session,
+  Memory,
 } from "../src/types.js";
 import { registerEvictFunction } from "../src/functions/evict.js";
 import { KV } from "../src/state/schema.js";
+import { withKeyedLock } from "../src/state/keyed-mutex.js";
 import { currentAuditScope } from "./helpers/mocks.js";
 import {
   indexObservationSession,
   lookupObservationSession,
 } from "../src/state/obs-index.js";
+import {
+  getSearchIndex,
+  setIndexPersistence,
+  setVectorIndex,
+} from "../src/functions/search.js";
+import { VectorIndex } from "../src/state/vector-index.js";
+import { memoryToObservation } from "../src/state/memory-utils.js";
 
 vi.mock("../src/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -140,6 +149,7 @@ describe("mem::evict stale sessions", () => {
     const store = storeForObservedSession(sessionId);
     const kv = mockKV(store);
     const { sdk, calls } = mockSdk();
+    await kv.set(KV.summaryRepairs, sessionId, { sessionId, token: "old-repair", dueAt: 0, attempts: 0 });
 
     registerEvictFunction(sdk as never, kv as never);
     sdk.registerFunction("event::session::stopped", async (payload) => {
@@ -163,6 +173,7 @@ describe("mem::evict stale sessions", () => {
 
     expect(result.staleSessions).toBe(1);
     expect(await kv.get(KV.sessions, sessionId)).toBeNull();
+    expect(await kv.get(KV.summaryRepairs, sessionId)).toBeNull();
     const audits = await kv.list<{
       details: { reason: string };
     }>(currentAuditScope());
@@ -256,6 +267,34 @@ describe("mem::evict stale sessions", () => {
     const fnIds = calls.map((c) => c.function_id);
     expect(fnIds.filter((f) => f === "mem::consolidate-pipeline")).toHaveLength(1);
     expect(fnIds.filter((f) => f === "mem::auto-crystallize")).toHaveLength(1);
+  });
+
+  it("does not delete a session restarted while eviction waits for publication", async () => {
+    const sessionId = "ses_restarted";
+    const kv = mockKV(storeForObservations(sessionId, []));
+    const { sdk } = mockSdk();
+    registerEvictFunction(sdk as never, kv as never);
+    const list = vi.spyOn(kv, "list");
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const ready = new Promise<void>((resolve) => { entered = resolve; });
+    const restarted = { ...makeSession(sessionId), startedAt: new Date().toISOString() };
+    const repair = { sessionId, token: "new-repair", dueAt: 0, attempts: 0 };
+    const publishing = withKeyedLock(`obs:${sessionId}`, async () => {
+      entered(); await gate;
+      await kv.set(KV.sessions, sessionId, restarted);
+      await kv.set(KV.summaryRepairs, sessionId, repair);
+    });
+    await ready;
+    const evicting = sdk.trigger({ function_id: "mem::evict", payload: {} });
+    try {
+      await vi.waitFor(() => expect(list).toHaveBeenCalledWith(KV.observations(sessionId)));
+      expect(await kv.get(KV.sessions, sessionId)).not.toBeNull();
+    } finally { release(); await publishing; }
+    expect(await evicting).toMatchObject({ staleSessions: 0 });
+    expect(await kv.get(KV.sessions, sessionId)).toEqual(restarted);
+    expect(await kv.get(KV.summaryRepairs, sessionId)).toEqual(repair);
   });
 
   it("keeps a stale observed session when recovery fails", async () => {
@@ -365,4 +404,198 @@ describe("dot F2 concurrent and interrupted eviction",()=>{
  it("two sweeps release the same observation reference only once",async()=>{const f=fixture();const results=await Promise.all([f.sdk.trigger({function_id:"mem::evict",payload:{}}),f.sdk.trigger({function_id:"mem::evict",payload:{}})]) as Array<{lowImportanceObs:number,capEvictions:number}>;expect(results.reduce((n,r)=>n+r.lowImportanceObs+r.capEvictions,0)).toBe(1);expect(await f.kv.get(KV.imageRefs,"guarded-image")).toBe(1);expect(await f.kv.get(KV.observations(f.sessionId),f.kept.id)).toEqual(f.kept);});
  it("changed canonical evidence invalidates the stale deletion selection",async()=>{const f=fixture(),get=f.kv.get.bind(f.kv);let changed=false;vi.spyOn(f.kv,"get").mockImplementation(async(scope,key)=>{if(!changed&&scope===KV.observations(f.sessionId)&&key===f.old.id){changed=true;await f.kv.set(scope,key,{...f.old,importance:10});}return get(scope,key);});expect(await f.sdk.trigger({function_id:"mem::evict",payload:{}})).toMatchObject({lowImportanceObs:0,capEvictions:0});expect(await f.kv.get(KV.imageRefs,"guarded-image")).toBe(2);expect(await f.kv.get(KV.observations(f.sessionId),f.old.id)).toMatchObject({importance:10});});
  it("canonical delete failure rejects and retry releases exactly one reference",async()=>{const f=fixture(),remove=f.kv.delete.bind(f.kv);let fail=true;vi.spyOn(f.kv,"delete").mockImplementation(async(scope,key)=>{if(fail&&scope===KV.observations(f.sessionId)&&key===f.old.id){fail=false;throw Error("injected delete failure");}return remove(scope,key);});await expect(f.sdk.trigger({function_id:"mem::evict",payload:{}})).rejects.toThrow("injected delete failure");expect(await f.kv.get(KV.imageRefs,"guarded-image")).toBe(2);expect(await f.sdk.trigger({function_id:"mem::evict",payload:{}})).toMatchObject({lowImportanceObs:1,capEvictions:0});expect(await f.kv.get(KV.imageRefs,"guarded-image")).toBe(1);});
+});
+
+describe("mem::evict memory cleanup", () => {
+  function makeEvictMemory(overrides: Partial<Memory>): Memory {
+    return {
+      id: "mem_1",
+      createdAt: daysAgo(31),
+      updatedAt: daysAgo(31),
+      type: "fact",
+      title: "Evicted memory",
+      content: "evicted",
+      concepts: [],
+      files: [],
+      sessionIds: ["ses_1"],
+      strength: 1,
+      version: 1,
+      isLatest: true,
+      ...overrides,
+    };
+  }
+
+  function makeEvictFacet(id: string, targetId: string) {
+    return {
+      id,
+      targetId,
+      targetType: "memory" as const,
+      dimension: "probe",
+      value: "value",
+      createdAt: daysAgo(1),
+    };
+  }
+
+  function registerEvictStubs(
+    sdk: ReturnType<typeof mockSdk>["sdk"],
+    kv: ReturnType<typeof mockKV>,
+  ) {
+    registerEvictFunction(sdk as never, kv as never);
+    sdk.registerFunction("event::session::stopped", () => ({
+      success: true,
+    }));
+    sdk.registerFunction("mem::consolidate-pipeline", () => ({
+      success: true,
+    }));
+    sdk.registerFunction("mem::auto-crystallize", () => ({ success: true }));
+  }
+
+  it("removes facets that point at an expired memory", async () => {
+    const kv = mockKV(new Map());
+    const { sdk } = mockSdk();
+
+    const memory = makeEvictMemory({ id: "mem_expired", forgetAfter: daysAgo(1) });
+    const survivor = makeEvictMemory({ id: "mem_survivor" });
+    await kv.set(KV.memories, memory.id, memory);
+    await kv.set(KV.memories, survivor.id, survivor);
+    await kv.set(KV.facets, "fct_1", makeEvictFacet("fct_1", memory.id));
+    await kv.set(KV.facets, "fct_2", makeEvictFacet("fct_2", memory.id));
+    await kv.set(KV.facets, "fct_3", makeEvictFacet("fct_3", survivor.id));
+
+    registerEvictStubs(sdk, kv);
+    const result = (await sdk.trigger({
+      function_id: "mem::evict",
+      payload: {},
+    })) as { expiredMemories: number };
+
+    expect(result.expiredMemories).toBe(1);
+    const remaining = await kv.list<{ id: string }>(KV.facets);
+    expect(remaining.map((f) => f.id)).toEqual(["fct_3"]);
+  });
+
+  it("removes facets that point at an old non-latest memory", async () => {
+    const kv = mockKV(new Map());
+    const { sdk } = mockSdk();
+
+    const memory = makeEvictMemory({
+      id: "mem_stale",
+      createdAt: daysAgo(120),
+      updatedAt: daysAgo(120),
+      isLatest: false,
+    });
+    const survivor = makeEvictMemory({ id: "mem_survivor" });
+    await kv.set(KV.memories, memory.id, memory);
+    await kv.set(KV.memories, survivor.id, survivor);
+    await kv.set(KV.facets, "fct_1", makeEvictFacet("fct_1", memory.id));
+    await kv.set(KV.facets, "fct_2", makeEvictFacet("fct_2", survivor.id));
+
+    registerEvictStubs(sdk, kv);
+    const result = (await sdk.trigger({
+      function_id: "mem::evict",
+      payload: {},
+    })) as { nonLatestMemories: number };
+
+    expect(result.nonLatestMemories).toBe(1);
+    const remaining = await kv.list<{ id: string }>(KV.facets);
+    expect(remaining.map((f) => f.id)).toEqual(["fct_2"]);
+  });
+
+  it("keeps facets in dryRun", async () => {
+    const kv = mockKV(new Map());
+    const { sdk } = mockSdk();
+
+    const memory = makeEvictMemory({ id: "mem_expired", forgetAfter: daysAgo(1) });
+    await kv.set(KV.memories, memory.id, memory);
+    await kv.set(KV.facets, "fct_1", makeEvictFacet("fct_1", memory.id));
+
+    registerEvictStubs(sdk, kv);
+    const result = (await sdk.trigger({
+      function_id: "mem::evict",
+      payload: { dryRun: true },
+    })) as { expiredMemories: number };
+
+    expect(result.expiredMemories).toBe(1);
+    expect(await kv.list(KV.facets)).toHaveLength(1);
+  });
+
+  describe("search-index cleanup", () => {
+    afterEach(() => {
+      setIndexPersistence(null);
+      setVectorIndex(null);
+      getSearchIndex().remove("mem_expired");
+      getSearchIndex().remove("mem_stale");
+    });
+
+    it("removes an expired memory from the BM25 index and flushes", async () => {
+      const kv = mockKV(new Map());
+      const { sdk } = mockSdk();
+      const persistence = { scheduleSave: vi.fn(), save: vi.fn(async () => {}) };
+      setIndexPersistence(persistence);
+      const vectors = new VectorIndex();
+      setVectorIndex(vectors);
+
+      const memory = makeEvictMemory({
+        id: "mem_expired",
+        forgetAfter: daysAgo(1),
+      });
+      await kv.set(KV.memories, memory.id, memory);
+      getSearchIndex().add(memoryToObservation(memory));
+      vectors.add("mem_expired", "memory", new Float32Array([1, 0, 0]));
+      expect(getSearchIndex().has("mem_expired")).toBe(true);
+
+      registerEvictStubs(sdk, kv);
+      await sdk.trigger({ function_id: "mem::evict", payload: {} });
+
+      expect(getSearchIndex().has("mem_expired")).toBe(false);
+      expect(vectors.has("mem_expired")).toBe(false);
+      expect(persistence.save).toHaveBeenCalled();
+    });
+
+    it("removes an old non-latest memory from the BM25 index", async () => {
+      const kv = mockKV(new Map());
+      const { sdk } = mockSdk();
+      const vectors = new VectorIndex();
+      setVectorIndex(vectors);
+
+      const memory = makeEvictMemory({
+        id: "mem_stale",
+        createdAt: daysAgo(120),
+        updatedAt: daysAgo(120),
+        isLatest: false,
+      });
+      await kv.set(KV.memories, memory.id, memory);
+      getSearchIndex().add(memoryToObservation(memory));
+      vectors.add("mem_stale", "memory", new Float32Array([0, 1, 0]));
+
+      registerEvictStubs(sdk, kv);
+      await sdk.trigger({ function_id: "mem::evict", payload: {} });
+
+      expect(getSearchIndex().has("mem_stale")).toBe(false);
+      expect(vectors.has("mem_stale")).toBe(false);
+    });
+
+    it("does not touch the index in dryRun", async () => {
+      const kv = mockKV(new Map());
+      const { sdk } = mockSdk();
+      const persistence = { scheduleSave: vi.fn(), save: vi.fn(async () => {}) };
+      setIndexPersistence(persistence);
+      const vectors = new VectorIndex();
+      setVectorIndex(vectors);
+
+      const memory = makeEvictMemory({
+        id: "mem_expired",
+        forgetAfter: daysAgo(1),
+      });
+      await kv.set(KV.memories, memory.id, memory);
+      getSearchIndex().add(memoryToObservation(memory));
+      vectors.add("mem_expired", "memory", new Float32Array([1, 0, 0]));
+
+      registerEvictStubs(sdk, kv);
+      await sdk.trigger({ function_id: "mem::evict", payload: { dryRun: true } });
+
+      expect(getSearchIndex().has("mem_expired")).toBe(true);
+      expect(vectors.has("mem_expired")).toBe(true);
+      expect(persistence.save).not.toHaveBeenCalled();
+    });
+  });
 });

@@ -1,6 +1,7 @@
 import {assertActiveTimeoutProof} from './windows-active-timeout.mjs';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
 import {readFile,lstat,realpath,mkdir,open} from 'node:fs/promises';
 import {resolve,dirname,join,relative,isAbsolute,win32} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -56,26 +57,67 @@ export function parseWindowsPreparationDiagnostic(bytes){
   try{assert(Buffer.isBuffer(bytes)&&bytes.length<=1024);const v=parse(bytes);assert(Object.keys(v).length===4&&Object.keys(v).every(k=>['schema_version','stage','exception_type','hresult'].includes(k))&&v.schema_version===1&&diagnosticStages.has(v.stage)&&diagnosticTypes.has(v.exception_type)&&/^[A-F0-9]{8}$/.test(v.hresult));return Object.freeze({schema_version:1,stage:v.stage,exception_type:v.exception_type,hresult:v.hresult});}catch{return null;}
 }
 
-function realRun({command,cwd,operation,identityPath}) {
-  return new Promise(resolveRun=>{
-    let done=false,size=0,parts=[],diagnosticParts=[],diagnosticSize=0,diagnosticOverflow=false,timer;const start_utc=new Date().toISOString();
-    const child=spawn(command[0],command.slice(1),{cwd,shell:false,windowsHide:true,env:windowsEvidenceEnvironment(cwd),stdio:['ignore','pipe','pipe']});
-    const finish=async(exit_code,error_code=null,pending=false)=>{
-      if(done)return;done=true;clearTimeout(timer);
+async function preparationIdentity(path){const s=await lstat(path);assert(s.isFile()&&!s.isSymbolicLink()&&s.size<=4096,'Unsafe preparation identity');return readFile(path);}
+async function writePreparationTerminal(path,bytes){const f=await open(path,'wx');try{await f.writeFile(bytes);await f.sync();}finally{await f.close();}}
+const terminalStorageCodes=new Set(['EACCES','EPERM','EEXIST','ENOENT','ENOSPC','EROFS','EMFILE','ENFILE','EIO']);
+
+// Observe only this original handle. Credential streams never enter terminal evidence.
+export function collectWindowsPreparationProcess(child,{command,cwd,operation,identityPath,start_utc,parent_pid=process.pid},effects={}) {
+  assert(['inspect-prepared','inspect-active','inspect-existing','configure','configure-retained','credential'].includes(operation),'Unknown preparation operation');
+  assert(Array.isArray(command)&&typeof command[0]==='string'&&command[0].length<=1024&&Number.isSafeInteger(parent_pid)&&parent_pid>0,'Missing preparation command/parent');
+  command=Object.freeze([...command]);const pid=child.pid??null;
+  const now=effects.now??(()=>new Date().toISOString()),readIdentity=effects.readIdentity??preparationIdentity,write=effects.write??writePreparationTerminal;
+  const schedule=effects.setTimeout??setTimeout,cancel=effects.clearTimeout??clearTimeout;
+  const terminalPath=join(cwd,'terminal-'+randomUUID()+'.json');
+  let done=false,size=0,parts=[],diagnosticParts=[],diagnosticSize=0,diagnosticOverflow=false,timer,bindingPromise,primaryReason,primaryPending=false,exitEvent=null,closeEvent=null,terminalStarted=false,resolveRun,resolveTerminal;
+  const primary=new Promise(resolve=>{resolveRun=resolve;}),terminal=new Promise(resolve=>{resolveTerminal=resolve;});
+  async function readBinding(){
+    let original;
+    try{const bytes=await readIdentity(identityPath);assert(Buffer.isBuffer(bytes)&&bytes.length<=4096);original=parse(bytes);}catch{return {identity:null,error:'IDENTITY_UNAVAILABLE'};}
+    try{
+      assert(original.pid===pid&&typeof original.executable==='string'&&pathKey(original.executable)===pathKey(command[0]));
+      assert(typeof original.created_at_utc==='string'&&/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(original.created_at_utc)&&original.created_at_utc.length<=32&&Number.isFinite(Date.parse(original.created_at_utc)));
+      assert(Date.parse(original.created_at_utc)<=Date.parse(now()),'Preparation identity is from the future');
+      return {identity:{created_at_utc:original.created_at_utc,executable:command[0]},error:null};
+    }catch{return {identity:null,error:'IDENTITY_MISMATCH'};}
+  }
+  const finish=async(exit_code,error_code=null,pending=false)=>{
+      if(done)return;done=true;primaryReason=error_code??'CLOSE';primaryPending=pending;cancel(timer);
       const bytes=Buffer.concat(parts);for(const p of parts)p.fill(0);parts=[];
-      let identity=null;try{identity=parse(await readFile(identityPath));}catch{error_code??='IDENTITY_UNAVAILABLE';}
+      const binding=await (bindingPromise??=readBinding());error_code=binding.error==='IDENTITY_MISMATCH'?binding.error:error_code??binding.error;
       const diagnostic=operation==='credential'||diagnosticOverflow?null:parseWindowsPreparationDiagnostic(Buffer.concat(diagnosticParts));for(const b of diagnosticParts)b.fill(0);diagnosticParts=[];
-      if(identity)try{assert(identity.pid===child.pid&&typeof identity.executable==='string'&&pathKey(identity.executable)===pathKey(command[0])&&Number.isFinite(Date.parse(identity.created_at_utc)));}catch{error_code='IDENTITY_MISMATCH';}
-      resolveRun({bytes,receipt:{operation,pid:child.pid??null,parent_pid:process.pid,start_utc,end_utc:new Date().toISOString(),created_at_utc:identity?.created_at_utc??null,exit_code,error_code,pending,...(diagnostic?{diagnostic}:{})}});
-    };
+      resolveRun({bytes,receipt:{operation,pid,parent_pid,start_utc,end_utc:now(),created_at_utc:binding.identity?.created_at_utc??null,exit_code,error_code,pending,...(diagnostic?{diagnostic}:{}),...(pending?{terminal_evidence:{path:terminalPath,metadata_only:true,recorded:false}}:{})}});
+  };
+  async function finishTerminal(){
+    if(terminalStarted)return;terminalStarted=true;
+    if(!primaryPending){resolveTerminal({required:false});return;}
+    try{
+      const binding=await bindingPromise;
+      const receipt={schema_version:1,evidence_kind:'preparation_child_terminal',production_qualified:false,operation,pid,parent_pid,start_utc,timeout_ms:15000,
+        original_identity_path:identityPath,created_at_utc:binding.identity?.created_at_utc??null,executable:binding.identity?.executable??null,identity_error:binding.error,
+        primary_reason:primaryReason,exit:exitEvent,close:closeEvent,automatic_resume:false,recorded_at_utc:now()};
+      const bytes=Buffer.from(JSON.stringify(receipt));assert(bytes.length<=4096,'Terminal metadata exceeds bound');await write(terminalPath,bytes);
+      resolveTerminal({recorded:true,path:terminalPath,receipt});
+    }catch(error){resolveTerminal({recorded:false,path:terminalPath,error_code:terminalStorageCodes.has(error?.code)?error.code:'TERMINAL_STORAGE_ERROR'});}
+  }
     child.stdout.on('data',chunk=>{if(done){chunk.fill(0);return;}size+=chunk.length;if(size>(operation==='credential'?64:8192)){chunk.fill(0);finish(null,'OUTPUT_LIMIT',true);return;}parts.push(Buffer.from(chunk));chunk.fill(0);});
     // Only a bounded fixed diagnostic may survive; credential stderr and arbitrary text are discarded.
     child.stderr.on('data',chunk=>{if(operation!=='credential'&&!done){diagnosticSize+=chunk.length;if(diagnosticSize<=1024&&!diagnosticOverflow)diagnosticParts.push(Buffer.from(chunk));else{diagnosticOverflow=true;for(const b of diagnosticParts)b.fill(0);diagnosticParts=[];}}chunk.fill(0);});
-    child.once('error',()=>finish(null,'SPAWN_ERROR',false));
-    child.once('close',(code,signal)=>finish(code,signal?'SIGNAL':null,false));
-    timer=setTimeout(()=>finish(null,'TIMEOUT',true),15000);
+    child.once('error',()=>void finish(null,'SPAWN_ERROR',false));
+    const event=(code,signal)=>({exit_code:Number.isSafeInteger(code)?code:null,signal:signal==null?null:/^SIG[A-Z0-9]{1,20}$/.test(signal)?signal:'UNKNOWN',observed_at_utc:now()});
+    child.once('exit',(code,signal)=>{exitEvent=event(code,signal);});
+    child.once('close',(code,signal)=>{closeEvent=event(code,signal);void finish(code,signal?'SIGNAL':null,false);void finishTerminal();});
+    timer=schedule(()=>void finish(null,'TIMEOUT',true),15000);
     // Unknown/pending does not authorize PID-only termination or another read.
-  });
+  return Object.freeze({primary,terminal});
+}
+
+function realRun({command,cwd,operation,identityPath}) {
+  const start_utc=new Date().toISOString();
+  const child=spawn(command[0],command.slice(1),{cwd,shell:false,windowsHide:true,env:windowsEvidenceEnvironment(cwd),stdio:['ignore','pipe','pipe']});
+  const capture=collectWindowsPreparationProcess(child,{command,cwd,operation,identityPath,start_utc});
+  void capture.terminal.then(result=>{if(result.recorded===false)console.error(JSON.stringify({operation,terminal_evidence:result.path,terminal_recorded:false,error_code:result.error_code}));});
+  return capture.primary;
 }
 
 function create(options,effects,synthetic) {
@@ -118,6 +160,7 @@ function create(options,effects,synthetic) {
       if(receipt.created_at_utc!=null)assert(typeof receipt.created_at_utc==='string'&&/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(receipt.created_at_utc)&&Number.isFinite(Date.parse(receipt.created_at_utc))&&Date.parse(receipt.created_at_utc)<=Date.parse(receipt.end_utc),'Invalid provider birth identity');
       if(!receipt.error_code)assert(receipt.created_at_utc,'Missing actual provider birth identity');
       const safe=Object.fromEntries(['operation','pid','parent_pid','start_utc','end_utc','created_at_utc','exit_code','error_code','pending'].map(k=>[k,receipt[k]??null]));
+      if(receipt.terminal_evidence){const terminal=receipt.terminal_evidence;assert(receipt.pending===true&&terminal.metadata_only===true&&terminal.recorded===false&&dirname(terminal.path)===root&&/^terminal-[a-f0-9-]{36}\.json$/.test(win32.basename(terminal.path)),'Invalid preparation terminal reference');safe.terminal_evidence={path:terminal.path,metadata_only:true,recorded:false};}
       if(operation!=='credential'&&receipt.diagnostic){const d=parseWindowsPreparationDiagnostic(Buffer.from(JSON.stringify(receipt.diagnostic)));if(d)safe.diagnostic=d;}
       // Allow no arbitrary provider fields, stdout, stderr, credential hashes or values into evidence.
       await exclusive('receipt-'+sequence+'.json',Buffer.from(JSON.stringify(safe)));

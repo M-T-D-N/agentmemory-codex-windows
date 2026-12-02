@@ -4,6 +4,7 @@ import type { IIIClient } from "iii-sdk";
 import type { CompressedObservation, Session } from "../types.js";
 import { KV } from "../state/schema.js";
 import { StateKV } from "../state/kv.js";
+import { ensureProjectSessionIndex, getProjectSessionIndex } from "../state/session-index.js";
 import { recordAudit } from "./audit.js";
 import { recordAccessBatch } from "./access-tracker.js";
 import { logger } from "../logger.js";
@@ -11,6 +12,45 @@ import {
   isExcludedCodexAmbientSession,
   sanitizeCodexAmbientObservation,
 } from "./observation-visibility.js";
+
+const SESSION_LOAD_CONCURRENCY = 4;
+const MAX_HISTORY_SESSIONS = 15;
+
+async function projectSessions(
+  kv: StateKV,
+  project: string,
+  currentSessionId: string,
+): Promise<Session[]> {
+  const entries = await getProjectSessionIndex(kv, project);
+  if (entries === null) {
+    const scanned = (await kv.list<Session>(KV.sessions)).filter((s) => s.project === project);
+    await ensureProjectSessionIndex(
+      kv,
+      project,
+      scanned.map((s) => ({
+        id: s.id,
+        startedAt: s.startedAt,
+        ...(s.agentId ? { agentId: s.agentId } : {}),
+      })),
+    ).catch(() => {});
+    return scanned;
+  }
+  const candidates = entries
+    .filter((entry) => entry.id !== currentSessionId)
+    .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+  const sessions: Session[] = [];
+  for (let offset = 0; offset < candidates.length && sessions.length < MAX_HISTORY_SESSIONS; offset += MAX_HISTORY_SESSIONS) {
+    const fetched = await Promise.all(
+      candidates
+        .slice(offset, offset + MAX_HISTORY_SESSIONS)
+        .map((entry) => kv.get<Session>(KV.sessions, entry.id).catch(() => null)),
+    );
+    for (const session of fetched) {
+      if (session !== null && session.project === project && sessions.length < MAX_HISTORY_SESSIONS) sessions.push(session);
+    }
+  }
+  return sessions;
+}
 
 interface FileHistory {
   file: string;
@@ -53,7 +93,9 @@ export function registerFileIndexFunction(sdk: IIIClient, kv: StateKV): void {
       const archived = await readArchiveVisibility(kv);
       const agentId = resolveReadAgentId(data?.agentId, "mem::file-context");
 
-      const sessions = await kv.list<Session>(KV.sessions);
+      const sessions = normalizedProject && normalizedProject !== "*"
+        ? await projectSessions(kv, normalizedProject, sessionId)
+        : await kv.list<Session>(KV.sessions);
       let otherSessions = sessionId
         ? sessions.filter(
             (session) =>
@@ -71,22 +113,29 @@ export function registerFileIndexFunction(sdk: IIIClient, kv: StateKV): void {
           (a, b) =>
             new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
         )
-        .slice(0, 15);
+        .slice(0, MAX_HISTORY_SESSIONS);
 
       const obsCache = new Map<string, CompressedObservation[]>();
-      for (const session of otherSessions) {
-        const observations = await kv.list<CompressedObservation>(
-          KV.observations(session.id),
-        );
-        obsCache.set(
-          session.id,
-          observations
-            .map((observation) => sanitizeCodexAmbientObservation(observation))
-            .filter(
-              (observation): observation is CompressedObservation => observation !== null && !archived({ kind: "observation", id: observation.id, sessionId: session.id }) && (agentId === undefined || observation.agentId === agentId),
-            ),
-        );
-      }
+      let next = 0;
+      const loadNext = async (): Promise<void> => {
+        while (next < otherSessions.length) {
+          const session = otherSessions[next++];
+          const observations = await kv.list<CompressedObservation>(
+            KV.observations(session.id),
+          );
+          obsCache.set(
+            session.id,
+            observations
+              .map((observation) => sanitizeCodexAmbientObservation(observation))
+              .filter(
+                (observation): observation is CompressedObservation => observation !== null && !archived({ kind: "observation", id: observation.id, sessionId: session.id }) && (agentId === undefined || observation.agentId === agentId),
+              ),
+          );
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(SESSION_LOAD_CONCURRENCY, otherSessions.length) }, loadNext),
+      );
 
       for (const file of files) {
         const history: FileHistory = { file, observations: [] };

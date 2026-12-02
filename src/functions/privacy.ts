@@ -1,21 +1,44 @@
 import type { IIIClient } from "iii-sdk";
 
-import { stripPrivateData } from "../../packaging/windows-codex/hooks/codex-privacy.mjs";
-export { stripPrivateData } from "../../packaging/windows-codex/hooks/codex-privacy.mjs";
+import { stripPrivateData, stripSecrets } from "../../packaging/windows-codex/hooks/codex-privacy.mjs";
+export { stripPrivateData, stripSecrets } from "../../packaging/windows-codex/hooks/codex-privacy.mjs";
 
-export function scrubRecord<T>(value: T): T {
-  if (typeof value === "string") return stripPrivateData(value) as T;
-  if (Array.isArray(value)) return value.map((item) => scrubRecord(item)) as T;
+export function scrubRecord<T>(
+  value: T,
+  options: { scrubKeys?: boolean; strip?: (input: string) => string } = {},
+): T {
+  const strip = options.strip ?? stripPrivateData;
+  if (typeof value === "string") return strip(value) as T;
+  if (Array.isArray(value)) return value.map((item) => scrubRecord(item, options)) as T;
   if (value !== null && typeof value === "object") {
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return value;
-    const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = scrubRecord(item);
-    }
-    return out as T;
+    const entries = Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+      options.scrubKeys ? strip(key) : key,
+      item,
+    ] as const);
+    const reserved = new Set(entries.map(([key]) => key));
+    const used = new Set<string>();
+    return Object.fromEntries(
+      entries.map(([key, item]) => {
+        let unique = key;
+        if (used.has(unique)) {
+          let suffix = 2;
+          do { unique = `${key}_${suffix++}`; } while (reserved.has(unique) || used.has(unique));
+        }
+        used.add(unique);
+        return [unique, scrubRecord(item, options)];
+      }),
+    ) as T;
   }
   return value;
+}
+
+export function scrubCaptureFields<T>(value: T): T {
+  return scrubRecord(value, {
+    scrubKeys: true,
+    strip: (field) => stripSecrets(stripPrivateData(field)),
+  });
 }
 
 export const SCRUBBED_WRITE_FUNCTIONS: ReadonlySet<string> = new Set([

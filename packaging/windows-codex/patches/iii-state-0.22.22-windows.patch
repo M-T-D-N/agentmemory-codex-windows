@@ -1,0 +1,740 @@
+--- a/state/src/adapters.rs
++++ b/state/src/adapters.rs
+@@ -9,7 +9,7 @@
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+-use crate::structs::StateValue;
++use crate::structs::{StateListPageResult, StateValue};
+ use async_trait::async_trait;
+ use iii_helpers::stream::{StreamSetResult, StreamUpdateResult, UpdateOp};
+ use redis::{AsyncCommands, Client, RedisError, RedisResult, aio::ConnectionManager};
+@@ -78,6 +78,9 @@
+     ) -> anyhow::Result<crate::barrier::Decision>;
+     async fn list(&self, scope: &str) -> anyhow::Result<Vec<StateValue>>;
+     async fn list_keys(&self, scope: &str) -> anyhow::Result<Vec<String>>;
++    async fn list_page(&self, _scope: &str, _offset: usize, _limit: usize) -> anyhow::Result<StateListPageResult> {
++        anyhow::bail!("keyed state pages require the local key-value adapter")
++    }
+     async fn list_groups(&self) -> anyhow::Result<Vec<String>>;
+     /// Only `save_interval_ms` is hot-tunable (kv file_based); default no-op.
+     async fn reconfigure(&self, _config: &Value) -> anyhow::Result<()> {
+@@ -87,6 +90,10 @@
+     /// for write-through adapters (redis); kv file_based overrides it.
+     async fn flush(&self) -> anyhow::Result<()> {
+         Ok(())
++    }
++    /// The Windows adapter requests explicit confirmation of file-backed persistence.
++    async fn flush_file_scopes(&self) -> anyhow::Result<usize> {
++        anyhow::bail!("file durability requires a file-based state adapter")
+     }
+     async fn destroy(&self) -> anyhow::Result<()>;
+ }
+@@ -162,6 +169,9 @@
+     async fn list_keys(&self, scope: &str) -> anyhow::Result<Vec<String>> {
+         Ok(self.storage.list_keys(scope.to_string()).await)
+     }
++    async fn list_page(&self, scope: &str, offset: usize, limit: usize) -> anyhow::Result<StateListPageResult> {
++        self.storage.list_page(scope, offset, limit).await
++    }
+     async fn list_groups(&self) -> anyhow::Result<Vec<String>> {
+         Ok(self.storage.list_groups().await)
+     }
+@@ -171,6 +181,9 @@
+     }
+     async fn flush(&self) -> anyhow::Result<()> {
+         self.storage.flush().await
++    }
++    async fn flush_file_scopes(&self) -> anyhow::Result<usize> {
++        self.storage.flush_file_scopes().await
+     }
+     async fn destroy(&self) -> anyhow::Result<()> {
+         Ok(())
+@@ -1044,9 +1057,23 @@
+ 
+ /// Build the adapter named in the config. Unknown names error (parity with the
+ /// builtin's adapter registry). `bridge` is intentionally not ported.
++pub(crate) fn managed_file_durability() -> bool {
++    std::env::var("AGENTMEMORY_STATE_DURABILITY").as_deref() == Ok("file-flush-v1")
++}
++
+ pub async fn build_adapter(config: &StateConfig) -> anyhow::Result<Arc<dyn StateAdapter>> {
+-    match config.effective_adapter_name() {
+-        "kv" => Ok(Arc::new(KvStoreAdapter::new(config.adapter_config()))),
++    build_adapter_for_mode(config, managed_file_durability()).await
++}
++
++async fn build_adapter_for_mode(config: &StateConfig, managed: bool) -> anyhow::Result<Arc<dyn StateAdapter>> {
++    let name = config.effective_adapter_name();
++    if managed && name != "kv" {
++        anyhow::bail!("managed State requires the local key-value adapter");
++    }
++    match name {
++        "kv" => Ok(Arc::new(KvStoreAdapter {
++            storage: KvStore::open(config.adapter_config(), managed)?,
++        })),
+         "redis" => {
+             let url = config
+                 .adapter
+@@ -1066,6 +1093,71 @@
+ mod tests {
+     use super::*;
+     use crate::config::StateConfig;
++
++    #[tokio::test]
++    async fn managed_load_refuses_corrupt_group_without_changing_committed_files() {
++        let root = std::env::temp_dir().join(format!("state-incomplete-{}", uuid::Uuid::new_v4()));
++        std::fs::create_dir(&root).unwrap();
++        let file = root.join("archive.bin");
++        let original = b"synthetic truncated rkyv record";
++        std::fs::write(&file, original).unwrap();
++        let value = serde_json::json!({"adapter":{"name":"kv","config":{"store_method":"file_based","file_path":root}}});
++        let config: crate::config::StateConfig = serde_json::from_value(value).unwrap();
++        let clean = root.join("history.bin");
++        let valid = root.join("legitimate");
++        let kv = KvStore::open(Some(serde_json::json!({"file_path": valid})), true).unwrap();
++        kv.set("history".into(), "anchor".into(), serde_json::json!("synthetic")).await;
++        kv.flush().await.unwrap();
++        let expected = std::fs::read(valid.join("history.bin")).unwrap();
++        std::fs::write(&clean, &expected).unwrap();
++        assert!(build_adapter_for_mode(&config, true).await.is_err(), "damaged scope silently admitted");
++        let ordinary = build_adapter_for_mode(&config, false).await.unwrap();
++        assert_eq!(ordinary.get("history", "anchor").await.unwrap().unwrap().as_ref(), &serde_json::json!("synthetic"));
++        drop(ordinary);
++        assert_eq!(std::fs::read(&clean).unwrap(), expected);
++        assert_eq!(std::fs::read(&file).unwrap(), original);
++        std::fs::remove_file(file).unwrap();
++        let reopened = KvStore::open(config.adapter_config(), true).unwrap();
++        assert!(reopened.get("history".into(), "anchor".into()).await.is_some());
++        std::fs::remove_file(&clean).unwrap();
++        for filename in ["%68istory.bin", "%ZZ.bin", "%FF.bin", "history.BIN"] {
++            let invalid = root.join(filename);
++            std::fs::write(&invalid, &expected).unwrap();
++            assert!(build_adapter_for_mode(&config, true).await.is_err(), "admitted {filename}");
++            assert_eq!(std::fs::read(&invalid).unwrap(), expected);
++            std::fs::remove_file(&invalid).unwrap();
++        }
++        std::fs::create_dir(&clean).unwrap();
++        assert!(build_adapter_for_mode(&config, true).await.is_err());
++        drop(kv);
++        drop(reopened);
++        std::fs::remove_dir_all(root).unwrap();
++    }
++
++    #[tokio::test]
++    async fn managed_adapter_rejects_volatile_or_unconfigured_storage() {
++        let root = std::env::temp_dir().join(format!("state-config-{}", uuid::Uuid::new_v4()));
++        for (name, blob) in [
++            ("redis", serde_json::json!({})),
++            ("kv", serde_json::json!({"store_method": "in_memory", "file_path": root})),
++            ("kv", serde_json::json!({"store_method": "file-based", "file_path": root})),
++            ("kv", serde_json::json!({"store_method": 3, "file_path": root})),
++            ("kv", serde_json::json!({"file_path": ""})),
++            ("kv", serde_json::json!({"file_path": 42})),
++            ("kv", serde_json::json!({"file_path": "relative"})),
++            ("kv", serde_json::json!({})),
++            ("kv", serde_json::json!("bad config")),
++        ] {
++            let cfg = serde_json::from_value(serde_json::json!({"adapter":{"name":name,"config":blob}})).unwrap();
++            assert!(build_adapter_for_mode(&cfg, true).await.is_err());
++        }
++        assert!(!root.exists());
++        let cfg = serde_json::from_value(serde_json::json!({"adapter":{"name":"kv","config":{"file_path":root}}})).unwrap();
++        std::fs::write(&root, b"existing file").unwrap();
++        assert!(build_adapter_for_mode(&cfg, true).await.is_err());
++        assert_eq!(std::fs::read(&root).unwrap(), b"existing file");
++        std::fs::remove_file(&root).unwrap();
++    }
+ 
+     #[test]
+     fn cas_uses_json_value_equality() {
+--- a/state/src/boot.rs
++++ b/state/src/boot.rs
+@@ -4,6 +4,7 @@
+ 
+ use std::sync::Arc;
+ 
++use anyhow::Context;
+ use iii_sdk::protocol::TriggerRequest;
+ use iii_sdk::{IIIClient, RegisterTriggerType};
+ use tokio::sync::RwLock;
+@@ -29,15 +30,15 @@
+ }
+ 
+ impl BootHandle {
+-    pub async fn shutdown(&self) {
+-        // Flush pending dirty entries before destroy: the save loop's cadence
+-        // means a stop right after a write would otherwise lose up to one save
+-        // window. Only a hard kill (SIGKILL) can still lose that window.
+-        if let Err(err) = self.ctx.adapter.flush().await {
+-            tracing::warn!(error = ?err, "state adapter flush on shutdown failed");
+-        }
+-        let _ = self.ctx.adapter.destroy().await;
+-    }
++    pub async fn shutdown(&self) -> anyhow::Result<()> {
++        shutdown_adapter(self.ctx.adapter.as_ref()).await
++    }
++}
++
++async fn shutdown_adapter(adapter: &dyn StateAdapter) -> anyhow::Result<()> {
++    // Keep the adapter available to the caller when a flush fails.
++    adapter.flush().await.context("flushing state on shutdown")?;
++    adapter.destroy().await.context("closing state adapter")
+ }
+ 
+ pub async fn start(iii: Arc<IIIClient>, config: StateConfig) -> anyhow::Result<BootHandle> {
+@@ -143,6 +144,62 @@
+ mod tests {
+     use super::*;
+ 
++    #[tokio::test]
++    async fn failed_shutdown_flush_can_retry_and_reopen() {
++        use crate::adapters::KvStoreAdapter;
++        use serde_json::json;
++        let dir = std::env::temp_dir().join(format!("state-shutdown-{}", uuid::Uuid::new_v4()));
++        std::fs::create_dir(&dir).unwrap();
++        let config = json!({
++            "store_method": "file_based", "file_path": dir,
++            "save_interval_ms": 600_000
++        });
++        let adapter = KvStoreAdapter::new(Some(config.clone()));
++        let blocked = dir.join("shutdown.bin");
++        std::fs::create_dir(&blocked).unwrap();
++        adapter.set("shutdown", "key", json!(37)).await.unwrap();
++        let error = shutdown_adapter(&adapter).await.unwrap_err();
++        assert_eq!(error.to_string(), "flushing state on shutdown");
++        std::fs::remove_dir(&blocked).unwrap();
++        shutdown_adapter(&adapter).await.unwrap();
++        let reopened = KvStoreAdapter::new(Some(config));
++        let value = reopened.get("shutdown", "key").await.unwrap().unwrap();
++        assert_eq!(*value.0, json!(37));
++        shutdown_adapter(&reopened).await.unwrap();
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[tokio::test]
++    async fn memory_store_cannot_acknowledge_file_durability() {
++        use crate::adapters::KvStoreAdapter;
++        let memory = KvStoreAdapter::new(Some(serde_json::json!({"store_method": "in_memory"})));
++        assert!(memory.flush_file_scopes().await.is_err());
++        shutdown_adapter(&memory).await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn keyed_pages_preserve_order_and_fail_on_unrepresentable_rows() {
++        use crate::adapters::KvStoreAdapter;
++        use serde_json::json;
++        let adapter = KvStoreAdapter::new(Some(json!({"store_method": "in_memory"})));
++        for k in ["z","a","ç"] { adapter.set("s", k, json!({"id":"different"})).await.unwrap(); }
++        let first = adapter.list_page("s",0,2).await.unwrap();
++        assert_eq!((first.total, first.next_offset), (3,Some(2)));
++        assert_eq!(first.entries.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["z","a"]);
++        let last = adapter.list_page("s",2,2).await.unwrap();
++        assert_eq!(last.next_offset,None);
++        assert_eq!(last.entries[0].key, "ç");
++        assert_eq!(*last.entries[0].value.0, json!({"id":"different"}));
++        assert!(adapter.list_page("s",4,1).await.is_err());
++        assert!(adapter.list_page("s",0,0).await.is_err());
++        assert!(adapter.list_page("s",0,257).await.is_err());
++        assert!(adapter.list_page("absent",0,1).await.unwrap().entries.is_empty());
++        adapter.set("s","large",json!("x".repeat(1_048_576))).await.unwrap();
++        let mixed=adapter.list_page("s",2,8).await.unwrap();
++        assert_eq!((mixed.entries.len(), mixed.next_offset), (1,Some(3)));
++        assert!(adapter.list_page("s",3,8).await.is_err());
++    }
++
+     #[test]
+     fn detects_builtin_by_id() {
+         let v = serde_json::json!({"workers": [{"id": "iii-state"}]});
+--- a/state/src/functions.rs
++++ b/state/src/functions.rs
+@@ -355,6 +355,34 @@
+ 
+ pub fn register_functions(iii: &Arc<IIIClient>, ctx: Arc<StateCtx>) {
+     register_claim_namespace(iii, &ctx);
++    if crate::adapters::managed_file_durability() {
++        let pages = ctx.clone();
++        iii.register_function(
++            "state::list_page",
++            RegisterFunction::new_async(move |input: crate::structs::StateListPageInput| {
++                let pages = pages.clone();
++                async move {
++                    reject_reserved_scope(&pages.private, &input.scope)?;
++                    pages.adapter.list_page(&input.scope, input.offset, input.limit).await
++                        .map_err(|e| Error::Handler(format!("LIST_PAGE_ERROR: {e}")))
++                }
++            })
++            .description("Read a bounded page of native keys and values in insertion order"),
++        );
++        let ctx = ctx.clone();
++        iii.register_function(
++            "state::flush",
++            RegisterFunction::new_async(move |_input: StateListGroupsInput| {
++                let ctx = ctx.clone();
++                async move {
++                    let scopes = ctx.adapter.flush_file_scopes().await
++                        .map_err(|_| Error::Handler("FLUSH_ERROR: file state was not confirmed durable".into()))?;
++                    Ok(serde_json::json!({"durability": "file-flush-v1", "flushedScopes": scopes}))
++                }
++            })
++            .description("Persist pending file-backed state changes"),
++        );
++    }
+ 
+     // state::set — max_value_bytes LIVE guard before the adapter write.
+     {
+--- a/state/src/main.rs
++++ b/state/src/main.rs
+@@ -118,8 +118,7 @@
+     // a race the SDK gives us no way to await; only a full admission gate
+     // with in-flight tracking would close it.
+     iii.shutdown_async().await;
+-    boot.shutdown().await;
+-    Ok(())
++    boot.shutdown().await
+ }
+ 
+ /// Ctrl+C or SIGTERM — compose stops containers with SIGTERM (then SIGKILL
+--- a/state/src/store.rs
++++ b/state/src/store.rs
+@@ -10,7 +10,7 @@
+ 
+ use indexmap::IndexMap;
+ 
+-use crate::structs::StateValue;
++use crate::structs::{StateListPageEntry, StateListPageResult, StateValue};
+ use iii_helpers::stream::{StreamDeleteResult, StreamSetResult, StreamUpdateResult, UpdateOp};
+ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+ use serde_json::Value;
+@@ -75,62 +75,60 @@
+     format!("{}.{}", encode_index(index), KEY_FILE_EXTENSION)
+ }
+ 
+-fn index_from_path(path: &Path) -> Option<String> {
+-    let file_name = path.file_name()?.to_string_lossy();
+-    let file_name = file_name.strip_suffix(&format!(".{}", KEY_FILE_EXTENSION))?;
+-    decode_index(file_name)
+-}
+-
+-fn load_store_from_dir(dir: &Path) -> HashMap<String, Scope> {
++fn read_scope(entry: std::fs::DirEntry, strict: bool) -> anyhow::Result<Option<(String, Scope)>> {
++    let name = entry.file_name();
++    let bytes = name.as_encoded_bytes();
++    if bytes.len() < 4 || !bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".bin") {
++        return Ok(None);
++    }
++    if !strict && (!entry.path().is_file() || entry.path().extension() != Some(OsStr::new(KEY_FILE_EXTENSION))) {
++        return Ok(None);
++    }
++    if strict && !entry.file_type()?.is_file() {
++        anyhow::bail!("state scope is not a regular file");
++    }
++    let text = name.to_string_lossy();
++    let index = text.strip_suffix(".bin").and_then(decode_index)
++        .ok_or_else(|| anyhow::anyhow!("invalid state scope filename"))?;
++    if strict && name != OsStr::new(&index_file_name(&index)) {
++        anyhow::bail!("non-canonical state scope filename");
++    }
++    let bytes = std::fs::read(entry.path())?;
++    let storage = rkyv::access::<ArchivedKeyStorage, rkyv::rancor::Error>(&bytes)
++        .map_err(|_| anyhow::anyhow!("invalid state scope archive"))?;
++    let scope = serde_json::from_str(storage.0.as_str())
++        .map_err(|_| anyhow::anyhow!("invalid state scope JSON"))?;
++    Ok(Some((index, scope)))
++}
++
++fn load_scopes(dir: &Path, strict: bool) -> anyhow::Result<HashMap<String, Scope>> {
+     let mut store = HashMap::new();
+     let entries = match std::fs::read_dir(dir) {
+         Ok(entries) => entries,
++        Err(err) if strict => return Err(err.into()),
+         Err(err) => {
+-            tracing::info!(error = ?err, "storage directory not found, starting empty");
+-            return store;
++            tracing::warn!(error = ?err, "cannot read state directory, starting empty");
++            return Ok(store);
+         }
+     };
+-
+-    for entry in entries.flatten() {
+-        let path = entry.path();
+-        if !path.is_file() {
+-            continue;
+-        }
+-        if path.extension() != Some(OsStr::new(KEY_FILE_EXTENSION)) {
+-            continue;
+-        }
+-        let index = match index_from_path(&path) {
+-            Some(index) => index,
+-            None => {
+-                tracing::warn!(path = %path.display(), "invalid index filename, skipping");
+-                continue;
+-            }
+-        };
+-        let bytes = match std::fs::read(&path) {
+-            Ok(bytes) => bytes,
+-            Err(err) => {
+-                tracing::warn!(error = ?err, path = %path.display(), "failed to read index file");
+-                continue;
+-            }
+-        };
+-        let storage = match rkyv::access::<ArchivedKeyStorage, rkyv::rancor::Error>(&bytes) {
+-            Ok(storage) => storage,
+-            Err(err) => {
+-                tracing::warn!(error = ?err, path = %path.display(), "failed to parse index file");
+-                continue;
+-            }
+-        };
+-        let value = match serde_json::from_str::<Scope>(storage.0.as_str()) {
+-            Ok(value) => value,
+-            Err(err) => {
+-                tracing::warn!(error = ?err, path = %path.display(), "failed to decode index value");
+-                continue;
+-            }
+-        };
+-        store.insert(index, value);
+-    }
+-
+-    store
++    for entry in entries {
++        match entry.map_err(anyhow::Error::from).and_then(|entry| read_scope(entry, strict)) {
++            Ok(Some((index, scope))) => {
++                if store.insert(index, scope).is_some() && strict {
++                    anyhow::bail!("multiple state files decode to the same scope");
++                }
++            }
++            Ok(None) => {}
++            Err(err) if strict => return Err(err),
++            Err(err) => tracing::warn!(error = %err, "skipped an unreadable state scope"),
++        }
++    }
++    Ok(store)
++}
++
++#[cfg(test)]
++fn load_store_from_dir(dir: &Path) -> HashMap<String, Scope> {
++    load_scopes(dir, false).expect("best-effort state loader handles read errors")
+ }
+ 
+ // Called only by the blocking flush task (or unit tests). Keep the legacy
+@@ -148,6 +146,7 @@
+     let mut buffered = writer.into_inner();
+     // BufWriter::drop hides write failures. Do not publish until flush succeeds.
+     buffered.flush()?;
++    buffered.get_ref().sync_all()?;
+     drop(buffered);
+     std::fs::rename(&temp_path, &path)?;
+     Ok(())
+@@ -195,7 +194,22 @@
+ 
+ impl KvStore {
+     pub fn new(config: Option<Value>) -> Self {
+-        tracing::debug!("Initializing KvStore with config: {:?}", config);
++        Self::open(config, false).expect("best-effort state loader handles read errors")
++    }
++
++    pub(crate) fn open(config: Option<Value>, strict: bool) -> anyhow::Result<Self> {
++        if strict {
++            let values = config.as_ref().and_then(Value::as_object)
++                .ok_or_else(|| anyhow::anyhow!("managed State requires a configured storage directory"))?;
++            if values.get("store_method").is_some_and(|v| v.as_str() != Some("file_based")) {
++                anyhow::bail!("managed State requires file-based storage");
++            }
++            let path = values.get("file_path").and_then(Value::as_str);
++            if !path.is_some_and(|p| Path::new(p).is_absolute()) {
++                anyhow::bail!("managed State requires the explicit absolute storage directory");
++            }
++        }
++        tracing::debug!("Initializing KvStore");
+         let store_method = config
+             .clone()
+             .and_then(|cfg| {
+@@ -232,6 +246,9 @@
+             "file_based" => {
+                 let dir = file_path;
+                 if let Err(err) = std::fs::create_dir_all(&dir) {
++                    if strict {
++                        return Err(err.into());
++                    }
+                     tracing::error!(error = ?err, path = %dir.display(), "failed to create storage directory");
+                 }
+                 Some(dir)
+@@ -244,7 +261,7 @@
+         };
+ 
+         let data_from_disk = match &file_store_dir {
+-            Some(dir) => load_store_from_dir(dir),
++            Some(dir) => load_scopes(dir, strict)?,
+             None => HashMap::new(),
+         };
+         let store = Arc::new(RwLock::new(data_from_disk));
+@@ -263,7 +280,7 @@
+         // nothing to persist. `spawn_save_loop` is a no-op when not file-backed.
+         kv.spawn_save_loop(interval);
+ 
+-        kv
++        Ok(kv)
+     }
+ 
+     /// (Re)start the background save loop at `interval_ms`, signalling any prior
+@@ -354,7 +371,7 @@
+         dirty: &Arc<RwLock<HashMap<String, DirtyOp>>>,
+         flush_lock: &Arc<tokio::sync::Mutex<()>>,
+         dir: &Path,
+-    ) -> anyhow::Result<()> {
++    ) -> anyhow::Result<usize> {
+         // Move the lock into the blocking task BEFORE it drains dirty intent.
+         // Aborting this future cannot let another flush overtake the writer or
+         // let shutdown return while a previous write still owns the temp file.
+@@ -363,7 +380,7 @@
+         // wait for in-flight work even if that writer has drained dirty intent.
+         // Empty ticks need neither Arc clones nor a blocking task.
+         if dirty.read().await.is_empty() {
+-            return Ok(());
++            return Ok(0);
+         }
+         let store = Arc::clone(store);
+         let dirty = Arc::clone(dirty);
+@@ -379,8 +396,9 @@
+         store: &Store,
+         dirty: &Arc<RwLock<HashMap<String, DirtyOp>>>,
+         dir: &Path,
+-    ) -> anyhow::Result<()> {
++    ) -> anyhow::Result<usize> {
+         let batch = dirty.blocking_write().drain().collect::<Vec<_>>();
++        let count = batch.len();
+         let mut failed = 0usize;
+         for (index, op) in batch {
+             // DirtyOp records work that must be retried; it may be stale by the
+@@ -404,7 +422,7 @@
+         if failed > 0 {
+             anyhow::bail!("{failed} scope(s) failed to persist and were requeued");
+         }
+-        Ok(())
++        Ok(count)
+     }
+ 
+     /// Flush pending dirty scopes to disk immediately — the shutdown path,
+@@ -412,9 +430,15 @@
+     /// No-op for in-memory stores.
+     pub async fn flush(&self) -> anyhow::Result<()> {
+         match &self.file_store_dir {
+-            Some(dir) => Self::flush_dirty(&self.store, &self.dirty, &self.flush_lock, dir).await,
++            Some(_) => self.flush_file_scopes().await.map(|_| ()),
+             None => Ok(()),
+         }
++    }
++
++    pub(crate) async fn flush_file_scopes(&self) -> anyhow::Result<usize> {
++        let dir = self.file_store_dir.as_ref()
++            .ok_or_else(|| anyhow::anyhow!("file durability requires a file-based state adapter"))?;
++        Self::flush_dirty(&self.store, &self.dirty, &self.flush_lock, dir).await
+     }
+ 
+     pub async fn set(&self, index: String, key: String, data: Value) -> StreamSetResult {
+@@ -623,10 +647,63 @@
+             .map_or(vec![], |topic| topic.keys().cloned().collect())
+     }
+ 
++    pub async fn list_page(
++        &self, scope: &str, offset: usize, limit: usize,
++    ) -> anyhow::Result<StateListPageResult> {
++        const MAX_BYTES: usize = 1_048_576;
++        anyhow::ensure!((1..=256).contains(&limit), "state::list_page limit must be between 1 and 256");
++        let store = self.store.read().await;
++        let rows = store.get(scope);
++        let total = rows.map_or(0, IndexMap::len);
++        anyhow::ensure!(offset <= total, "state::list_page offset exceeds total");
++        let mut page = StateListPageResult {
++            entries: Vec::with_capacity(limit.min(total-offset)), total, next_offset: None,
++        };
++        // Check a borrowed entry before cloning its key. StateValue only clones its Arc.
++        #[derive(serde::Serialize)]
++        struct Entry<'a> { key: &'a str, value: &'a Value }
++        let mut used = 0usize;
++        if let Some(rows) = rows {
++            for index in offset..total.min(offset.saturating_add(limit)) {
++                let (key,value) = rows.get_index(index).expect("index within stable read snapshot");
++                let separator = usize::from(!page.entries.is_empty());
++                let entry = Entry { key, value };
++                let room = MAX_BYTES.saturating_sub(used).saturating_sub(separator);
++                let Some(bytes) = crate::json_budget::size_within(&entry, room)? else { break };
++                used += bytes + separator;
++                page.entries.push(StateListPageEntry { key: key.clone(), value: StateValue(value.clone()) });
++            }
++        }
++        drop(store);
++        loop {
++            let end = offset + page.entries.len();
++            page.next_offset = (end < total).then_some(end);
++            anyhow::ensure!(end == total || end > offset, "state::list_page entry exceeds the response byte limit");
++            if crate::json_budget::size_within(&page, MAX_BYTES)?.is_some() { return Ok(page); }
++            page.entries.pop();
++        }
++    }
++
+     pub async fn list_groups(&self) -> Vec<String> {
+         let store = self.store.read().await;
+         store.keys().cloned().collect()
+     }
++}
++
++#[cfg(test)]
++#[test]
++fn managed_store_refuses_invalid_archived_json() {
++    let dir = std::env::temp_dir().join(format!("state-archived-json-{}", uuid::Uuid::new_v4()));
++    std::fs::create_dir(&dir).unwrap();
++    let file = dir.join("history.bin");
++    for json in ["{", "null", "[]"] {
++        let archived = rkyv::to_bytes::<rkyv::rancor::Error>(&KeyStorage(json.into())).unwrap();
++        std::fs::write(&file, archived.as_slice()).unwrap();
++        assert!(load_scopes(&dir, true).is_err());
++        assert_eq!(std::fs::read(&file).unwrap(), archived.as_slice());
++    }
++    std::fs::remove_file(file).unwrap();
++    std::fs::remove_dir(dir).unwrap();
+ }
+ 
+ /// The default store_method is file_based — tests that don't exercise
+--- a/state/src/structs.rs
++++ b/state/src/structs.rs
+@@ -84,6 +84,30 @@
+     fn is_referenceable() -> bool {
+         <Value as JsonSchema>::is_referenceable()
+     }
++}
++
++const fn default_page_limit() -> usize { 128 }
++
++#[derive(Debug, Clone, Deserialize, JsonSchema)]
++pub struct StateListPageInput {
++    pub scope: String,
++    #[serde(default)]
++    pub offset: usize,
++    #[serde(default = "default_page_limit")]
++    pub limit: usize,
++}
++
++#[derive(Debug, Serialize, JsonSchema)]
++pub struct StateListPageEntry {
++    pub key: String,
++    pub value: StateValue,
++}
++
++#[derive(Debug, Serialize, JsonSchema)]
++pub struct StateListPageResult {
++    pub entries: Vec<StateListPageEntry>,
++    pub total: usize,
++    pub next_offset: Option<usize>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+--- a/state/tests/e2e_state.rs
++++ b/state/tests/e2e_state.rs
+@@ -158,7 +158,7 @@
+     .expect("get missing");
+     assert_eq!(missing, Value::Null);
+ 
+-    boot.shutdown().await;
++    boot.shutdown().await.expect("state worker shutdown");
+     iii.shutdown_async().await;
+ }
+ 
+@@ -186,7 +186,7 @@
+         .expect("get");
+     assert_eq!(got, json!("hello"));
+ 
+-    boot.shutdown().await;
++    boot.shutdown().await.expect("state worker shutdown");
+     iii.shutdown_async().await;
+ }
+ 
+@@ -224,7 +224,7 @@
+         .expect("delete of missing key must not error");
+     assert_eq!(deleted_again, Value::Null);
+ 
+-    boot.shutdown().await;
++    boot.shutdown().await.expect("state worker shutdown");
+     iii.shutdown_async().await;
+ }
+ 
+@@ -282,7 +282,7 @@
+     // The failed op leaves the value untouched.
+     assert_eq!(failed["new_value"]["count"], "not-a-number");
+ 
+-    boot.shutdown().await;
++    boot.shutdown().await.expect("state worker shutdown");
+     iii.shutdown_async().await;
+ }
+ 
+@@ -363,7 +363,7 @@
+     groups.sort();
+     assert_eq!(groups, expected, "expected sorted, deduped groups");
+ 
+-    boot.shutdown().await;
++    boot.shutdown().await.expect("state worker shutdown");
+     iii.shutdown_async().await;
+ }
+ 
+@@ -443,7 +443,7 @@
+     assert_eq!(deleted["old_value"], json!({"name": "Bob"}));
+     assert_eq!(deleted["new_value"], Value::Null);
+ 
+-    boot.shutdown().await;
++    boot.shutdown().await.expect("state worker shutdown");
+     iii.shutdown_async().await;
+ }
+ 
+@@ -531,7 +531,7 @@
+         "explicit `false` condition must block its binding"
+     );
+ 
+-    boot.shutdown().await;
++    boot.shutdown().await.expect("state worker shutdown");
+     iii.shutdown_async().await;
+ }
+ 
+@@ -653,7 +653,7 @@
+     wait_for_triggers_enabled(&boot.config, Some(true)).await;
+     wait_for_max_value_bytes(&boot.config, None).await;
+ 
+-    boot.shutdown().await;
++    boot.shutdown().await.expect("state worker shutdown");
+     iii.shutdown_async().await;
+ }
+ 
+@@ -896,7 +896,7 @@
+         "private writes must not fire state triggers"
+     );
+ 
+-    boot.shutdown().await;
++    boot.shutdown().await.expect("state worker shutdown");
+     iii.shutdown_async().await;
+ }
+ 
+@@ -949,7 +949,7 @@
+         "the claims ledger never flushed to {}",
+         dir.display()
+     );
+-    boot.shutdown().await;
++    boot.shutdown().await.expect("state worker shutdown");
+     iii.shutdown_async().await;
+ 
+     // Second life: a fresh connection and a fresh boot over the same store.
+@@ -971,7 +971,7 @@
+     .expect("the restored accessor must serve without a re-claim");
+     assert_eq!(restored, Value::Null);
+ 
+-    boot2.shutdown().await;
++    boot2.shutdown().await.expect("state worker shutdown");
+     iii2.shutdown_async().await;
+     std::fs::remove_dir_all(&dir).ok();
+ }
+@@ -1077,6 +1077,6 @@
+         "{late}"
+     );
+ 
+-    boot.shutdown().await;
++    boot.shutdown().await.expect("state worker shutdown");
+     iii.shutdown_async().await;
+ }

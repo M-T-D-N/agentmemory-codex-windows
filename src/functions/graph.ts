@@ -1,7 +1,10 @@
+import type { GraphSemanticPolicy, SemanticStatus } from "./graph-semantic-result.js";
+import { getGraphGeneration, pinGraphState, readActiveGraphGeneration, resetGraphGeneration } from "../state/graph-generation.js";
 import { runtimeDiagnosticPhase } from "../telemetry/runtime-diagnostics.js";
 import { sessionLifecycleLockKey } from "./session-lifecycle.js";
 import { inObservationRecovery, registerObservationWriter, withObservationWrite } from "../state/observation-write.js";
 import type { IIIClient } from "iii-sdk";
+import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
 import { readArchiveVisibility, archiveTargetAddress, type ArchiveVisibility } from "./archive.js";
 import { prepareArchiveTargetForget } from "./archive-forget.js";
 import type {
@@ -17,7 +20,7 @@ import type {
   GraphObservationResult,
 } from "../types.js";
 import { KV, generateId } from "../state/schema.js";
-import type { StateKV } from "../state/kv.js";
+import { collectAll, type StateKV } from "../state/kv.js";
 import {
   GRAPH_EXTRACTION_SYSTEM,
 } from "../prompts/graph-extraction.js";
@@ -29,7 +32,7 @@ import { scrubRecord } from "./privacy.js";
 import { isCodexInternalAmbientText, isCodexApprovalReviewText } from "./observation-visibility.js";
 import { boundedGraphInput, graphPromptInputTokens } from "./graph-input-coverage.js";
 import { semanticGraphCatchupLimits, semanticGraphCursorsAtEnd } from "./semantic-graph-backlog.js";
-import { graphObservationComplete, graphObservationDigest, readGraphCompletionContext, type GraphCompletionContext } from "./graph-observation-result.js";
+import { graphObservationComplete, graphObservationDigest, graphSourceKeyDigest, readGraphCompletionContext, type GraphCompletionContext } from "./graph-observation-result.js";
 import { applyGraphWritePlan, prepareGraphWritePlan } from "../state/graph-write-plan.js";
 import {
   validateObservationProvenance,
@@ -59,6 +62,8 @@ import {
   paginateFromSnapshot,
   queryGraphFromSnapshotFallback,
   queryGraphFromIndex,
+  graphQueryVisibilityStable,
+  scopedGraphQueryRevision,
   queryIndexMatchesSnapshot,
   graphQueryIndexAvailable,
   queryIndexShardFor,
@@ -314,6 +319,7 @@ async function buildGraphQueryIndex(
   const manifest: GraphQueryIndexManifest = {
     version: GRAPH_QUERY_INDEX_VERSION,
     revision: 1,
+    publicationId: crypto.randomUUID(),
     provenanceVersion: 1,
     reviewRetirementVersion: 1,
     shardCount: GRAPH_QUERY_INDEX_SHARDS,
@@ -365,11 +371,17 @@ function emptySnapshot(): GraphSnapshot {
   };
 }
 
+async function snapshotForGeneration(kv: StateKV, snapshot: GraphSnapshot): Promise<GraphSnapshot> {
+  if (!snapshot.resetAt || await getGraphGeneration(kv) === null) return snapshot;
+  const { resetAt: _legacyCutoff, ...current } = snapshot;
+  return current;
+}
+
 async function readSnapshot(kv: StateKV): Promise<GraphSnapshot | null> {
   try {
     const snap = await kv.get<GraphSnapshot>(KV.graphSnapshot, SNAPSHOT_KEY);
     if (snap && typeof snap === "object" && snap.version === 1) {
-      return snap;
+      return await snapshotForGeneration(kv, snap);
     }
     return null;
   } catch (err) {
@@ -392,7 +404,7 @@ async function readSnapshotStrict(kv: StateKV): Promise<GraphSnapshot | null> {
   }
   if (raw === null || raw === undefined) return null;
   if (typeof raw === "object" && (raw as { version?: unknown }).version === 1) {
-    return raw as GraphSnapshot;
+    return snapshotForGeneration(kv, raw as GraphSnapshot);
   }
   throw new Error("Graph snapshot has unknown schema version");
 }
@@ -853,7 +865,7 @@ function mergeEdge(
   };
 }
 
-function scopedNameIndexKey(project: string, type: string, name: string): string {
+export function scopedNameIndexKey(project: string, type: string, name: string): string {
   return nameIndexKey(
     type,
     JSON.stringify([project, canonicalGraphNodeName(type, name)]),
@@ -1082,6 +1094,7 @@ async function updateGraphQueryIndexDelta(
     await kv.set(KV.graphQueryManifest, GRAPH_QUERY_INDEX_MANIFEST_KEY, {
       version: GRAPH_QUERY_INDEX_VERSION,
       revision: (priorManifest.revision ?? 0) + 1,
+      publicationId: priorManifest.publicationId ?? crypto.randomUUID(),
       ...(priorManifest.provenanceVersion === 1 ? { provenanceVersion: 1 as const } : {}),
       ...(priorManifest.reviewRetirementVersion === 1 ? { reviewRetirementVersion: 1 as const } : {}),
       shardCount: GRAPH_QUERY_INDEX_SHARDS,
@@ -1635,7 +1648,7 @@ async function purgeProjectGraph(
     if (!snap || snap.dirty) {
       throw new Error("a clean graph snapshot is required before physical purge");
     }
-    if (snap.resetAt) {
+    if (snap.resetAt || await getGraphGeneration(kv) !== null) {
       throw new Error(
         "physical purge is unavailable after a logical reset because pre-reset rows are not fully inventoried",
       );
@@ -1696,8 +1709,8 @@ async function purgeProjectGraph(
 
     const [rawNodes, rawEdges] = await withTimeout(
       Promise.all([
-        kv.list<GraphNode>(KV.graphNodes),
-        kv.list<GraphEdge>(KV.graphEdges),
+        collectAll<GraphNode>(kv, KV.graphNodes),
+        collectAll<GraphEdge>(kv, KV.graphEdges),
       ]),
       LIVE_ENUMERATION_BUDGET_MS,
       "graph-project-purge enumeration",
@@ -2120,9 +2133,9 @@ async function reconcileGraphProvenance(
     let lifecycleSnapshot: GraphSnapshot | undefined;
     const lifecycleDegrees = new Map<string, number>();
     if (action !== "detach") {
-      const nodes = await kv.list<GraphNode>(KV.graphNodes);
+      const nodes = await collectAll<GraphNode>(kv, KV.graphNodes);
       const replacements = new Map(changedTargets.map((target) => [target.id, target.after as GraphEdge]));
-      const edges = (await kv.list<GraphEdge>(KV.graphEdges)).map((edge) => replacements.get(edge.id) ?? edge);
+      const edges = (await collectAll<GraphEdge>(kv, KV.graphEdges)).map((edge) => replacements.get(edge.id) ?? edge);
       lifecycleSnapshot = buildSnapshotFromArrays(nodes, edges, snap.resetAt);
       const liveIds = new Set(nodes.filter((node) => isVisibleAfterReset(node, snap.resetAt)).map((node) => node.id));
       for (const target of changedTargets) {
@@ -2436,7 +2449,7 @@ async function upsertManualGraph(
           ],
           snap.resetAt,
         )
-      : await kv.list<GraphNode>(KV.graphNodes);
+      : await collectAll<GraphNode>(kv, KV.graphNodes);
 
     for (const input of normalizedNodes) {
       if (input.existingNodeId && !storedNodes.some((node) => node.id === input.existingNodeId)) {
@@ -2477,7 +2490,7 @@ async function upsertManualGraph(
       for (let offset = 0; offset < refs.length; offset += 100) {
         retirementRows.push(...await Promise.all(refs.slice(offset, offset + 100).map(ref => kv.get<GraphEdge>(KV.graphEdges, ref.id))));
       }
-    } else retirementRows.push(...await kv.list<GraphEdge>(KV.graphEdges));
+    } else retirementRows.push(...await collectAll<GraphEdge>(kv, KV.graphEdges));
     const retiredEdges = retirementRows.filter((edge): edge is GraphEdge => Boolean(edge && edge.reviewRetirement?.active &&
       (edge.project ?? edge.properties?.project) === project && isVisibleAfterReset({ ...edge, stale: false }, snap.resetAt)));
     const redirectNodes = new Map(storedNodes.map(node => [node.id, node]));
@@ -2692,7 +2705,7 @@ async function upsertManualGraph(
             ),
             snap.resetAt,
           )
-        : await kv.list<GraphEdge>(KV.graphEdges);
+        : await collectAll<GraphEdge>(kv, KV.graphEdges);
       for (const edge of storedEdges) {
         if (edge.stale) continue;
         const sourceNodeId = nodeRedirects.get(edge.sourceNodeId) ?? edge.sourceNodeId;
@@ -2790,8 +2803,8 @@ async function upsertManualGraph(
         );
       } else {
         finalSnapshot = buildSnapshotFromArrays(
-          await kv.list<GraphNode>(KV.graphNodes),
-          await kv.list<GraphEdge>(KV.graphEdges),
+          await collectAll<GraphNode>(kv, KV.graphNodes),
+          await collectAll<GraphEdge>(kv, KV.graphEdges),
           snap.resetAt,
         );
       }
@@ -2944,8 +2957,8 @@ export function extractGraphHeuristics(
 // (type, name) resolves through the name index and merges instead of
 // duplicating.
 //
-// #814 v2: targeted name-index lookups replace the O(n) scan over
-// `kv.list<GraphNode>(KV.graphNodes)`. At 75K nodes the list payload
+// #814 v2: targeted name-index lookups replace a full graph-node scan.
+// At 75K nodes a single list payload
 // exceeds the iii heartbeat budget and the worker dies before merge can
 // complete. Each name-index entry is a single small kv.get/set pair.
 interface GraphPersistenceContext {
@@ -2958,10 +2971,11 @@ export async function refreshImportedGraphIndexes(
 ): Promise<void> {
   if (!inObservationRecovery()) throw Error("Graph import indexes require exclusive recovery");
   const previous = await kv.get<GraphSnapshot>(KV.graphSnapshot, SNAPSHOT_KEY);
-  const snapshot = buildSnapshotFromArrays(nodes, edges, previous?.resetAt);
-  const liveNodes = nodes.filter(node => isVisibleAfterReset(node, previous?.resetAt));
+  const cutoff = (await getGraphGeneration(kv)) === null ? previous?.resetAt : undefined;
+  const snapshot = buildSnapshotFromArrays(nodes, edges, cutoff);
+  const liveNodes = nodes.filter(node => isVisibleAfterReset(node, cutoff));
   const liveIds = new Set(liveNodes.map(node => node.id));
-  const liveEdges = edges.filter(edge => isVisibleAfterReset(edge, previous?.resetAt) && liveIds.has(edge.sourceNodeId) && liveIds.has(edge.targetNodeId));
+  const liveEdges = edges.filter(edge => isVisibleAfterReset(edge, cutoff) && liveIds.has(edge.sourceNodeId) && liveIds.has(edge.targetNodeId));
   const names = new Map<string, string[]>();
   for (const node of [...liveNodes].sort((a, b) => a.id.localeCompare(b.id))) {
     const project = graphNodeProject(node);
@@ -3005,13 +3019,18 @@ export async function persistGraphDelta(
   kv: StateKV,
   nodes: GraphNode[],
   edges: GraphEdge[],
-  obsIds: string[],
+  obsIds: string[] = [],
   context: GraphPersistenceContext = {},
 ): Promise<{ newNodeCount: number; newEdgeCount: number }> {
-  return withObservationWrite(() => withKeyedLock(GRAPH_WRITE_LOCK, () => persistGraphDeltaUnlocked(kv, nodes, edges, obsIds, context)));
+  const view = await pinGraphState(kv);
+  return withObservationWrite(() => withKeyedLock(GRAPH_WRITE_LOCK, () => withKeyedLock("graph:persist", async () => {
+    if (await getGraphGeneration(view) !== await readActiveGraphGeneration(kv)) return { newNodeCount: 0, newEdgeCount: 0 };
+    return persistGraphDeltaUnlocked(view, nodes, edges, obsIds, context);
+  })));
 }
 
-async function persistGraphDeltaUnlocked(
+/** @internal Apply to the caller's locked graph view or isolated write-plan overlay. */
+export async function persistGraphDeltaUnlocked(
   kv: StateKV,
   nodes: GraphNode[],
   edges: GraphEdge[],
@@ -3179,7 +3198,7 @@ async function persistGraphDeltaUnlocked(
 
 export const MAX_GRAPH_SOURCE_OBSERVATIONS = 32;
 
-function boundSources(previous: string[], incoming: string[]): string[] {
+export function boundSources(previous: string[], incoming: string[]): string[] {
   return [...new Set([...previous, ...incoming])];
 }
 
@@ -3302,7 +3321,7 @@ export async function compactGraphProvenance(
   }
   if (scope === undefined || scope === "history") {
     const h = await trimScope<GraphEdge>(
-      async () => (await kv.list<GraphEdge>(KV.graphEdgeHistory)).map((r) => r?.id),
+      async () => (await collectAll<GraphEdge>(kv, KV.graphEdgeHistory)).map((r) => r?.id),
       KV.graphEdgeHistory,
     );
     result.historyScanned = h.scanned;
@@ -3320,13 +3339,15 @@ export async function compactGraphProvenance(
 
 export function registerGraphFunction(
   sdk: IIIClient,
-  kv: StateKV,
+  state: StateKV,
   provider: MemoryProvider,
+  semanticPolicy?: GraphSemanticPolicy,
 ): void {
+  const kv = state;
   sdk.registerFunction("mem::graph-compact", async (data?: GraphCompactOptions) => {
     const started = Date.now();
     try {
-      const result = await compactGraphProvenance(kv, data ?? {});
+      const result = await compactGraphProvenance(await pinGraphState(state), data ?? {});
       const tookMs = Date.now() - started;
       logger.info("Graph provenance compacted", { ...result, tookMs });
       if (result.idsRemoved > 0) {
@@ -3351,17 +3372,17 @@ export function registerGraphFunction(
 
   registerObservationWriter(sdk, "mem::graph-upsert",
     async (data: ManualGraphUpsertInput) =>
-      withKeyedLock(GRAPH_WRITE_LOCK, () => upsertManualGraph(kv, data)),
+      withKeyedLock(GRAPH_WRITE_LOCK, async () => upsertManualGraph(await pinGraphState(state), data)),
   );
 
   registerObservationWriter(sdk, "mem::graph-project-purge",
     async (data: GraphProjectPurgeInput) =>
-      withKeyedLock(GRAPH_WRITE_LOCK, () => purgeProjectGraph(kv, data)),
+      withKeyedLock(GRAPH_WRITE_LOCK, async () => purgeProjectGraph(await pinGraphState(state), data)),
   );
 
   registerObservationWriter(sdk, "mem::graph-provenance-reconcile",
     async (data: GraphProvenanceReconcileInput) =>
-      withKeyedLock(GRAPH_WRITE_LOCK, () => reconcileGraphProvenance(kv, data)),
+      withKeyedLock(GRAPH_WRITE_LOCK, async () => reconcileGraphProvenance(await pinGraphState(state), data)),
   );
 
   registerObservationWriter(sdk, "mem::graph-extract",
@@ -3375,8 +3396,10 @@ export function registerGraphFunction(
       semanticHasMore?: boolean;
       semanticBootstrapDone?: boolean;
       inputTokenBudget?: number;
-    }) =>
-      withGraphWriterLock(data.deferIfBusy === true, async () => {
+    }) => {
+      const kv = await pinGraphState(state);
+      const generation = await getGraphGeneration(kv);
+      return withGraphWriterLock(data.deferIfBusy === true, async () => {
       if (!data.observations || data.observations.length === 0) {
         return { success: false, error: "No observations provided" };
       }
@@ -3460,7 +3483,7 @@ export function registerGraphFunction(
         if (preparationResult) return preparationResult;
       }
 
-      if (provider.name === "local-qwen" && project && sessionId && isGraphExtractionEnabled()
+      if (semanticPolicy?.kind !== "unavailable" && provider.name === "local-qwen" && project && sessionId && isGraphExtractionEnabled()
           && observations.some(observation => !isCodexInternalAmbientText(observation.narrative))
           && !provider.getRuntimeInfo?.() && provider.probe) {
         try { await provider.probe(); }
@@ -3525,10 +3548,15 @@ export function registerGraphFunction(
         });
       }
 
-      const llmEnabled =
-        isGraphExtractionEnabled() &&
-        !provider.name.includes("noop") &&
-        (provider.name !== "local-qwen" || Boolean(project && sessionId));
+      const requested = isGraphExtractionEnabled();
+      const graphRoute = semanticPolicy?.kind === "graph-only" ? semanticPolicy.route : undefined;
+      const requiresProvenance = Boolean(graphRoute) || provider.name === "local-qwen";
+      const llmEnabled = requested && (semanticPolicy ? Boolean(graphRoute) : !provider.name.includes("noop"))
+        && (!requiresProvenance || Boolean(project && sessionId));
+      const runModel = (prompt: string) => graphRoute
+        ? graphRoute.graph(GRAPH_EXTRACTION_SYSTEM, prompt)
+        : provider.compress(GRAPH_EXTRACTION_SYSTEM, prompt);
+      let semanticStatus: SemanticStatus = requested ? "not_available" : "not_requested";
       let llmError: string | undefined;
       let semanticCompleted = false;
       let semanticChunkCompleted = false;
@@ -3536,16 +3564,13 @@ export function registerGraphFunction(
       if (llmEnabled && !onlyExcludedObservations) {
         const prompt = bounded.prompt;
         try {
-          const response = await provider.compress(
-            GRAPH_EXTRACTION_SYSTEM,
-            prompt,
-          );
+          const response = await runModel(prompt);
           let parsed: ReturnType<typeof parseGraphXml>;
           try {
             parsed = parseGraphXml(response, obsIds);
           } catch (parseError) {
             const regenerateFromSource = singleSourceCitationRegeneration(parseError, obsIds);
-            if (provider.name !== "local-qwen" || (!regenerateFromSource && !repairableGraphXmlError(parseError))) {
+            if ((!graphRoute && provider.name !== "local-qwen") || (!regenerateFromSource && !repairableGraphXmlError(parseError))) {
               throw parseError;
             }
             const repairPrompt = regenerateFromSource
@@ -3553,7 +3578,7 @@ export function registerGraphFunction(
               : graphXmlRepairPrompt(response, parseError, obsIds);
             if (inputBudget && graphPromptInputTokens(repairPrompt) > inputBudget) throw parseError;
             semanticRepairAttempted = true;
-            const repaired = await provider.compress(GRAPH_EXTRACTION_SYSTEM, repairPrompt);
+            const repaired = await runModel(repairPrompt);
             parsed = parseGraphXml(repaired, obsIds, true,
               regenerateFromSource ? SINGLE_SOURCE_CITATION_ALIAS : undefined);
           }
@@ -3576,9 +3601,14 @@ export function registerGraphFunction(
           })));
           semanticChunkCompleted = true;
           semanticCompleted = !chunkIncomplete;
+          semanticStatus = semanticCompleted ? "completed" : "unknown";
         } catch (err) {
-          llmError = err instanceof Error ? err.message : String(err);
-          if (llmError.startsWith("local_qwen_deferred:")) logger.info("Semantic graph extraction deferred", { reason: llmError });
+          semanticStatus = "unknown";
+          if (graphRoute) {
+            try { semanticStatus = graphRoute.classifyFailure(err); } catch { /* unclassified transport failure */ }
+          }
+          llmError = graphRoute ? semanticStatus : err instanceof Error ? err.message : String(err);
+          if (semanticStatus === "foreground_deferred" || llmError.startsWith("local_qwen_deferred:")) logger.info("Semantic graph extraction deferred", { reason: llmError });
           else logger.error("LLM graph extraction failed", { error: llmError });
         }
       }
@@ -3596,19 +3626,24 @@ export function registerGraphFunction(
         if (completion) {
           const current = await kv.get<Session>(KV.sessions, sessionId);
           if (!current || current.project !== project || current.semanticGraphCompletionVersion !== 1) throw Error("Graph completion session changed");
+          const verifiedInputs: CompressedObservation[] = [];
           for (const observation of processingObservations) {
             const official = await kv.get<CompressedObservation>(KV.observations(sessionId), observation.id);
             const sanitized = official && sanitizeCodexProcessingObservation(official);
-            if (!sanitized || graphObservationDigest(sanitized) !== graphObservationDigest(observation)) throw Error("Graph input changed during extraction");
+            if (!sanitized || sanitized.codexSource?.key !== observation.codexSource?.key ||
+                graphObservationDigest(sanitized) !== graphObservationDigest(observation)) throw Error("Graph input changed during extraction");
+            verifiedInputs.push(sanitized);
           }
           const completedAt = new Date().toISOString();
           const analyzer = onlyExcludedObservations ? excludedAnalyzer : provider.getRuntimeInfo?.()?.fingerprint ?? provider.name;
           const epoch = completion.epoch;
           const prepared = await prepareGraphWritePlan(kv, async store => {
             const result = await persist(store as StateKV);
-            if (processingCompleted || semanticChunkCompleted) for (const observation of processingObservations) {
+            if (processingCompleted || semanticChunkCompleted) for (const observation of verifiedInputs) {
+              const sourceKeyDigest = graphSourceKeyDigest(observation);
               const row: GraphObservationResult = { version: 1, id: observation.id, sessionId, project,
-                inputDigest: graphObservationDigest(observation), graphEpoch: epoch, completedAt, analyzer,
+                inputDigest: graphObservationDigest(observation), ...(sourceKeyDigest ? { sourceKeyDigest } : {}),
+                graphEpoch: epoch, completedAt, analyzer,
                 outcome: excludedObservationIds.includes(observation.id) ? "excluded" : "extracted",
                 ...(bounded.coverage && !excludedObservationIds.includes(observation.id) ? { coverage: bounded.coverage } : {}) };
               await store.set(KV.graphObservationResults(sessionId), observation.id, row);
@@ -3718,6 +3753,7 @@ export function registerGraphFunction(
           processingCompleted,
           ...(excludedObservationIds.length ? { excludedObservationIds, exclusionReason } : {}),
           semanticCompleted,
+          ...(semanticPolicy ? { semanticStatus } : {}),
           semanticRepairAttempted,
           ...(llmError ? { semanticError: llmError.slice(0, 1000) } : {}),
           ...(provider.getRuntimeInfo?.()
@@ -3741,6 +3777,7 @@ export function registerGraphFunction(
           newNodes: newNodeCount,
           newEdges: newEdgeCount,
           semanticCompleted,
+          ...(semanticPolicy ? { semanticStatus } : {}),
           semanticRepairAttempted,
           ...(llmError ? { semanticError: llmError } : {}),
         };
@@ -3750,7 +3787,13 @@ export function registerGraphFunction(
         return { success: false, error: msg };
       }
       };
-      if (!sessionId) return persistExtraction();
+      const publish = () => withKeyedLock("graph:persist", async () => {
+        if (generation !== await readActiveGraphGeneration(state)) {
+          return { success: false, processingCompleted: false, semanticCompleted: false, skipped: "graph_generation_changed" };
+        }
+        return persistExtraction();
+      });
+      if (!sessionId) return publish();
       return withKeyedLock(sessionLifecycleLockKey(sessionId), async () => {
         try {
           await validateObservationProvenance(kv, {
@@ -3759,9 +3802,10 @@ export function registerGraphFunction(
         } catch (error) {
           return { success: false, error: error instanceof Error ? error.message : String(error), skipped: "source_deleted", nodesAdded: 0, edgesAdded: 0, newNodes: 0, newEdges: 0, semanticCompleted: false, semanticRepairAttempted };
         }
-        return persistExtraction();
+        return publish();
       });
-      }),
+      });
+    },
   );
 
   // #753: every branch now applies a default cap and reports the
@@ -3772,6 +3816,7 @@ export function registerGraphFunction(
   // graph tab silently blank.
   sdk.registerFunction("mem::graph-query",
     async (data: GraphQueryInput): Promise<GraphQueryResult> => {
+      const kv = await pinGraphState(state);
       const maxDepth = Math.min(data.maxDepth || 3, 5);
       const { limit, offset } = resolvePagination(data.limit, data.offset);
       const requestedProject =
@@ -3857,7 +3902,15 @@ export function registerGraphFunction(
             indexed.rebuilt,
             queryArchive,
             querySources,
+            Boolean(project),
           );
+          if (project && !await graphQueryVisibilityStable(kv, queryArchive, querySources)) {
+            return {
+              nodes: [], edges: [], depth: 0, totalNodes: 0, totalEdges: 0, limit, offset, totalsExact: false,
+              ...(result.edgeInventory ? { edgeInventory: [], edgeInventoryExact: false, edgeTruncated: true } : {}),
+              warning: result.edgeInventory ? "Graph changed during exact edge pagination; retry this edge page." : "Graph visibility changed; retry this query.",
+            };
+          }
           const [currentSnapshot, currentManifest] = await Promise.all([
             readSnapshot(kv),
             readGraphQueryIndexManifest(kv),
@@ -3865,8 +3918,14 @@ export function registerGraphFunction(
           if (currentSnapshot &&
               queryIndexMatchesSnapshot(currentManifest, currentSnapshot) &&
               queryIndexMatchesSnapshot(currentManifest, indexed.snapshot) &&
+              currentManifest.publicationId === indexed.manifest.publicationId &&
               currentManifest.revision === indexed.manifest.revision) {
-            return result;
+            if (!project) return result;
+            const generation = await getGraphGeneration(kv);
+            const graphEpoch = generation === null ? indexed.snapshot.resetAt ?? "" : "generation:" + generation;
+            const totalsExact = result.totalsExact !== false && !result.warning;
+            const graphRevision = totalsExact ? scopedGraphQueryRevision(project, graphEpoch, currentManifest, queryArchive) : undefined;
+            return { ...result, graphEpoch, totalsExact, ...(graphRevision ? { graphRevision } : {}) };
           }
         }
         if (attempt + 1 === GRAPH_QUERY_MAX_ATTEMPTS ||
@@ -3914,41 +3973,38 @@ export function registerGraphFunction(
     },
   );
 
-  // #814 v2: graph-stats reads the snapshot exclusively. The snapshot
-  // is maintained inline by mem::graph-extract, so for any corpus built
-  // on a post-#814 agentmemory the stats are always current without an
-  // enumeration. Legacy corpora without a snapshot get an empty
-  // envelope + a warning pointing at the snapshot-rebuild or graph-reset
-  // endpoints — never a 500.
+  // The pinned index supplies committed counts without enumerating graph rows.
+  // A clean canonical snapshot also supplies counts for stores predating the index.
   sdk.registerFunction("mem::graph-stats", async () => {
-    const snap = await readSnapshot(kv);
-    const archived = await readArchiveVisibility(kv);
-    if (snap) {
+    const kv = await pinGraphState(state);
+    const index = await getGraphIndexStatus(kv);
+    if (index && index.status === "ready" && !index.pending && !index.batchPending) {
+      const archived = kv.usesManagedState ? await readArchiveVisibility(kv) : undefined;
       return {
-        ...snap.stats,
-        fromSnapshot: true,
-        countsScope: "canonical_storage",
-        updatedAt: snap.updatedAt,
-        ...(archived.hasArchivedGraph ? { includesArchived: true } : {}),
-        ...(snap.dirty
-          ? {
-              warning:
-                "Snapshot is marked dirty (write was in-flight when read). " +
-                "Counts are eventually consistent.",
-            }
-          : {}),
+        ...(archived?.hasArchivedGraph ? { includesArchived: true } : {}),
+        totalNodes: index.nodes, totalEdges: index.edges,
+        nodesByType: index.nodesByType, edgesByType: index.edgesByType,
+        countsScope: "canonical_storage", fromSnapshot: false, fromIndex: true, available: true,
+        coverage: index.incompleteRecords ? "partial" : "complete",
+        updatedAt: index.updatedAt,
+        ...(index.incompleteRecords || index.otherTypes ? {
+          warning: "Counts describe indexed live records; oversized projections may be incomplete and unrecognized types are grouped under other.",
+        } : {}),
       };
     }
+    if (!index) {
+      const snap = await readSnapshot(kv);
+      if (snap && !snap.dirty && !snap.pendingMutation) {
+        const archived = await readArchiveVisibility(kv);
+        return { ...snap.stats, fromSnapshot: true, fromIndex: false, available: true,
+          countsScope: "canonical_storage", updatedAt: snap.updatedAt,
+          ...(archived.hasArchivedGraph ? { includesArchived: true } : {}) };
+      }
+    }
     return {
-      totalNodes: 0,
-      totalEdges: 0,
-      nodesByType: {},
-      edgesByType: {},
-      fromSnapshot: false,
-      warning:
-        "No graph snapshot available. Run POST /agentmemory/graph/snapshot-rebuild " +
-        "(safe up to ~25K nodes) or POST /agentmemory/graph/reset to wipe " +
-        "and let future extracts repopulate.",
+      totalNodes: null, totalEdges: null, nodesByType: {}, edgesByType: {},
+      fromSnapshot: false, fromIndex: false, available: false, coverage: "unknown",
+      warning: "Graph index counts are unavailable. Run agentmemory graph-index status; legacy stores require an explicit migration.",
     };
   });
 
@@ -3958,6 +4014,7 @@ export function registerGraphFunction(
   registerObservationWriter(sdk, "mem::graph-snapshot-rebuild",
     async (data?: { force?: boolean; onlyIfIndexUnavailable?: boolean }) =>
       withGraphWriterLock(data?.onlyIfIndexUnavailable === true, async () => {
+      const kv = await pinGraphState(state);
       // Recheck after acquiring the writer lock: an intervening writer or
       // operator rebuild may already have restored the exact index.
       if (data?.onlyIfIndexUnavailable === true && await graphQueryIndexAvailable(kv)) {
@@ -4015,7 +4072,7 @@ export function registerGraphFunction(
         const budget = { bytes: 0 };
         const [nodes, edges] = paged
           ? [await readRebuildPages<GraphNode>(kv, KV.graphNodes, budget), await readRebuildPages<GraphEdge>(kv, KV.graphEdges, budget)]
-          : await withTimeout(Promise.all([kv.list<GraphNode>(KV.graphNodes), kv.list<GraphEdge>(KV.graphEdges)]),
+          : await withTimeout(Promise.all([collectAll<GraphNode>(kv, KV.graphNodes), collectAll<GraphEdge>(kv, KV.graphEdges)]),
             LIVE_ENUMERATION_BUDGET_MS, "graph-snapshot-rebuild enumeration");
 
       if (!paged && nodes.length > REBUILD_SAFE_NODE_CEILING) {
@@ -4160,47 +4217,15 @@ export function registerGraphFunction(
   // read by any post-#816 code path. Cleanup is deferred to a future
   // chunked-vacuum job; #816's broken vacuum-via-list strategy is
   // what we are leaving behind here.
-  registerObservationWriter(sdk, "mem::graph-reset", async () =>
-    withKeyedLock(GRAPH_WRITE_LOCK, async () => {
-      const started = Date.now();
-      // Stamp resetAt=now on the empty snapshot. Future
-      // mem::graph-extract calls compare each name-index lookup's
-      // existing node `createdAt` against this timestamp; anything
-      // older counts as an orphan and is dropped from the merge path,
-      // forcing extract to write a fresh row instead of reconnecting
-      // to a pre-reset entry.
-      const resetSnapshot: GraphSnapshot = {
-        ...emptySnapshot(),
-        resetAt: new Date().toISOString(),
-      };
-      await kv.set(KV.graphSnapshot, SNAPSHOT_KEY, resetSnapshot);
-      await runStateWrites(
-        Array.from({ length: GRAPH_QUERY_INDEX_SHARDS }, (_, shard) => () =>
-          kv.set(
-            KV.graphQueryDocuments,
-            graphQueryProvenanceShardKey(shard),
-            {} satisfies GraphQueryProvenanceShard,
-          )
-        ),
-      );
-      await kv.set(KV.graphQueryManifest, GRAPH_QUERY_INDEX_MANIFEST_KEY, {
-        version: GRAPH_QUERY_INDEX_VERSION,
-        revision: 1,
-        provenanceVersion: 1,
-        shardCount: GRAPH_QUERY_INDEX_SHARDS,
-        totalNodes: 0,
-        totalEdges: 0,
-        updatedAt: resetSnapshot.updatedAt,
-        dirty: false,
-        resetAt: resetSnapshot.resetAt,
-      } satisfies GraphQueryIndexManifest);
-      const counts: Record<string, number> = {
-        [KV.graphSnapshot]: 1,
-        [KV.graphQueryManifest]: 1,
-      };
-      const tookMs = Date.now() - started;
-      logger.info("Graph state reset", { counts, tookMs });
-      return { success: true, cleared: counts, tookMs };
-    }),
-  );
+  registerObservationWriter(sdk, "mem::graph-reset", async () => {
+    const started = Date.now();
+    const now = new Date().toISOString();
+    const snapshot = { ...emptySnapshot(), updatedAt: now, dirty: false };
+    await withKeyedLock("graph:persist", () => resetGraphGeneration(kv, snapshot, async fresh => {
+      await buildGraphQueryIndex(fresh, [], [], snapshot);
+    }));
+    return { success: true, resetMode: "generation", physicalStorageRetained: true,
+      message: "The active graph generation is empty. This reset does not reclaim disk space.", cleared: { [KV.graphSnapshot]: 1, [KV.graphQueryManifest]: 1 },
+      tookMs: Date.now() - started };
+  });
 }

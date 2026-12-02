@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { beforeAll, describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   evaluateStatus,
@@ -9,15 +9,16 @@ import {
   singleFlight,
   type StatusInputs,
 } from "../src/functions/status.js";
+import { III_PINNED_VERSION } from "../src/version.js";
 
 function inputs(overrides: Partial<StatusInputs> = {}): StatusInputs {
   return {
     now: new Date("2026-09-24T12:00:00.000Z"),
     version: "0.9.29",
-    engineVersion: "0.22.1",
+    enginePinnedVersion: III_PINNED_VERSION,
     uptimeSeconds: 125,
     stateBackend: "file",
-    ports: { rest: 3111, streams: 3112, viewer: 3113 },
+    ports: { rest: 3111, viewer: 3113 },
     health: { status: "healthy", alerts: [], notes: [], connectionState: "connected" },
     circuitBreaker: { state: "closed", failures: 0 },
     functionMetrics: [],
@@ -96,6 +97,12 @@ describe("evaluateStatus", () => {
       expect(html).toContain("Graph LLM");
       expect(html).not.toContain("Add one LLM provider key");
   });
+  it("recognizes an older Windows engine pin without misreporting a live engine version", () => {
+    const report = evaluateStatus(inputs({ enginePinnedVersion: undefined, engineVersion: "0.22.1" }));
+    expect(report.service.enginePinnedVersion).toBe("0.22.1");
+    expect(report.service).not.toHaveProperty("engineVersion");
+  });
+
   it("holds the missing-observations warning while the keyword index rebuilds", () => {
     const report = evaluateStatus(
       inputs({ index: { ...inputs().index, missingObservations: 7, keywordRebuildRunning: true } }),
@@ -104,12 +111,19 @@ describe("evaluateStatus", () => {
     expect(codes(report)).toContain("keyword-index-rebuilding");
   });
 
+  it("tells a missing embedding key apart from an unchosen provider", () => {
+    const missing = evaluateStatus(inputs({ embeddingHint: "EMBEDDING_PROVIDER=voyage is set, but VOYAGE_API_KEY is not." }));
+    expect(missing.problems.map((p) => p.code)).toContain("embedding-provider-key-missing");
+    const unchosen = evaluateStatus(inputs({ embeddingHint: "A voyage key is present, but cloud embeddings stay off until you choose them." }));
+    expect(unchosen.problems.map((p) => p.code)).toContain("embedding-provider-not-chosen");
+  });
+
   it("reports ok with no problems on a healthy install", () => {
     const report = evaluateStatus(inputs());
     expect(report.status).toBe("ok");
     expect(report.problems).toEqual([]);
     expect(report.graph?.ageSeconds).toBe(60);
-    expect(report.service.engineVersion).toBe("0.22.1");
+    expect(report.service.enginePinnedVersion).toBe(III_PINNED_VERSION);
   });
 
   it("surfaces the active state backend, never the URL", () => {
@@ -135,6 +149,19 @@ describe("evaluateStatus", () => {
     expect(failing[0].fix).toMatch(/LLM provider/);
   });
 
+  it("judges failures by the recent window so a fixed provider clears the warning", () => {
+    const stale = { functionId: "mem::summarize", totalCalls: 25, successCount: 10, failureCount: 15, avgLatencyMs: 900 };
+    const recovered = evaluateStatus(inputs({ functionMetrics: [{ ...stale, recent: "0111111111" }] }));
+    expect(recovered.problems.filter((p) => p.code === "function-failing")).toHaveLength(0);
+    const failing = evaluateStatus(inputs({ functionMetrics: [{ ...stale, recent: "1111100000" }] }));
+    const [problem] = failing.problems.filter((p) => p.code === "function-failing");
+    expect(problem.message).toBe("mem::summarize failed 5 of the last 10 calls (50%).");
+    expect(problem.fix).toContain("/agentmemory/metrics/reset");
+    expect(renderStatusHtml(failing, "nonce")).toContain("<td>25</td><td>15</td><td>50% of the last 10</td>");
+    const lifetime = evaluateStatus(inputs({ functionMetrics: [stale] }));
+    expect(renderStatusHtml(lifetime, "nonce")).toContain("<td>25</td><td>15</td><td>60%</td>");
+  });
+
   it("escalates to error when the provider circuit breaker is open or health is critical", () => {
     expect(evaluateStatus(inputs({ circuitBreaker: { state: "open", failures: 5 } })).status).toBe("error");
     expect(codes(evaluateStatus(inputs({ circuitBreaker: { state: "open", failures: 5 } })))).toContain(
@@ -155,16 +182,82 @@ describe("evaluateStatus", () => {
     expect(problem?.fix).toMatch(/Restart agentmemory/);
   });
 
+  const idleCapture = {
+    policy: { maxAttempts: 5, retryIntervalMs: 10_000, dedupRetentionHours: 168, inboxMax: 10_000, deadMax: 1000, eventsMax: 100_000 },
+    inbox: { pending: 0, retrying: 0, dead: 0, oldestAcceptedAt: null, nextAttemptAt: null, lastError: null },
+    sinceStart: { accepted: 0, completed: 0, duplicates: 0, retried: 0, recovered: 0, deadLettered: 0, rejected: 0, pruned: 0 },
+    lastSweepAt: null,
+    lastPruneAt: null,
+    lastBootDrain: null,
+    spool: [],
+  } as unknown as NonNullable<StatusInputs["capture"]>;
+
+  it("warns when no hook has ever reached the server", () => {
+    const report = evaluateStatus(inputs({ index: { ...inputs().index, sessions: 0 }, capture: idleCapture }));
+    expect(codes(report)).toEqual(["no-hook-capture"]);
+    expect(report.status).toBe("warn");
+    const problem = report.problems[0];
+    expect(problem.message).toMatch(/No capture has been observed yet/);
+    expect(problem.fix).toMatch(/^Run one agent session/);
+    expect(problem.message).toMatch(/long-term memories only when it calls memory_save/);
+    expect(problem.fix).toMatch(/supports hooks or an agentmemory plugin/);
+    expect(problem.fix).toMatch(/--with-hooks/);
+  });
+
+  it("skips the no-hook warning while hook captures are in flight or the session count is unknown", () => {
+    const capture = idleCapture;
+    const empty = { ...inputs().index, sessions: 0 };
+    expect(codes(evaluateStatus(inputs({ index: empty, capture })))).toContain("no-hook-capture");
+    const accepted = { ...capture, sinceStart: { ...capture.sinceStart, accepted: 2 } };
+    expect(codes(evaluateStatus(inputs({ index: empty, capture: accepted })))).not.toContain("no-hook-capture");
+    const pending = { ...capture, inbox: { ...capture.inbox!, pending: 1 } };
+    expect(codes(evaluateStatus(inputs({ index: empty, capture: pending })))).not.toContain("no-hook-capture");
+    expect(codes(evaluateStatus(inputs({ index: { ...empty, sessions: null }, capture })))).not.toContain("no-hook-capture");
+  });
+
+  it("does not diagnose missing hooks when the capture check is unavailable", () => {
+    const report = evaluateStatus(inputs({ index: { ...inputs().index, sessions: 0 }, capture: null }));
+    expect(codes(report)).toContain("capture-check-unavailable");
+    expect(codes(report)).not.toContain("no-hook-capture");
+  });
+
+  it("does not diagnose missing hooks when the capture inbox could not be read", () => {
+    const capture = { ...idleCapture, inbox: null };
+    const report = evaluateStatus(inputs({ index: { ...inputs().index, sessions: 0 }, capture }));
+    expect(codes(report)).toContain("capture-check-unavailable");
+    expect(codes(report)).not.toContain("no-hook-capture");
+    expect(report.status).not.toBe("ok");
+  });
+
+  it("does not diagnose missing hooks when the capture spool could not be read", () => {
+    const spool = [{ path: "/tmp/spool/x.jsonl", records: 0, unreadable: true, stats: { dropped: 0, lastDropAt: null } }] as unknown as NonNullable<StatusInputs["capture"]>["spool"];
+    const report = evaluateStatus(inputs({ index: { ...inputs().index, sessions: 0 }, capture: { ...idleCapture, spool } }));
+    expect(codes(report)).toContain("capture-check-unavailable");
+    expect(codes(report)).not.toContain("no-hook-capture");
+    expect(report.status).not.toBe("ok");
+    expect(report.problems.find((p) => p.code === "capture-check-unavailable")?.fix).toContain("can read /tmp/spool/x.jsonl");
+  });
+
   it("notes when the index check timed out instead of claiming the index is fine", () => {
     const report = evaluateStatus(inputs({ index: { ...inputs().index, missingObservations: null, sessions: null } }));
     expect(codes(report)).toEqual(["index-check-unavailable"]);
     expect(report.status).toBe("info");
   });
 
-  it("reports an incomplete BM25 rebuild as an error", () => {
-    const report = evaluateStatus(inputs({ index: { ...inputs().index, bm25Incomplete: true } }));
+  it.each([0, 6])("reports searchable coverage after an incomplete rebuild with %i retained documents", bm25Documents => {
+    const report = evaluateStatus(inputs({ index: { ...inputs().index, bm25Documents, bm25Incomplete: true } }));
     expect(report.status).toBe("error");
-    expect(codes(report)).toContain("bm25-rebuild-incomplete");
+    const problem = report.problems.find(item => item.code === "bm25-rebuild-incomplete");
+    expect(problem?.message).toContain(bm25Documents ? "previous index of 6 documents" : "no searchable documents");
+    expect(problem?.fix).toContain(bm25Documents ? "restart AgentMemory" : "manual search with an empty index");
+  });
+
+  it("reports the failed session count and next background retry for an incomplete BM25 rebuild", () => {
+    const report = evaluateStatus(inputs({ index: { ...inputs().index, bm25Incomplete: true, bm25FailedSessions: 12, bm25NextRetryAt: "2026-11-11T10:00:30.000Z" } }));
+    const problem = report.problems.find((p) => p.code === "bm25-rebuild-incomplete");
+    expect(problem?.message).toContain("12 sessions failed to load");
+    expect(problem?.message).toContain("next retry at 2026-11-11T10:00:30.000Z");
+    expect(problem?.fix).toMatch(/retries the failed loads in the background/);
   });
 
   it("notes a pending vector backfill without raising the overall status", () => {
@@ -225,6 +318,58 @@ describe("evaluateStatus", () => {
     const report = evaluateStatus(inputs({ provider: "noop" }));
     expect(report.status).toBe("info");
     expect(report.problems[0].code).toBe("no-llm-provider");
+  });
+
+  it("reports graph migration separately from empty graph data and snapshot rebuilds", () => {
+    const report = evaluateStatus(inputs({ graph: { fromSnapshot: false }, graphIndex: {
+      state: "needs-migration", ready: false, coverage: "unknown", action: "Run graph-index migrate --allow-legacy-scan",
+    } }));
+    expect(codes(report)).toEqual(["graph-index-not-ready"]);
+    expect(report.problems[0].fix).toContain("--allow-legacy-scan");
+    expect(renderStatusHtml(report, "n")).toContain("needs-migration, unknown coverage");
+  });
+
+  it("preserves unknown graph counts instead of displaying an empty graph", () => {
+    const report = evaluateStatus(inputs({ graph: { totalNodes: null, totalEdges: null, available: false, coverage: "unknown", fromIndex: false }, graphIndex: {
+      state: "needs-migration", ready: false, coverage: "unknown",
+    } }));
+    expect(report.graph).toMatchObject({ totalNodes: null, totalEdges: null, available: false });
+    const html = renderStatusHtml(report, "n");
+    expect(html).toContain("<th>Nodes / edges</th><td>unknown / unknown</td>");
+    expect(html).not.toContain("<th>Nodes / edges</th><td>0 / 0</td>");
+    const empty = evaluateStatus(inputs({ graph: { totalNodes: 0, totalEdges: 0, available: true, fromIndex: true } }));
+    expect(renderStatusHtml(empty, "n")).toContain("<th>Nodes / edges</th><td>0 / 0</td>");
+  });
+
+  it("surfaces partial and unavailable graph indexes without claiming complete coverage", () => {
+    const partial = evaluateStatus(inputs({ graphIndex: { state: "ready", ready: true, coverage: "partial", incompleteRecords: 3, action: "Inspect oversized records" } }));
+    expect(codes(partial)).toEqual(["graph-index-partial"]);
+    expect(partial.status).toBe("warn");
+    expect(partial.problems[0].message).toContain("3 graph records");
+    expect(codes(evaluateStatus(inputs({ graphIndex: null })))).toEqual(["graph-index-unavailable"]);
+  });
+
+  it("reports a single-scope graph index data file that nears the state worker save limit", () => {
+    const ready = { state: "ready" as const, ready: true, coverage: "complete" as const };
+    expect(evaluateStatus(inputs({ graphIndex: { ...ready, singleScopeBytes: 100 * 1024 * 1024 } })).problems).toEqual([]);
+    const growing = evaluateStatus(inputs({ graphIndex: { ...ready, singleScopeBytes: 600 * 1024 * 1024 } }));
+    expect(codes(growing)).toEqual(["graph-index-scope-limit"]);
+    expect(growing.status).toBe("warn");
+    expect(growing.problems[0].message).toContain("600 MiB");
+    const stuck = evaluateStatus(inputs({ graphIndex: { ...ready, singleScopeBytes: 1_073_666_728 } }));
+    expect(codes(stuck)).toEqual(["graph-index-scope-limit"]);
+    expect(stuck.status).toBe("error");
+    expect(stuck.problems[0].message).toContain("at or near the 1 GiB limit");
+    expect(stuck.problems[0].message).not.toContain("lost");
+    expect(stuck.problems[0].fix).toContain("graph-index migrate --allow-legacy-scan");
+    const building = evaluateStatus(inputs({ graphIndex: { state: "building", ready: false, coverage: "unknown", action: "wait", singleScopeBytes: 1_070_683_736 } }));
+    expect(codes(building)).toEqual(["graph-index-not-ready", "graph-index-scope-limit"]);
+    expect(building.status).toBe("error");
+  });
+
+  it("does not recommend legacy snapshot scans for an index-backed graph", () => {
+    const report = evaluateStatus(inputs({ graph: { fromIndex: true, totalNodes: 12, totalEdges: 2, updatedAt: "2020-01-01T00:00:00Z" }, graphIndex: { state: "ready", ready: true, coverage: "complete" } }));
+    expect(report.problems).toEqual([]);
   });
 
   it("reports a frozen legacy audit log only when the migration left it in place", () => {
@@ -377,6 +522,19 @@ describe("singleFlight", () => {
 });
 
 describe("renderStatusHtml", () => {
+  it("names the LLM route instead of the bare word llm", () => {
+    const report = evaluateStatus(inputs({ llmRoute: "openai · deepseek/deepseek-v4.1-flash:floor · openrouter.ai" }));
+    expect(report.provider.llm).toBe("llm");
+    expect(report.provider.route).toBe("openai · deepseek/deepseek-v4.1-flash:floor · openrouter.ai");
+    expect(renderStatusHtml(report, "n")).toContain("openai · deepseek/deepseek-v4.1-flash:floor · openrouter.ai");
+  });
+
+  it("reports no route without an LLM", () => {
+    const report = evaluateStatus(inputs({ provider: "noop", llmRoute: "stale" }));
+    expect(report.provider.route).toBeNull();
+    expect(renderStatusHtml(report, "n")).toContain("none configured");
+  });
+
   it("escapes every server-provided string and carries no script", () => {
     const report = evaluateStatus(
       inputs({
@@ -485,9 +643,23 @@ describe("prefersHtml", () => {
 });
 
 describe("status wiring", () => {
-  const api = readFileSync("src/triggers/api.ts", "utf-8");
-  const viewer = readFileSync("src/viewer/index.html", "utf-8");
-  const index = readFileSync("src/index.ts", "utf-8");
+  let api: string;
+  let viewer: string;
+  let index: string;
+  beforeAll(() => {
+    api = readFileSync("src/triggers/api.ts", "utf-8");
+    viewer = readFileSync("src/viewer/index.html", "utf-8");
+    index = readFileSync("src/index.ts", "utf-8");
+  });
+
+  it("labels the reported build pin as pinned instead of claiming a live engine version", () => {
+    expect(api).toMatch(/enginePinnedVersion: III_PINNED_VERSION/);
+    expect(api).not.toMatch(/engineVersion: III_PINNED_VERSION/);
+    expect(viewer).toContain("engine pinned ' + r.service.enginePinnedVersion");
+    const report = evaluateStatus(inputs({ enginePinnedVersion: "0.24.6" }));
+    expect(report.service.enginePinnedVersion).toBe("0.24.6");
+    expect(report.service).not.toHaveProperty("engineVersion");
+  });
 
   it("registers GET /agentmemory/status behind the same auth check as the other endpoints", () => {
     expect(api).toMatch(/registerFunction\("api::status",\s*async \(req: HttpRequest\): Promise<Response> => \{\s*const authErr = checkAuth\(req, secret\);/);
@@ -497,13 +669,14 @@ describe("status wiring", () => {
 
   it("time-boxes every status probe so a slow store cannot hang the page", () => {
     const reporter = api.slice(api.indexOf("export function createStatusReporter"), api.indexOf("export function createConsolidationStatusReader"));
-    expect(reporter.match(/valueWithin\(/g)?.length).toBe(7);
+    expect(reporter.match(/valueWithin\(/g)?.length).toBe(8);
     expect(reporter).toContain("valueWithin(deps.nativeCapture(options.nativeSelection), STATUS_CHECK_TIMEOUT_MS)");
+    expect(reporter).toContain("valueWithin(getGraphIndexMigrationStatus(kv), STATUS_CHECK_TIMEOUT_MS)");
     expect(reporter).toMatch(/valueWithin\(scan\.run\(\), STATUS_CHECK_TIMEOUT_MS\)/);
     expect(api).toMatch(/run: singleFlight\(async \(\) => \{\s*const value = await findUnindexedObservations\(kv\);/);
     const handler = api.slice(api.indexOf('registerFunction("api::status"'), api.indexOf('function_id: "api::status"'));
     expect(reporter).toMatch(/valueWithin\(\s*kv\.get<AuditMigrationState>\(KV\.auditMonths, AUDIT_MIGRATION_STATE_KEY\),\s*STATUS_CHECK_TIMEOUT_MS,\s*\)/);
-    expect(handler).toMatch(/\.\.\.await statusReport\(\{ nativeSelection: selection \}\)/);
+    expect(handler).toContain("await statusReport({ nativeSelection: selection })");
   });
 
   it("streams the same report to the viewer on every health tick and in the snapshot", () => {
@@ -525,7 +698,7 @@ describe("status wiring", () => {
 
   it("reports the active state backend from config, not a hardcoded value", () => {
     expect(api).toMatch(/stateBackend: kv.backend === "redis" \? "redis" : "file"/);
-    expect(index).toContain("new StateKV(sdk, { backend: getStateBackend(), requireDurability:");
+    expect(index).toContain("new StateKV(sdk, { backend: getStateBackend(),");
   });
 
   it("the viewer has a Health tab that reads the status report", () => {
@@ -553,6 +726,18 @@ describe("markLlmFunctions", () => {
 
   it("leaves every function on when an LLM provider is configured", () => {
     expect(markLlmFunctions(metrics, "llm").some((m) => m.offWithoutLlm)).toBe(false);
+  });
+});
+
+describe("vector backfill pause reason", () => {
+  it("names the reason in the fix and on the status page", () => {
+    const reason = "Vector recovery did not start for this run.";
+    const report = evaluateStatus(
+      inputs({ index: { ...inputs().index, pendingVectorBackfill: 7, vectorBackfillState: "paused", vectorBackfillReason: reason } }),
+    );
+    const [pending] = report.problems.filter((p) => p.code === "index-vector-backfill-pending");
+    expect(pending.fix).toContain(`Backfill is paused. ${reason}`);
+    expect(renderStatusHtml(report, "nonce")).toContain(`paused, retried on the next start. ${reason}`);
   });
 });
 

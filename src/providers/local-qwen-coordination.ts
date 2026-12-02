@@ -1,3 +1,4 @@
+import { LocalQwenDeferred } from "./local-qwen-outcome.js";
 import { execFile } from "node:child_process";
 import { win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,7 +15,7 @@ export async function invokeQwenCoordination(request: Record<string, unknown>): 
   env.PSMODULEPATH = win32.join(systemRoot, "System32/WindowsPowerShell/v1.0/Modules");
   const script = fileURLToPath(new URL("./local-qwen-coordination.ps1", import.meta.url));
   return new Promise((resolve, reject) => {
-    const child = execFile(executable, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script],
+    const child = execFile(executable, ["-NoProfile", "-NonInteractive", "-File", script],
       { env, windowsHide: true, timeout: 10000, maxBuffer: 16384, encoding: "utf8" }, (error, stdout) => {
         if (error) { reject(Object.assign(Error("local_qwen_coordination_process_failed"), { code: "EIO", operationOutcomeUnknown: true })); return; }
         let result: Record<string, any>;
@@ -23,7 +24,9 @@ export async function invokeQwenCoordination(request: Record<string, unknown>): 
         if (result?.ok !== true) {
           const reason = typeof result?.reason === "string" && /^[a-z_]{1,64}$/.test(result.reason) ? result.reason : "unknown";
           const deferred = ["lease_busy", "foreground_requested", "coordination_busy"].includes(reason);
-          reject(Object.assign(Error((deferred ? "local_qwen_deferred:" : "local_qwen_coordination_failed:") + reason),
+          reject(Object.assign(request.operation === "publish" && reason === "foreground_requested"
+            ? new LocalQwenDeferred("foreground_deferred")
+            : Error((deferred ? "local_qwen_deferred:" : "local_qwen_coordination_failed:") + reason),
             { code: ["EBUSY", "EPERM", "EEXIST", "EIO"].includes(result.errorCode) ? result.errorCode : undefined, notPublished: deferred })); return;
         }
         resolve(result);

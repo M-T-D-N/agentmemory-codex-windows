@@ -15,6 +15,11 @@ export async function smokePayload(root, sourceRoot) {
   assert.equal(metadata.name, '@agentmemory/agentmemory');
   assert.equal(metadata.version, source.version);
   assert.equal(metadata.agentmemoryDownstream.version, source.agentmemoryDownstream.version);
+  for (const entry of ['index.mjs', 'index.cjs']) {
+    const path = join('node_modules', 'iii-sdk', 'dist', entry);
+    const [frozen, deployed] = await Promise.all([readFile(join(sourceRoot, path)), readFile(join(root, path))]);
+    assert(deployed.equals(frozen), `Deployed iii-sdk ${entry} differs from the frozen installation`);
+  }
   const importTarget = name => {
     const entry = metadata.exports?.[name];
     const target = typeof entry === 'string' ? entry : entry?.import;

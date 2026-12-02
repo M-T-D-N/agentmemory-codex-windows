@@ -1,5 +1,67 @@
 Set-StrictMode -Version Latest
 
+function Get-AgentMemoryInstallNodeVersion {
+    param([Parameter(Mandatory = $true)][string]$NodePath)
+    try { $output = @(& $NodePath --version 2>&1); $code = $LASTEXITCODE }
+    catch { throw 'Node.js version command failed.' }
+    if ($code -ne 0 -or $output.Count -ne 1 -or $output[0] -isnot [string]) {
+        throw 'Node.js version command failed.'
+    }
+    $version = $output[0].Trim()
+    if ($version -notmatch '^v(0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$' -or
+        $Matches[1].Length -gt 8 -or [int]$Matches[1] -lt 24) {
+        throw 'Node.js 24 or newer with a valid version response is required.'
+    }
+    return $version
+}
+
+function Assert-AgentMemoryInstallNodeIdentity {
+    param([Parameter(Mandatory = $true)]$Identity,
+          [Parameter(Mandatory = $true)][string]$NodePath)
+    $path = [IO.Path]::GetFullPath($NodePath)
+    if (-not $Identity.Handle.CanRead -or
+        -not [StringComparer]::OrdinalIgnoreCase.Equals($Identity.Path, $path)) {
+        throw 'Selected Node.js identity changed.'
+    }
+    $cursor = $path
+    while ($cursor) {
+        $item = Get-Item -Force -LiteralPath $cursor -ErrorAction Stop
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Selected Node.js path is redirected.' }
+        $cursor = [IO.Path]::GetDirectoryName($cursor)
+    }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ine $Identity.Sha256 -or
+        (Get-AgentMemoryInstallNodeVersion -NodePath $path) -cne $Identity.Version -or
+        (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ine $Identity.Sha256) {
+        throw 'Selected Node.js path, bytes or version changed.'
+    }
+}
+
+function Open-AgentMemoryInstallNodeIdentity {
+    param([Parameter(Mandatory = $true)][string]$NodePath)
+    $path = [IO.Path]::GetFullPath($NodePath)
+    if ($path -notmatch '^[A-Za-z]:\\' -or [IO.Path]::GetExtension($path) -ine '.exe') {
+        throw 'Selected Node.js must be a local executable file.'
+    }
+    $handle = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $cursor = $path
+        while ($cursor) {
+            $item = Get-Item -Force -LiteralPath $cursor -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Selected Node.js path is redirected.' }
+            $cursor = [IO.Path]::GetDirectoryName($cursor)
+        }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $digest = [BitConverter]::ToString($sha.ComputeHash($handle)).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        $identity = [pscustomobject]@{ Path = $path; Version = (Get-AgentMemoryInstallNodeVersion -NodePath $path); Sha256 = $digest; Handle = $handle }
+        Assert-AgentMemoryInstallNodeIdentity -Identity $identity -NodePath $path
+        return $identity
+    } catch {
+        $handle.Dispose()
+        throw
+    }
+}
+
 function Get-AgentMemoryServicePorts {
     param([string]$Root)
     $ports = [ordered]@{ rest = 3111; stream = 3112; viewer = 3113; mcp = 3114; engine = 49134 }

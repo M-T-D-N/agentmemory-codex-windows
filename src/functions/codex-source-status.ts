@@ -7,6 +7,22 @@ import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
 import { validateCodexSourceHolds } from "../replay/codex-source-hold.js";
 import { unresolvedCodexCapture } from "../replay/codex-unresolved-capture.js";
 
+export const codexDiscoveryCursorReasons = Object.freeze({
+  version: "native_source_cursor_invalid_version",
+  hold_mode: "native_source_cursor_invalid_hold_mode",
+  file_identity: "native_source_cursor_invalid_file_identity",
+  source_identity: "native_source_cursor_invalid_source_identity",
+  byte_offset: "native_source_cursor_invalid_byte_offset",
+  ordinal: "native_source_cursor_invalid_ordinal",
+  anchor: "native_source_cursor_invalid_anchor",
+  parser: "native_source_cursor_invalid_parser",
+});
+const discoveryReasons = new Set<string>(["unsupported_source", "unsupported_thread_source", "invalid_thread_metadata", "invalid_thread_path",
+    "existing_source_requires_reconciliation", "relocated_source_identity_changed", "returned_source_identity_changed", "returned_source_requires_reconciliation", "source_identity_changed", "native_source_missing",
+    "native_source_read_failed", "source_not_created", "native_source_read_budget_exceeded", "native_source_inventory_incomplete",
+    "native_source_correspondence_unverified", "native_source_metadata_outcome_unknown", "native_source_hold_changed", "native_source_scope_mismatch", "native_source_discovery_failed", ...Object.values(codexDiscoveryCursorReasons)]);
+export const isCodexDiscoveryReason = (value: unknown): value is string => typeof value === "string" && discoveryReasons.has(value);
+
 const reasons = new Set(["native_source_missing", "native_source_read_failed", "native_source_read_budget_exceeded", "native_capture_correspondence_changed", "native_observation_too_large", "native_source_cursor_invalid", "native_source_correspondence_changed",
   "observation_too_large", "record_exceeds_supported_size", "invalid_jsonl_record", "unsupported_response_type", "unsupported_record_type", "invalid_additional_tools_payload",
   "conflicting_final_message_identity", "conflicting_final_item_identity", "completion_without_matching_final_message",
@@ -103,6 +119,11 @@ export async function readCodexSourceStatus(kv: StateKV, owner: string, options:
     };
     for (const row of sessions) {
       const state = row.codexNativeCapture!;
+      if (state.metadataIntent !== undefined) {
+        components.reconciliationSessions++;
+        add(row, "requires_reconciliation", "native_source_metadata_outcome_unknown");
+        continue;
+      }
       const holds = validateCodexSourceHolds(state.sourceHolds, row.id);
       if (state.lastFailure && (typeof state.lastFailure !== "object" ||
           Object.keys(state.lastFailure).sort().join(",") !== "observedAt,reason" ||
@@ -183,10 +204,11 @@ export function attachCodexCaptureBatch(report: NativeCaptureReport, scheduler: 
       observedAt: typeof rawPipeline.observedAt === "string" && Number.isFinite(Date.parse(rawPipeline.observedAt)) ? rawPipeline.observedAt : null,
       discoveryCycleCompletedAt: typeof rawPipeline.discoveryCycleCompletedAt === "string" && Number.isFinite(Date.parse(rawPipeline.discoveryCycleCompletedAt)) ? rawPipeline.discoveryCycleCompletedAt : null,
       discoveryIssueCount: rawPipeline.discoveryIssueCount, discoveryTargetCount: rawPipeline.discoveryTargetCount,
-      discoveryDetailsComplete: rawPipeline.discoveryDetailsComplete === true,
+      discoveryDetailsComplete: rawPipeline.discoveryDetailsComplete === true && rawPipeline.discoveryRecords.every(row =>
+        isCodexDiscoveryReason(row.reason) && row.reason !== "native_source_discovery_failed"),
       discoveryRecords: rawPipeline.discoveryRecords.map(row => ({ sessionId: publicId(row.sessionId),
         category: ["discovery_unknown", "discovery_reconciliation"].includes(row.category) ? row.category : "discovery_unknown",
-        reason: typeof row.reason === "string" && /^[a-z_]{1,100}$/.test(row.reason) ? row.reason : "discovery_issue_unclassified",
+        reason: isCodexDiscoveryReason(row.reason) ? row.reason : "discovery_issue_unclassified",
         observedAt: typeof row.observedAt === "string" && Number.isFinite(Date.parse(row.observedAt)) ? row.observedAt : "unknown" })),
       nextOffset: Number.isSafeInteger(rawPipeline.nextOffset) && Number(rawPipeline.nextOffset) >= 0 ? rawPipeline.nextOffset : null,
     };

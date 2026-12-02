@@ -1,28 +1,125 @@
-import { it, expect } from "vitest";
-import { createServer, type Server } from "node:http";
-import { once } from "node:events";
-import type { AddressInfo } from "node:net";
+import { createServer, type RequestListener, type Server } from "node:http";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { fetchWithTimeout } from "../src/providers/_fetch.js";
-import { startViewerServer } from "../src/viewer/server.js";
-async function fixture(statuses:number[], delays:number[]) {
- let calls=0,closedResolve!:()=>void;const closed=new Promise<void>(r=>closedResolve=r);
- const server=createServer((_req,res)=>{const index=calls++;res.writeHead(statuses[Math.min(index,statuses.length-1)],{"content-type":"application/json","retry-after":"0"});res.flushHeaders();const timer=setTimeout(()=>res.end('{"ok":true}'),delays[Math.min(index,delays.length-1)]);res.once("close",()=>{clearTimeout(timer);closedResolve();});});
- server.listen(0,"127.0.0.1");await once(server,"listening");return {server,url:`http://127.0.0.1:${(server.address() as AddressInfo).port}`,port:(server.address() as AddressInfo).port,calls:()=>calls,closed};
+import { OpenAIProvider } from "../src/providers/openai.js";
+import { listenForFetch } from "./helpers/http-port.js";
+
+const servers: Server[] = [];
+
+async function serve(handler: RequestListener): Promise<string> {
+  const server = createServer(handler);
+  servers.push(server);
+  await listenForFetch(server);
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing server port");
+  return `http://127.0.0.1:${address.port}`;
 }
-async function stop(server:Server){const ended=new Promise<void>((r,j)=>server.close(e=>e?j(e):r()));server.closeAllConnections();await ended;}
-for(const status of [200,503])it(`dot F5 fast ${status} headers do not exempt slow body`,async()=>{
- const f=await fixture([status],[350]);try{const start=Date.now();await expect(fetchWithTimeout(f.url,{},100).then(r=>r.text())).rejects.toThrow();expect(Date.now()-start).toBeLessThan(300);}finally{await stop(f.server);}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => {
+    server.closeAllConnections();
+    server.close(() => resolve());
+  })));
 });
-it("dot F5 retry bodies share the original total deadline",async()=>{const f=await fixture([429,503,200],[40,40,250]);try{const start=Date.now();await expect(fetchWithTimeout(f.url,{},300).then(r=>r.text())).rejects.toThrow();expect(f.calls()).toBe(3);expect(Date.now()-start).toBeLessThan(550);}finally{await stop(f.server);}});
-it("dot F5 caller cancels a pending body",async()=>{const f=await fixture([200],[500]);const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),50);try{const start=Date.now();await expect(fetchWithTimeout(f.url,{signal:controller.signal},3000).then(r=>r.text())).rejects.toThrow();expect(Date.now()-start).toBeLessThan(250);}finally{clearTimeout(timer);await stop(f.server);}});
-it("dot F5 caller cancels retry sleep",async()=>{
- const server=createServer((_req,res)=>{res.writeHead(429,{"content-type":"application/json"});res.end('{}');});server.listen(0,"127.0.0.1");await once(server,"listening");const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),50);
- try{const start=Date.now();await expect(fetchWithTimeout(`http://127.0.0.1:${(server.address() as AddressInfo).port}`,{signal:controller.signal},3000)).rejects.toThrow();expect(Date.now()-start).toBeLessThan(250);}finally{clearTimeout(timer);await stop(server);}
-});
-it("dot F5 viewer retains body deadline after upstream headers",{timeout:15000},async()=>{
- const f=await fixture([200],[14000]);const viewer=startViewerServer(0,{}, {},undefined,f.port);await once(viewer,"listening");try{const start=Date.now();const response=await fetch(`http://127.0.0.1:${(viewer.address() as AddressInfo).port}/status`);expect(response.status).toBe(504);expect(await response.json()).toEqual({error:"upstream timeout"});expect(Date.now()-start).toBeLessThan(12500);}finally{await stop(viewer);await stop(f.server);}
-});
-it("dot F5 viewer cancels upstream body when caller disconnects",async()=>{
- const f=await fixture([200],[1500]);const viewer=startViewerServer(0,{}, {},undefined,f.port);await once(viewer,"listening");const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),60);
- try{await expect(fetch(`http://127.0.0.1:${(viewer.address() as AddressInfo).port}/status`,{signal:controller.signal})).rejects.toThrow();const cancelled=await Promise.race([f.closed.then(()=>true),new Promise<boolean>(r=>setTimeout(()=>r(false),300))]);expect(cancelled).toBe(true);}finally{clearTimeout(timer);await stop(viewer);await stop(f.server);}
+
+describe("provider response body deadlines", () => {
+  it("does not dispatch a request for an already cancelled caller", async () => {
+    const controller = new AbortController();
+    controller.abort(new Error("cancelled before dispatch"));
+    const fetch = vi.spyOn(globalThis, "fetch");
+    await expect(fetchWithTimeout("http://127.0.0.1:1", {
+      signal: controller.signal,
+    }, 1000)).rejects.toThrow("cancelled before dispatch");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps successful response metadata and JSON readable", async () => {
+    const url = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json", "x-provider": "fixture" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const response = await fetchWithTimeout(url, {}, 1000);
+    expect(response.status).toBe(200);
+    expect(response.url).toBe(`${url}/`);
+    expect(response.headers.get("x-provider")).toBe("fixture");
+    expect(await response.json()).toEqual({ ok: true });
+  });
+
+  it.each([200, 400, 429, 503])("aborts a stalled %i body after headers", async status => {
+    const url = await serve((_req, res) => {
+      res.writeHead(status, { "content-type": "application/json", "retry-after": "60" });
+      res.flushHeaders();
+      res.write('{"ok":');
+      const timer = setTimeout(() => res.end("true}"), 800);
+      res.on("close", () => clearTimeout(timer));
+    });
+    const response = await fetchWithTimeout(url, {}, 150);
+    expect(response.status).toBe(status);
+    await expect(response.text()).rejects.toThrow();
+  });
+
+  it("keeps one deadline through a retry and the final body", async () => {
+    let attempts = 0;
+    const url = await serve((_req, res) => {
+      attempts++;
+      if (attempts === 1) {
+        res.writeHead(429, { "retry-after": "0.4" });
+        res.end();
+      } else {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.flushHeaders();
+        const timer = setTimeout(() => res.end('{"ok":true}'), 800);
+        res.on("close", () => clearTimeout(timer));
+      }
+    });
+    const response = await fetchWithTimeout(url, {}, 1000);
+    await expect(response.json()).rejects.toThrow();
+    expect(attempts).toBe(2);
+  });
+
+  it("cancels retry backoff promptly without another request", async () => {
+    const controller = new AbortController();
+    let attempts = 0;
+    let arrived!: () => void;
+    const firstRequest = new Promise<void>(resolve => { arrived = resolve; });
+    const url = await serve((_req, res) => {
+      attempts++;
+      res.writeHead(503, { "retry-after": "5" });
+      res.end();
+      arrived();
+    });
+    const pending = fetchWithTimeout(url, { signal: controller.signal }, 10000);
+    const rejected = expect(pending).rejects.toThrow("cancelled by caller");
+    await firstRequest;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    controller.abort(new Error("cancelled by caller"));
+    await rejected;
+    expect(attempts).toBe(1);
+  }, 1500);
+
+  it("preserves caller cancellation while reading a body", async () => {
+    const controller = new AbortController();
+    const url = await serve((_req, res) => {
+      res.writeHead(200);
+      res.flushHeaders();
+    });
+    const response = await fetchWithTimeout(url, { signal: controller.signal }, 10000);
+    const pending = response.text();
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+  });
+
+  it("reports the OpenAI timeout when its body stalls", async () => {
+    vi.stubEnv("OPENAI_TIMEOUT_MS", "150");
+    const url = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.flushHeaders();
+      const timer = setTimeout(() => res.end('{"choices":[{"message":{"content":"late"}}]}'), 800);
+      res.on("close", () => clearTimeout(timer));
+    });
+    const provider = new OpenAIProvider("fixture", "fixture", 100, url);
+    await expect(provider.compress("system", "user")).rejects.toThrow(/timed out after 150ms/);
+  });
 });

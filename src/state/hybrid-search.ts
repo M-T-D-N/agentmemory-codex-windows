@@ -1,4 +1,5 @@
 import { SearchIndex } from "./search-index.js";
+import type { SearchLayer } from "./search-layer.js";
 import { VectorIndex } from "./vector-index.js";
 import type {
   EmbeddingProvider,
@@ -13,20 +14,39 @@ import { KV } from "./schema.js";
 import {
   GraphRetrieval,
   type GraphRetrievalResult,
+  type GraphQuery,
+  type GraphObservationAuthorization,
 } from "../functions/graph-retrieval.js";
 import { extractEntitiesFromQuery } from "../functions/query-expansion.js";
 import { rerank } from "./reranker.js";
+import { logger } from "../logger.js";
+
 import type { SearchCandidateSelection } from "../functions/search-candidates.js";
 
 export interface AutomaticRetrievalPolicy {
   maxVectorScan: number;
   channels: Record<string, string>;
 }
-
+type SearchArgs =
+  | [selection?: SearchCandidateSelection, policy?: AutomaticRetrievalPolicy, targetLayer?: SearchLayer, request?: HybridSearchRequest]
+  | [targetLayer?: SearchLayer, authorizeGraph?: GraphObservationAuthorization, request?: HybridSearchRequest];
+interface GraphAttempt {
+  query: GraphQuery;
+  deadline?: number;
+  used: boolean;
+}
 const RRF_K = 60;
+const GRAPH_BUDGET_MS = 500;
+const MIN_FUSION_POOL = 40;
+
+export interface HybridSearchRequest {
+  embedding?: { query: string; value: Promise<Float32Array> };
+  candidateCount?: number;
+}
 
 export class HybridSearch {
   private graphRetrieval: GraphRetrieval;
+  private lastGraphTimeoutWarningAt = -Infinity;
 
   constructor(
     private bm25: SearchIndex,
@@ -38,17 +58,54 @@ export class HybridSearch {
     private graphWeight = 0.3,
     private rerankEnabled = process.env.RERANK_ENABLED === "true",
   ) {
-    this.graphRetrieval = new GraphRetrieval(kv);
+    this.graphRetrieval = new GraphRetrieval(kv, (id) => this.bm25.layerOf(id), (id) => this.bm25.sessionOf(id));
   }
 
-  async search(query: string, limit = 20, selection?: SearchCandidateSelection, policy?: AutomaticRetrievalPolicy): Promise<HybridSearchResult[]> {
-    return this.tripleStreamSearch(query, limit, undefined, selection, policy);
+  async search(query: string, limit = 20, ...args: SearchArgs): Promise<HybridSearchResult[]> {
+    const [first, second, third, last] = args;
+    const selection = typeof first === "object" ? first : undefined;
+    const policy = typeof second === "object" ? second : undefined;
+    const authorize = typeof second === "function" ? second : undefined;
+    const layer = typeof first === "string" ? first : typeof third === "string" ? third : "all";
+    const request = (typeof third === "object" ? third : last) ?? {};
+    const graph = !policy && this.graphWeight > 0
+      ? { query: this.graphRetrieval.createQuery(authorize, selection?.graphScope ?? { project: selection?.project }, "after-fusion"), used: false }
+      : undefined;
+    const rank = (attempt?: GraphAttempt) =>
+      this.tripleStreamSearch(query, limit, layer, attempt, undefined, true, request, selection, policy);
+    const rows = await rank(graph);
+    return await this.needsGraphFreeRanking(graph) ? rank() : rows;
+  }
+
+  private async withinGraphBudget<T>(attempt: GraphAttempt, work: () => Promise<T>, fallback: T): Promise<T> {
+    const deadline = attempt.deadline ??= Date.now() + GRAPH_BUDGET_MS;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) { attempt.query.cancel(); return fallback; }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([work(), new Promise<T>(resolve => {
+        timer = setTimeout(() => {
+          attempt.query.cancel();
+          if (Date.now() - this.lastGraphTimeoutWarningAt >= 60_000) {
+            this.lastGraphTimeoutWarningAt = Date.now();
+            logger.warn("Graph enrichment exceeded its budget; returning keyword and vector results", { budgetMs: GRAPH_BUDGET_MS });
+          }
+          resolve(fallback);
+        }, remaining);
+      })]);
+    } catch { return fallback; } finally { clearTimeout(timer); }
+  }
+
+  private async needsGraphFreeRanking(attempt?: GraphAttempt): Promise<boolean> {
+    return !!attempt?.used && !await this.withinGraphBudget(attempt, () => attempt.query.isCurrent(), false);
   }
 
   async searchWithExpansion(
     query: string,
     limit: number,
     expansion: QueryExpansion,
+    targetLayer: SearchLayer = "all",
+    authorizeGraph?: GraphObservationAuthorization,
   ): Promise<HybridSearchResult[]> {
     const allQueries = [
       query,
@@ -61,10 +118,13 @@ export class HybridSearch {
       ...extractEntitiesFromQuery(query),
     ];
 
+    const graph = this.graphWeight > 0 ? { query: this.graphRetrieval.createQuery(authorizeGraph, undefined, "after-fusion"), used: false } : undefined;
+    const requests: HybridSearchRequest[] = allQueries.map(() => ({}));
+    const rank = async (attempt?: GraphAttempt) => {
+    const retrievalLimit = this.rerankEnabled ? Math.max(limit, 20) : limit;
     const resultSets = await Promise.all(
-      allQueries.map((q) => this.tripleStreamSearch(
-        q, limit, allEntities, undefined, undefined, expansion.entityExtractions.length > 0,
-      )),
+      allQueries.map((q, i) => this.tripleStreamSearch(q, retrievalLimit, targetLayer, attempt, allEntities, false,
+        requests[i], undefined, undefined, expansion.entityExtractions.length > 0)),
     );
 
     const merged = new Map<string, HybridSearchResult>();
@@ -77,91 +137,94 @@ export class HybridSearch {
       }
     }
 
-    return Array.from(merged.values())
+    const combined = Array.from(merged.values())
       .sort(
         (a, b) =>
           b.combinedScore - a.combinedScore ||
-          (a.observation.id < b.observation.id
-            ? -1
-            : a.observation.id > b.observation.id
-              ? 1
-              : 0),
-      )
-      .slice(0, limit);
+          (a.observation.id < b.observation.id ? -1 : a.observation.id > b.observation.id ? 1 : 0),
+      );
+    return this.rerankResults(query, combined, limit);
+    };
+    const rows = await rank(graph);
+    return await this.needsGraphFreeRanking(graph) ? rank() : rows;
   }
 
   private async tripleStreamSearch(
     query: string,
     limit: number,
+    targetLayer: SearchLayer,
+    attempt?: GraphAttempt,
     entityHints?: string[],
+    applyReranking = true,
+    request?: HybridSearchRequest,
     selection?: SearchCandidateSelection,
     policy?: AutomaticRetrievalPolicy,
     hasExplicitEntityHints = false,
-    skipGraph = false,
   ): Promise<HybridSearchResult[]> {
-    const fetchDepth = Math.max(limit * 5, 50);
+    const retrievalLimit = this.rerankEnabled ? Math.max(limit, 20) : limit;
+    const poolLimit = Math.max(retrievalLimit * 2, MIN_FUSION_POOL);
+    const fetchDepth = Math.max(poolLimit, limit * 5, 50);
+    const candidates = this.bm25.search(query, selection ? this.bm25.size : poolLimit, targetLayer);
+    const vectorEligible = !!(this.vector && this.embeddingProvider && this.vector.size > 0);
     const entities = entityHints?.length ? entityHints : extractEntitiesFromQuery(query);
-    let graphEnabled = !policy && this.graphWeight > 0 && !skipGraph;
-    let graphEpoch: string | undefined;
-    const bm25Candidates = this.bm25.search(query, selection ? this.bm25.size : fetchDepth);
-
-    if (policy) policy.channels.graph = "skipped-automatic";
-    const vectorEligible = this.vector && this.embeddingProvider && this.vector.size > 0;
-    if (policy) policy.channels.vector = !this.vector && !this.embeddingProvider ? "disabled"
-      : !vectorEligible ? "unavailable" : this.vector!.size > policy.maxVectorScan ? "skipped-scan-bound" : "available";
-
-    const keywordDepth = selection?.resolve && !vectorEligible && (!graphEnabled || entities.length === 0) && (policy || !this.rerankEnabled)
+    const keywordDepth = selection?.resolve && !vectorEligible && (!attempt || entities.length === 0) && (policy || !this.rerankEnabled)
       ? limit : fetchDepth;
-    const [bm25Results, vectorResults] = await Promise.all([
-      selection ? selection.select(bm25Candidates, keywordDepth) : Promise.resolve(bm25Candidates),
-      (async () => {
-        let rows: Array<{ obsId: string; sessionId: string; score: number }> = [];
-        if (vectorEligible && (!policy || this.vector!.size <= policy.maxVectorScan)) {
-          try {
-            const embedding = await this.embeddingProvider!.embed(query);
-            rows = this.vector!.search(embedding, selection ? this.vector!.size : fetchDepth);
-          } catch {
-            if (policy) policy.channels.vector = "failed";
-          }
-        }
-        return selection ? selection.select(rows, fetchDepth) : rows;
-      })(),
-    ]);
-    if (graphEnabled) {
-      try { graphEpoch = await this.graphRetrieval.readEpoch(); }
-      catch { graphEnabled = false; }
+    const bm25Results = selection ? await selection.select(candidates, keywordDepth) : candidates;
+    if (policy) {
+      policy.channels.graph = "skipped-automatic";
+      policy.channels.vector = !this.vector && !this.embeddingProvider ? "disabled" : !vectorEligible ? "unavailable"
+        : this.vector!.size > policy.maxVectorScan ? "skipped-scan-bound" : "available";
     }
-    const entityGraphResults = await (async () => {
-        let rows: GraphRetrievalResult[] = [];
-        if (graphEnabled && entities.length > 0) {
-          try {
-            rows = await this.graphRetrieval.searchByEntities(
-              entities, 2, selection ? Number.MAX_SAFE_INTEGER : limit,
-              selection?.project, selection?.readSession,
-            );
-          } catch {
-            // graph search is best-effort
-          }
-        }
-        return selection ? selection.select(rows, limit, id => this.bm25.getSessionId(id)) : rows;
-      })();
-    let graphResults = entityGraphResults;
 
-    let graphExpansionMatched = false;
-    const topVectorObs = vectorResults.slice(0, 5).map((r) => r.obsId);
-    if (graphEnabled && topVectorObs.length > 0) {
-      let expansionResults: GraphRetrievalResult[] = [];
+    let vectorResults: Array<{
+      obsId: string;
+      sessionId: string;
+      score: number;
+    }> = [];
+    let queryEmbedding: Float32Array | null = null;
+
+    if (this.vector && this.embeddingProvider && this.vector.size > 0 && (!policy || this.vector.size <= policy.maxVectorScan)) {
       try {
-        expansionResults =
-          await this.graphRetrieval.expandFromChunks(topVectorObs, 1, selection ? Number.MAX_SAFE_INTEGER : 5, selection?.project, selection?.readSession);
+        if (request) {
+          if (!request.embedding || request.embedding.query !== query) {
+            request.embedding = { query, value: this.embeddingProvider.embed(query) };
+          }
+          const embedding = request.embedding;
+          try {
+            queryEmbedding = await embedding.value;
+          } catch (error) {
+            if (request.embedding === embedding) request.embedding = undefined;
+            throw error;
+          }
+        } else {
+          queryEmbedding = await this.embeddingProvider.embed(query);
+        }
+        vectorResults = this.vector.search(queryEmbedding, selection ? this.vector.size : poolLimit, targetLayer, (id) => this.bm25.layerOf(id));
       } catch {
-        // expansion is best-effort
+        if (policy) policy.channels.vector = "failed";
       }
-      const selectedExpansion = selection ? await selection.select(expansionResults, 5, id => this.bm25.getSessionId(id)) : expansionResults;
-      graphExpansionMatched = selectedExpansion.length > 0;
-      graphResults = [...graphResults, ...selectedExpansion];
     }
 
+    if (selection) vectorResults = await selection.select(vectorResults, fetchDepth);
+    const seeds = vectorResults.slice(0, 5).map(row => row.obsId);
+    const [entityHits, expansionHits] = attempt && (entities.length || seeds.length)
+      ? await this.withinGraphBudget(attempt, () => Promise.all([
+          entities.length ? attempt.query.searchByEntities(entities, 2, retrievalLimit, targetLayer) : Promise.resolve([]),
+          seeds.length ? attempt.query.expandFromChunks(seeds, 1, 5, targetLayer) : Promise.resolve([]),
+        ]), [[], []] as [GraphRetrievalResult[], GraphRetrievalResult[]])
+      : [[], []];
+    const direct = selection ? await selection.select(entityHits, retrievalLimit) : entityHits;
+    const expanded = selection ? await selection.select(expansionHits, 5) : expansionHits;
+    const queryTerms = [...new Set(query.toLowerCase().match(/[\p{L}\p{N}_./\\-]+/gu) ?? [])];
+    const entityTerms = new Set(entities.flatMap(entity =>
+      entity.toLowerCase().match(/[\p{L}\p{N}_./\\-]+/gu) ?? []));
+    const entityCoverage = queryTerms.length > 0
+      ? queryTerms.filter(term => entityTerms.has(term)).length / queryTerms.length : 0;
+    const graphQueryWeight = this.graphWeight * (
+      expanded.length > 0 || hasExplicitEntityHints ? 1 : entityCoverage
+    );
+    const graphResults = graphQueryWeight > 0 ? [...direct, ...expanded] : [];
+    if (attempt && graphResults.length) attempt.used = true;
     const scores = new Map<
       string,
       {
@@ -219,7 +282,7 @@ export class HybridSearch {
           bm25Rank: Infinity,
           vectorRank: Infinity,
           graphRank: i + 1,
-          sessionId: r.sessionId,
+          sessionId: r.sessionId || this.bm25.sessionOf(r.obsId) || "",
           bm25Score: 0,
           vectorScore: 0,
           graphScore: r.score,
@@ -231,14 +294,6 @@ export class HybridSearch {
     // Normalize once per query by the best attainable weighted score over
     // the streams that produced results, so configured stream weights
     // survive for single-stream hits and a silent stream carries no penalty.
-    const queryTerms = [...new Set(query.toLowerCase().match(/[\p{L}\p{N}_./\\-]+/gu) ?? [])];
-    const entityTerms = new Set(entities.flatMap(entity =>
-      entity.toLowerCase().match(/[\p{L}\p{N}_./\\-]+/gu) ?? []));
-    const entityCoverage = queryTerms.length > 0
-      ? queryTerms.filter(term => entityTerms.has(term)).length / queryTerms.length : 0;
-    const graphQueryWeight = this.graphWeight * (
-      graphExpansionMatched || hasExplicitEntityHints ? 1 : entityCoverage
-    );
     const AGREEMENT_BONUS = 0.05;
     const activeWeight =
       (bm25Results.length > 0 ? this.bm25Weight : 0) +
@@ -280,32 +335,23 @@ export class HybridSearch {
       combinedScore,
     }));
 
-    const rerankWindow = 20;
-    const enrichmentLimit = !policy && this.rerankEnabled ? Math.max(limit, rerankWindow) : limit;
-    const enriched = await this.enrichResults(combined, enrichmentLimit, selection);
+    if (request) request.candidateCount = combined.length;
+    const retrievalDepth = Math.max(limit, 20);
+    const enriched = await this.enrichResults(combined, policy || selection && !this.rerankEnabled ? limit : retrievalDepth, selection);
 
-    if (graphEpoch !== undefined) {
-      try { await this.graphRetrieval.assertEpoch(graphEpoch); }
-      catch { return this.tripleStreamSearch(query, limit, entityHints, selection, policy, hasExplicitEntityHints, true); }
-    }
+    return applyReranking && !policy ? this.rerankResults(query, enriched, limit) : enriched.slice(0, limit);
+  }
 
-    if (!policy && this.rerankEnabled && enriched.length > 1) {
+  private async rerankResults(query: string, results: HybridSearchResult[], limit: number): Promise<HybridSearchResult[]> {
+    if (this.rerankEnabled && results.length > 1) {
       try {
-        const head = enriched.slice(0, rerankWindow);
-        const tail = enriched.slice(rerankWindow);
-        const reranked = await rerank(query, head, rerankWindow);
-        if (graphEpoch !== undefined) await this.graphRetrieval.assertEpoch(graphEpoch);
-        return reranked.concat(tail).slice(0, limit);
+        const head = await rerank(query, results.slice(0, 20), 20);
+        return [...head, ...results.slice(20)].slice(0, limit);
       } catch {
-        if (graphEpoch !== undefined) {
-          try { await this.graphRetrieval.assertEpoch(graphEpoch); }
-          catch { return this.tripleStreamSearch(query, limit, entityHints, selection, policy, hasExplicitEntityHints, true); }
-        }
-        return enriched.slice(0, limit);
+        return results.slice(0, limit);
       }
     }
-
-    return enriched.slice(0, limit);
+    return results.slice(0, limit);
   }
 
   private async enrichResults(
@@ -322,34 +368,58 @@ export class HybridSearch {
     selection?: SearchCandidateSelection,
   ): Promise<HybridSearchResult[]> {
     const enriched: HybridSearchResult[] = [];
-    for (let offset = 0; offset < results.length && enriched.length < limit;) {
-      const batch = results.slice(offset, offset + Math.min(8, limit - enriched.length));
-      offset += batch.length;
-      const observations = await Promise.all(batch.map(async (r) => {
-        if (selection?.resolve) return (await selection.resolve(r))?.observation ?? null;
+    let next = 0;
+    while (next < results.length && enriched.length < limit) {
+      const batch = results.slice(next, next + Math.min(8, limit - enriched.length));
+      next += batch.length;
+      enriched.push(...(await this.enrichBatch(batch, selection)));
+    }
+    return enriched.slice(0, limit);
+  }
+
+  private async enrichBatch(
+    sliced: Array<{
+      obsId: string;
+      sessionId: string;
+      bm25Score: number;
+      vectorScore: number;
+      graphScore: number;
+      combinedScore: number;
+      graphContext?: string;
+    }>,
+    selection?: SearchCandidateSelection,
+  ): Promise<HybridSearchResult[]> {
+    const observations = await Promise.all(
+      sliced.map(async (r) => {
+        if (selection?.resolve) return selection.resolve(r);
         const obs = await this.kv
           .get<CompressedObservation>(KV.observations(r.sessionId), r.obsId)
           .catch(() => null);
-        if (obs) return obs;
-        // Saved memories use a synthetic observation location in the index.
+        if (obs) return { observation: obs, layer: "observation" as const };
+        // Fallback: indexed entry may originate from mem::remember, which
+        // writes to KV.memories with a synthetic sessionId ("memory" or the
+        // memory's first associated session). Coerce the Memory record into
+        // a CompressedObservation so search/recall surface saved memories.
         const mem = await this.kv
           .get<Memory>(KV.memories, r.obsId)
           .catch(() => null);
-        return mem && mem.isLatest !== false ? memoryToObservation(mem) : null;
-      }));
-      for (let i = 0; i < batch.length; i++) {
-        const obs = observations[i];
-        if (obs) {
-          enriched.push({
-            observation: obs,
-            bm25Score: batch[i].bm25Score,
-            vectorScore: batch[i].vectorScore,
-            graphScore: batch[i].graphScore,
-            combinedScore: batch[i].combinedScore,
-            sessionId: batch[i].sessionId,
-            graphContext: batch[i].graphContext,
-          });
-        }
+        return mem && mem.isLatest !== false ? { observation: memoryToObservation(mem), layer: "memory" as const } : null;
+      }),
+    );
+    const enriched: HybridSearchResult[] = [];
+    for (let i = 0; i < sliced.length; i++) {
+      const resolved = observations[i];
+      if (resolved) {
+        enriched.push({
+          observation: resolved.observation,
+          layer: resolved.layer,
+          bm25Score: sliced[i].bm25Score,
+          vectorScore: sliced[i].vectorScore,
+          graphScore: sliced[i].graphScore,
+          combinedScore: sliced[i].combinedScore,
+          sessionId: resolved.observation.sessionId,
+          graphContext: sliced[i].graphContext,
+        });
       }
     }
     return enriched;

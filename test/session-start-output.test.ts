@@ -1,3 +1,4 @@
+import { listenForFetch } from "./helpers/http-port.js";
 import { describe, expect, it } from "vitest";
 import { join, resolve } from "node:path";
 import { createServer } from "node:http";
@@ -24,7 +25,7 @@ async function runSessionStart(
       res.end(JSON.stringify({ context: CONTEXT }));
     });
   });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  await listenForFetch(server);
   const address = server.address();
   if (!address || typeof address === "string") {
     server.close();

@@ -1,11 +1,6 @@
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
-import {
-  MAX_GRAPH_SOURCE_OBSERVATIONS,
-  compactGraphProvenance,
-  type GraphCompactResult,
-  type GraphCompactScope,
-} from "./graph.js";
+import type { GraphCompactResult, GraphCompactScope } from "./graph.js";
 import { safeAudit } from "./audit.js";
 
 export const GRAPH_COMPACT_BOOT_VERSION = 1;
@@ -44,7 +39,7 @@ export interface GraphCompactBootSlicePlan {
   total: number | null;
 }
 
-export type GraphCompactBootState = "off" | "pending" | "running" | "done" | "failed";
+export type GraphCompactBootState = "off" | "pending" | "running" | "done" | "failed" | "deferred";
 
 export interface GraphCompactBootStatus {
   state: GraphCompactBootState;
@@ -60,6 +55,7 @@ export interface GraphCompactBootStatus {
 }
 
 export interface GraphCompactBootOptions {
+  allowLegacyScan?: boolean;
   sliceSize?: number;
   pauseMs?: number;
   maxAttempts?: number;
@@ -106,11 +102,11 @@ function statusFrom(p: GraphCompactBootProgress): GraphCompactBootStatus {
   };
 }
 
-function isResumable(p: GraphCompactBootProgress | null): p is GraphCompactBootProgress {
+function isResumable(p: GraphCompactBootProgress | null, cap: number): p is GraphCompactBootProgress {
   return (
     !!p &&
     p.version === GRAPH_COMPACT_BOOT_VERSION &&
-    p.cap === MAX_GRAPH_SOURCE_OBSERVATIONS &&
+    p.cap === cap &&
     (p.phase === "snapshot" || (SLICED_SCOPES as readonly string[]).includes(p.phase)) &&
     Number.isInteger(p.offset) &&
     p.offset >= 0
@@ -133,6 +129,7 @@ function scannedOf(scope: SlicedScope, r: GraphCompactResult): [number, number] 
 export function describeGraphCompactBoot(s: GraphCompactBootStatus): string {
   if (s.state === "off") return "off (AGENTMEMORY_GRAPH_COMPACT_ON_BOOT=false)";
   if (s.state === "pending") return "pending";
+  if (s.state === "deferred") return "deferred (legacy scan requires explicit maintenance)";
   const where =
     s.phase === "snapshot" || s.total === null || s.total === undefined
       ? `${s.phase ?? "nodes"}`
@@ -146,6 +143,10 @@ export function runGraphCompactOnBoot(
   kv: StateKV,
   opts: GraphCompactBootOptions = {},
 ): Promise<GraphCompactBootStatus> {
+  if (opts.allowLegacyScan !== true) {
+    current = { state: "deferred" };
+    return Promise.resolve(getGraphCompactBootStatus());
+  }
   if (running) return running;
   running = runOnce(kv, opts).finally(() => {
     running = null;
@@ -185,13 +186,14 @@ async function runOnce(kv: StateKV, opts: GraphCompactBootOptions): Promise<Grap
   };
 
   try {
+    const { MAX_GRAPH_SOURCE_OBSERVATIONS, compactGraphProvenance } = await import("./graph.js");
     const stored = await attempt(() => kv.get<GraphCompactBootProgress>(KV.config, GRAPH_COMPACT_BOOT_KEY));
-    if (isResumable(stored) && stored.status === "done") {
+    if (isResumable(stored, MAX_GRAPH_SOURCE_OBSERVATIONS) && stored.status === "done") {
       current = statusFrom(stored);
       return getGraphCompactBootStatus();
     }
     const startedAt = now().toISOString();
-    if (isResumable(stored)) {
+    if (isResumable(stored, MAX_GRAPH_SOURCE_OBSERVATIONS)) {
       progress = { ...stored, status: "running", error: undefined };
       log(`Graph provenance compaction: resuming in the background at ${progress.phase} ${progress.offset}`);
     } else {

@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { writeGuideline, guidelineTargets } from "../src/cli/connect/guidelines.js";
 
 let home: string;
@@ -9,10 +9,12 @@ let cwd: string;
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "am-guide-home-"));
+  vi.stubEnv("APPDATA", join(home, "AppData", "Roaming"));
   cwd = mkdtempSync(join(tmpdir(), "am-guide-cwd-"));
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(home, { recursive: true, force: true });
   rmSync(cwd, { recursive: true, force: true });
 });
@@ -41,7 +43,9 @@ describe("writeGuideline", () => {
   it("writes a marked block into the agent's global AGENTS.md (Zed)", () => {
     const r = writeGuideline("zed", { cwd, home });
     expect(r.kind).toBe("written");
-    const path = join(home, ".config", "zed", "AGENTS.md");
+    const path = process.platform === "win32"
+      ? join(home, "AppData", "Roaming", "Zed", "AGENTS.md")
+      : join(home, ".config", "zed", "AGENTS.md");
     const body = readFileSync(path, "utf8");
     expect(body).toContain("<!-- agentmemory:start -->");
     expect(body).toContain("<!-- agentmemory:end -->");
@@ -52,6 +56,24 @@ describe("writeGuideline", () => {
     expect(r.kind).toBe("written");
     expect(existsSync(join(home, ".factory", "AGENTS.md"))).toBe(true);
     // must NOT have written into the project cwd
+    expect(existsSync(join(cwd, "AGENTS.md"))).toBe(false);
+  });
+
+  it.each(["", "   ", "~", "~/custom-dsh", "~//custom-dsh", "~\\custom-dsh", "absolute", "relative"])("writes DSH memory instructions in the selected home (override: %s)", override => {
+    const dshHome = override === "~" ? home : join(home, override.trim() ? "custom-dsh" : ".dsh");
+    const value = override === "absolute" ? dshHome : override === "relative" ? relative(process.cwd(), dshHome) : override;
+    vi.stubEnv("DSH_HOME", value);
+    mkdirSync(dshHome, { recursive: true });
+    const path = join(dshHome, "AGENTS.md");
+    writeFileSync(path, "Keep my instructions.\n");
+    expect(writeGuideline("dsh", { cwd, home, dryRun: true }).kind).toBe("would-write");
+    expect(readFileSync(path, "utf8")).toBe("Keep my instructions.\n");
+    expect(writeGuideline("dsh", { cwd, home })).toMatchObject({ kind: "written", path, scope: "global" });
+    const body = readFileSync(path, "utf8");
+    expect(body).toContain("Keep my instructions.");
+    expect(body).toContain("memory_recall");
+    expect(writeGuideline("dsh", { cwd, home }).kind).toBe("unchanged");
+    expect(readFileSync(path, "utf8")).toBe(body);
     expect(existsSync(join(cwd, "AGENTS.md"))).toBe(false);
   });
 
@@ -139,6 +161,7 @@ describe("guidelineTargets coverage", () => {
         "copilot-cli",
         "cursor",
         "droid",
+        "dsh",
         "gemini-cli",
         "kiro",
         "opencode",

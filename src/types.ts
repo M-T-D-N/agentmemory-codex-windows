@@ -20,6 +20,7 @@ export interface ArchiveState {
 
 export interface GraphWritePlan {
   version: 1 | 2;
+  generation?: string;
   id: string;
   createdAt: string;
   sources: Array<{ sessionId: string; project: string; observationId: string; sessionDigest: string; observationDigest: string }>;
@@ -43,6 +44,7 @@ export interface GraphObservationResult {
   sessionId: string;
   project: string;
   inputDigest: string;
+  sourceKeyDigest?: string;
   graphEpoch: string;
   completedAt: string;
   analyzer: string;
@@ -104,6 +106,14 @@ export interface Session {
     captureCwd?: string;
     status: "pending" | "caught_up" | "caught_up_with_holds" | "unknown" | "reconcile_required";
     cursor?: import("./replay/codex-window.js").CodexSourceCursor;
+    metadataIntent?: {
+      version: 1;
+      expectedVersion: string;
+      previousMetadataDigest: string;
+      nextMetadataDigest: string;
+      createdAt: string;
+      reviewedPendingVersion?: string;
+    };
     initializedAt: string;
     checkedAt?: string;
     issue?: string;
@@ -186,10 +196,14 @@ export interface RawObservation {
   toolOutput?: unknown;
   userPrompt?: string;
   assistantResponse?: string;
+  assistantResponseBytes?: number;
   raw: unknown;
   modality?: "text" | "image" | "mixed";
   imageData?: string;
   agentId?: string;
+  // Hook execution identity is independent of the memory isolation scope above.
+  executionAgentId?: string;
+  executionAgentType?: string;
   origin?: Origin;
   eventId?: string;
   captureKey?: string;
@@ -199,6 +213,8 @@ export interface ObservationSource {
   hookType: HookType;
   originalBytes: number;
   truncated: boolean;
+  executionAgentId?: string;
+  executionAgentType?: string;
   toolName?: string;
   toolInput?: unknown;
   toolOutput?: unknown;
@@ -207,11 +223,20 @@ export interface ObservationSource {
   payload?: unknown;
 }
 
+export interface ObservationCompression {
+  status: "pending" | "failed" | "complete";
+  revision: string;
+  attempts: number;
+  lastAttemptAt?: string;
+  error?: "dispatch_failed" | "compression_failed" | "compression_timeout" | "parse_failed" | "validation_failed" | "source_unavailable";
+}
+
 export interface CompressedObservation {
   id: string;
   sessionId: string;
   timestamp: string;
   type: ObservationType;
+  memoryType?: Memory["type"];
   title: string;
   subtitle?: string;
   facts: string[];
@@ -250,6 +275,8 @@ export interface CompressedObservation {
     reason: string;
     auditId: string;
   };
+  compressedAt?: string;
+  compression?: ObservationCompression;
 }
 
 export type ObservationType =
@@ -281,10 +308,12 @@ export interface Memory {
   sessionIds: string[];
   strength: number;
   version: number;
+  recurrence?: number;
   parentId?: string;
   supersedes?: string[];
   relatedIds?: string[];
   sourceObservationIds?: string[];
+  consolidationKeys?: Record<string, string>;
   isLatest: boolean;
   forgetAfter?: string;
   imageRef?: string;
@@ -292,6 +321,15 @@ export interface Memory {
   agentId?: string;
   project?: string;
   origin?: Origin;
+}
+
+export interface SessionSummaryRepair {
+  sessionId: string;
+  token: string;
+  dueAt: number;
+  attempts: number;
+  compressionCursor?: string;
+  lastError?: "pending" | "no_provider" | "summary_failed" | "compression_pending" | "source_unavailable" | "recovery_failed";
 }
 
 export interface SessionSummary {
@@ -306,6 +344,8 @@ export interface SessionSummary {
   filesModified: string[];
   concepts: string[];
   observationCount: number;
+  coveredThrough?: string;
+  coveredFingerprint?: string;
 }
 
 export type HookType =
@@ -366,7 +406,6 @@ export interface MemoryProvider {
 export interface AgentMemoryConfig {
   engineUrl: string;
   restPort: number;
-  streamsPort: number;
   viewerPort: number;
   provider: ProviderConfig;
   tokenBudget: number;
@@ -380,6 +419,7 @@ export interface SearchResult {
   score: number;
   sessionId: string;
   project?: string;
+  layer?: "memory" | "observation" | "lesson" | "insight";
 }
 
 export interface ContextBlock {
@@ -405,11 +445,18 @@ export interface FunctionMetrics {
   failureCount: number;
   avgLatencyMs: number;
   avgQualityScore: number;
+  recent?: string;
 }
 
 export interface HealthSnapshot {
   connectionState: string;
-  workers: Array<{ id: string; name: string; status: string }>;
+  workers: Array<{
+    id: string;
+    name?: string | null;
+    status: string;
+    runtime?: string | null;
+    isolation?: string | null;
+  }>;
   memory: {
     heapUsed: number;
     heapTotal: number;
@@ -418,10 +465,11 @@ export interface HealthSnapshot {
     rss: number;
     external: number;
   };
-  cpu: { userMicros: number; systemMicros: number; percent: number; corePercent?: number; availableParallelism?: number };
+  cpu: { userMicros: number; systemMicros: number; percent: number; corePercent?: number; availableParallelism?: number; cores?: number };
   eventLoopLagMs: number;
   uptimeSeconds: number;
   kvConnectivity?: { status: string; latencyMs?: number; error?: string };
+  liveEvents?: { subscribers: number; eventsSent: number; dropped: number; lastEventAt: number | null };
   streamRelay?: "ok" | "down" | "unknown";
   status: "healthy" | "degraded" | "critical";
   alerts: string[];
@@ -471,12 +519,15 @@ export interface MemoryRelation {
 
 export interface HybridSearchResult {
   observation: CompressedObservation;
+  layer?: "memory" | "observation" | "lesson" | "insight";
   bm25Score: number;
   vectorScore: number;
   graphScore: number;
   combinedScore: number;
   sessionId: string;
   graphContext?: string;
+  rerankScore?: number;
+  rerankPosition?: number;
 }
 
 export interface CompactSearchResult {
@@ -485,9 +536,11 @@ export interface CompactSearchResult {
   sessionId: string;
   title: string;
   type: ObservationType;
+  memoryType?: Memory["type"];
   score: number;
   timestamp: string;
   project?: string;
+  layer?: "memory" | "observation" | "lesson" | "insight";
 }
 
 export interface CompactLessonResult {
@@ -529,9 +582,17 @@ export interface ExportPagination {
   hasMore: boolean;
 }
 
+export interface ExportCollectionPagination {
+  offset: number;
+  limit?: number;
+  collections?: string[];
+  totals: Record<string, number>;
+  hasMore: boolean;
+}
+
 export interface ExportData {
   archiveStates?: ArchiveState[];
-  version: typeof import("./version.js").ARCHIVE_LIFECYCLE_EXPORT_VERSION | "0.3.0" | "0.4.0" | "0.5.0" | "0.6.0" | "0.6.1" | "0.7.0" | "0.7.2" | "0.7.3" | "0.7.4" | "0.7.5" | "0.7.6" | "0.7.7" | "0.7.9" | "0.8.0" | "0.8.1" | "0.8.2" | "0.8.3" | "0.8.4" | "0.8.5" | "0.8.6" | "0.8.7" | "0.8.8" | "0.8.9" | "0.8.10" | "0.8.11" | "0.8.12" | "0.8.13" | "0.9.0" | "0.9.1" | "0.9.2" | "0.9.3" | "0.9.4" | "0.9.5" | "0.9.6" | "0.9.7" | "0.9.8" | "0.9.9" | "0.9.10" | "0.9.11" | "0.9.12" | "0.9.13" | "0.9.14" | "0.9.15" | "0.9.16" | "0.9.17" | "0.9.18" | "0.9.19" | "0.9.20" | "0.9.21" | "0.9.22" | "0.9.23" | "0.9.24" | "0.9.25" | "0.9.26" | "0.9.27" | "0.9.28" | "0.9.29" | "0.9.30" | "0.9.29-codex-lifecycle-1";
+  version: typeof import("./version.js").ARCHIVE_LIFECYCLE_EXPORT_VERSION | "0.3.0" | "0.4.0" | "0.5.0" | "0.6.0" | "0.6.1" | "0.7.0" | "0.7.2" | "0.7.3" | "0.7.4" | "0.7.5" | "0.7.6" | "0.7.7" | "0.7.9" | "0.8.0" | "0.8.1" | "0.8.2" | "0.8.3" | "0.8.4" | "0.8.5" | "0.8.6" | "0.8.7" | "0.8.8" | "0.8.9" | "0.8.10" | "0.8.11" | "0.8.12" | "0.8.13" | "0.9.0" | "0.9.1" | "0.9.2" | "0.9.3" | "0.9.4" | "0.9.5" | "0.9.6" | "0.9.7" | "0.9.8" | "0.9.9" | "0.9.10" | "0.9.11" | "0.9.12" | "0.9.13" | "0.9.14" | "0.9.15" | "0.9.16" | "0.9.17" | "0.9.18" | "0.9.19" | "0.9.20" | "0.9.21" | "0.9.22" | "0.9.23" | "0.9.24" | "0.9.25" | "0.9.26" | "0.9.27" | "0.9.28" | "0.9.29" | "0.9.30" | "0.9.31" | "0.9.32" | "0.9.33" | "0.9.34" | "0.9.29-codex-lifecycle-1";
   exportedAt: string;
   sessions: Session[];
   observations: Record<string, CompressedObservation[]>;
@@ -557,6 +618,7 @@ export interface ExportData {
   insights?: Insight[];
   accessLogs?: AccessLogExport[];
   pagination?: ExportPagination;
+  collectionPagination?: ExportCollectionPagination;
 }
 
 export interface AccessLogExport {
@@ -668,6 +730,10 @@ export interface EdgeContext {
 }
 
 export interface GraphQueryResult {
+  /** Completion epoch of the pinned graph view used by this indexed project query. */
+  graphEpoch?: string;
+  /** Shared project index publication and archive visibility across exact page and ID reads. */
+  graphRevision?: string;
   // False means totals describe only a fallback subset; zero is inconclusive.
   totalsExact?: boolean;
   nodes: GraphNode[];
@@ -709,6 +775,59 @@ export interface GraphQueryResult {
   warning?: string;
 }
 
+export interface GraphIndexMembership {
+  ids: string[];
+}
+
+export interface GraphRetrievalIndexControl {
+  canonicalSizes?: true;
+  legacyResetAt?: string | null;
+  schema: 2 | 3;
+  buildId: string;
+  status: "building" | "ready" | "paused";
+  revision: number;
+  nodes: number;
+  edges: number;
+  historyEdges: number;
+  incompleteRecords: number;
+  nodesByType: Record<string, number>;
+  edgesByType: Record<string, number>;
+  otherTypes: number;
+  updatedAt: string;
+  pending?: { kind: "node" | "edge" | "history"; id: string };
+  batchPending?: boolean;
+  error?: string;
+}
+
+export interface GraphRetrievalIndexRecord {
+  row: (GraphNode | GraphEdge) & { indexIncomplete?: boolean } | null;
+  canonicalBytes?: number;
+  postings: string[];
+  incomplete: boolean;
+}
+
+export interface GraphCascadeProgress {
+  schema: 1;
+  generation: string | null;
+  sourceFingerprint: string;
+  offset: number;
+  reason: string;
+  updatedAt: string;
+}
+
+export type { GraphIndexMigration, GraphIndexManifestPage } from "./state/graph-index-migration.js";
+
+export interface GraphMutationWrite {
+  scope: string;
+  key: string;
+  value: unknown;
+}
+
+export interface GraphMutationJournal {
+  writes: GraphMutationWrite[];
+  snapshot: GraphSnapshot;
+}
+
 export interface GraphSnapshot {
   version: 1;
   topNodes: GraphNode[];
@@ -728,6 +847,8 @@ export interface GraphSnapshot {
   updatedAt: string;
   dirty: boolean;
   resetAt?: string;
+  sampleIncomplete?: boolean;
+  pendingMutation?: GraphMutationJournal;
 }
 
 export interface SemanticMemory {
@@ -826,6 +947,7 @@ export interface AuditEntry {
     | "diagnose"
     | "heal"
     | "index_persist"
+    | "metrics_reset"
     | "facet_tag"
     | "lesson_save"
     | "lesson_recall"
@@ -848,6 +970,7 @@ export interface AuditEntry {
     | "session_capture_reactivated"
     | "slot_reflect"
     | "graph_compact"
+    | "graph_index_migrate"
     | "audit_migrate"
     | "session_sweep";
   userId?: string;
@@ -1082,6 +1205,7 @@ export interface Insight {
   sourceMemoryIds: string[];
   sourceLessonIds: string[];
   sourceCrystalIds: string[];
+  evidenceVersion?: 1;
   project?: string;
   tags: string[];
   createdAt: string;
@@ -1090,6 +1214,14 @@ export interface Insight {
   lastDecayedAt?: string;
   decayRate: number;
   deleted?: boolean;
+}
+
+export interface ReflectedCluster {
+  id: string;
+  project: string | null;
+  concepts: string[];
+  evidence: string;
+  reflectedAt: string;
 }
 
 export interface DiagnosticCheck {
@@ -1165,7 +1297,7 @@ export interface DecayConfig {
 }
 
 /**
- * KV.state scope — long-lived system counters + flags keyed by string.
+ * KV.state scope ??long-lived system counters + flags keyed by string.
  * Keep keys/types in sync with the state-scope callers (e.g.,
  * disk-size-manager) so TypeScript enforces consistent value shapes
  * instead of every caller using ad-hoc `<number>` generics.

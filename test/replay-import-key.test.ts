@@ -148,6 +148,27 @@ describe("import-jsonl re-key on parsed.sessionId", () => {
     expect((sessionWrites.at(-1)!.value as any).id).toBe("sess-no-id");
   });
 
+  it("dot synthetic replay hold refuses protected existing session without writes", async () => {
+    writeFixture("sess-held");
+    const kv = mockKV();
+    const sdk = mockSdk(kv);
+    registerReplayFunctions(sdk, kv as never);
+    const held = {
+      id: "sess-held", project: "synthetic", cwd: tmpRoot, startedAt: "2026-04-17T09:00:00.000Z",
+      endedAt: "2026-04-17T09:30:00.000Z", status: "active", observationCount: 1, tags: [],
+      codexNativeCapture: true,
+    };
+    const pristine = structuredClone(held);
+    await kv.set(KV.sessions, held.id, held);
+    const before = kv.getSetCalls().length;
+    const result = await sdk.trigger("mem::replay::import-jsonl", { path: tmpRoot });
+    expect({
+      success: result.success, code: result.code, imported: result.imported,
+      unchanged: JSON.stringify(await kv.get(KV.sessions, held.id)) === JSON.stringify(pristine),
+      writes: kv.getSetCalls().length - before,
+    }).toEqual({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD", imported: 0, unchanged: true, writes: 0 });
+  });
+
   it("fresh import (no existing row) still writes session keyed by parsed.sessionId", async () => {
     writeFixture("sess-fresh");
     const kv = mockKV();

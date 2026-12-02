@@ -1,6 +1,52 @@
 # Upstream compatibility review
 
-## Current 0.9.30 upgrade candidate (2026-10-10)
+## Windows integration of upstream 0.9.34
+
+The preview.21/r294 candidate uses AgentMemory v0.9.34, commit
+`edc8b497cbe5ff33bb6d411af77f0ee90d243751` and tree
+`22cc07aa505c180035bb8583190799b89537bb00`. The upstream npm archive has
+SHA-256 `c1f71fa486913587307fe0271aa6a496a89d9d9bff1c2681f46720712c9d827d`.
+Its provenance is recorded in [upstream-source.json](../../upstream-source.json).
+
+The Windows payload uses iii engine and SDK 0.25.1, HTTP worker 0.22.8 and
+the Windows-patched State worker from tag 0.22.22 (Cargo package 0.22.21).
+The candidate's `III-WINDOWS-SOURCES.zip` has SHA-256
+`cba1ee9e2da97d2016df8f8ba11e4a84accb3913a6d35848844fa7224dae7ed2`.
+The [native input manifest](config/third-party-inputs.json) binds the source
+archive and binaries. See the [installation and update guide](README.md)
+for the managed Windows installation. Windows scenario results, operating
+capture and Qwen receipts, and download hashes belong to the exact release.
+
+## Historical Windows integration of upstream 0.9.33
+
+The Windows integration uses AgentMemory v0.9.33 at commit
+`28ffc538b81b265e2f649354ed9f88b0c12ae414` and Git tree
+`0b63a005a96c54f77a6de8afbadddbeb18ef8efc`. The acquired upstream npm
+artifact has SHA-256 `a124ac723182f2c12dcfa8f4da068512d090d4f0b8bbe79c7dd0d48deb893e11`.
+The assembled Windows application and that upstream npm artifact have separate identities.
+
+The integration uses `iii-sdk` and `@iii-dev/helpers` 0.25.1. Its isolated
+Windows test uses the iii 0.25.1 engine, the HTTP 0.22.8 worker and the
+State worker based on the upstream 0.22.22 release. That release's Rust
+package declares version 0.22.21. The Windows State patch adds file-backed
+flush and paged reads and propagates final flush failures. The patch is
+[available with the source](patches/iii-state-0.22.22-windows.patch).
+The engine source is [iii commit 11db7541](https://github.com/iii-hq/iii/tree/11db7541099b9f4873f77f15090b65b754c0eedb).
+Both workers use [workers commit a8ed4889](https://github.com/iii-hq/workers/tree/a8ed4889f54cb34cb9ffdb6e44190484d90ba950).
+
+In one isolated Windows run, the assembled application and real engine
+preserved a synthetic baseline record, stored one queued event exactly once,
+and returned both after restart from State with the application stopped.
+A subsequent isolated Windows run repeated this check with the release State
+worker, SHA-256 `022ca47ce7e20e474670ff984a71a2a4c23eefebccb5bd4cfdba82a1ec0ff763`.
+The matching native source ZIP has SHA-256
+`bea0c4b004c7638a196eefafe263cd9e8628b1985b988ec54e210d7b98f4788d`.
+Qualification of the final
+Windows installer, the transition of existing user data, the native Codex
+input path and Qwen graph-to-source lookup still requires the exact
+distribution payload. Publication and recipient source delivery remain pending.
+
+## Historical 0.9.30 upgrade candidate (2026-10-10)
 
 The selected target is upstream `v0.9.30`, commit
 `8bf0c827aaaada297896b2b6efe2a64651ae9389`, with iii engine/SDK 0.22.1.

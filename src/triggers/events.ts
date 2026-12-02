@@ -1,9 +1,15 @@
+import { readArchiveVisibility } from "../functions/archive.js";
+import { emitLiveEvent } from "../viewer/live-events.js";
+import { openArchiveRead } from "../functions/archive-keyed-read.js";
+import { getSummaryTriggerTimeoutMs } from "../functions/summary-state.js";
+import { isExcludedCodexAmbientSession } from "../functions/observation-visibility.js";
+import { publicObservation } from "../functions/observation-source.js";
 import { noteSessionChange, noteMemoryChange } from "../state/viewer-counts.js";
 import { addSessionToProjectIndex } from "../state/session-index.js";
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import { readGraphCompletionContext } from "../functions/graph-observation-result.js";
 import type { CompressedObservation, HookPayload, Memory, Session } from "../types.js";
-import { KV, STREAM } from "../state/schema.js";
+import { KV } from "../state/schema.js";
 import { StateKV } from "../state/kv.js";
 import { isReflectEnabled } from "../functions/slots.js";
 import {
@@ -35,16 +41,12 @@ export function isStateDelete(payload: { event_type: string; new_value?: unknown
 }
 
 export async function sendViewerEvent(
-  sdk: IIIClient,
+  _sdk: IIIClient,
   id: string,
   type: string,
   data: Record<string, unknown>,
 ): Promise<void> {
-  await sdk.trigger({
-    function_id: "stream::send",
-    payload: { stream_name: STREAM.name, group_id: STREAM.viewerGroup, id, type, data },
-    action: TriggerAction.Void(),
-  });
+  emitLiveEvent({ id, type, data });
 }
 
 // Global marker recording when corpus consolidation last ran, used to debounce
@@ -80,69 +82,71 @@ function consolidationDue(kv: StateKV): Promise<boolean> {
 export function registerEventTriggers(
   sdk: IIIClient,
   kv: StateKV,
-  readContext: ContextReader,
+  readContext?: ContextReader,
 ): void {
-  sdk.registerFunction(
-    "event::session::started",
-    async (data: {
-      sessionId: string;
-      project: string;
-      cwd: string;
-      agentId?: string;
-    }) => {
-      const requestAgentId =
-        typeof data.agentId === "string" && data.agentId.trim().length > 0
-          ? data.agentId.trim().slice(0, 128)
-          : undefined;
-      const agentId = requestAgentId ?? getAgentId();
-      const start = await withKeyedLock(
-        sessionLifecycleLockKey(data.sessionId),
-        async () => {
-          const existing = await kv.get<Session>(KV.sessions, data.sessionId);
-          const prepared = prepareSessionStart(existing, {
-            sessionId: data.sessionId,
-            project: data.project,
-            cwd: data.cwd,
-            ...(agentId ? { agentId } : {}),
-          });
-          if (!prepared.success) return prepared;
-          await kv.set(KV.sessions, data.sessionId, prepared.session);
-          await addSessionToProjectIndex(kv, prepared.session.project, {
-            id: prepared.session.id, startedAt: prepared.session.startedAt,
-            ...(prepared.session.agentId ? { agentId: prepared.session.agentId } : {}),
-          }).catch(error => logger.warn("session project index update failed", { error: String(error) }));
-          return prepared;
-        },
-      );
-      if (!start.success) return start;
-      const session = start.session;
-      const contextResult = await readContext({
-        sessionId: data.sessionId,
-        project: data.project,
-        ...(session.agentId ? { agentId: session.agentId } : {}),
-      });
-      return { session, context: contextResult.context };
-    },
-  );
-  sdk.registerTrigger({
-    type: "durable:subscriber",
-    function_id: "event::session::started",
-    config: { topic: "agentmemory.session.started" },
-  });
+  const hidden = openArchiveRead(kv, kv);
+  if (readContext) {
+    sdk.registerFunction(
+      "event::session::started",
+      async (data: {
+        sessionId: string;
+        project: string;
+        cwd: string;
+        agentId?: string;
+      }) => {
+        const requestAgentId =
+          typeof data.agentId === "string" && data.agentId.trim().length > 0
+            ? data.agentId.trim().slice(0, 128)
+            : undefined;
+        const agentId = requestAgentId ?? getAgentId();
+        const start = await withKeyedLock(
+          sessionLifecycleLockKey(data.sessionId),
+          async () => {
+            const existing = await kv.get<Session>(KV.sessions, data.sessionId);
+            const prepared = prepareSessionStart(existing, {
+              sessionId: data.sessionId,
+              project: data.project,
+              cwd: data.cwd,
+              ...(agentId ? { agentId } : {}),
+            });
+            if (!prepared.success) return prepared;
+            await kv.set(KV.sessions, data.sessionId, prepared.session);
+            await addSessionToProjectIndex(kv, prepared.session.project, {
+              id: prepared.session.id, startedAt: prepared.session.startedAt,
+              ...(prepared.session.agentId ? { agentId: prepared.session.agentId } : {}),
+            }).catch(error => logger.warn("session project index update failed", { error: String(error) }));
+            return prepared;
+          },
+        );
+        if (!start.success) return start;
+        const session = start.session;
+        const contextResult = await readContext({
+          sessionId: data.sessionId,
+          project: data.project,
+          ...(session.agentId ? { agentId: session.agentId } : {}),
+        });
+        return { session, context: contextResult.context };
+      },
+    );
+  }
 
   sdk.registerFunction("event::observation", async (data: HookPayload) =>
     sdk.trigger({ function_id: "mem::observe", payload: data }),
   );
-  sdk.registerTrigger({
-    type: "durable:subscriber",
-    function_id: "event::observation",
-    config: { topic: "agentmemory.observation" },
-  });
 
   sdk.registerFunction("event::session::stopped", async (data: { sessionId: string; skipConsolidation?: boolean }) => {
+    const session = await kv.get<Session>(KV.sessions, data.sessionId);
+    if (session && (isOutOfAgentScope(session) || isExcludedCodexAmbientSession(session) ||
+        await hidden({ kind: "session", id: session.id }, session.project))) {
+      return { success: false, error: "session_hidden" };
+    }
     const summary = isSummaryEnabled()
-      ? await sdk.trigger({ function_id: "mem::summarize", payload: data })
-      : { success: false, error: "summary_disabled" };
+      ? await sdk.trigger<typeof data, { unchanged?: boolean } | undefined>({
+          function_id: "mem::summarize", payload: data, timeoutMs: getSummaryTriggerTimeoutMs(),
+        })
+      : { success: false as const, error: "summary_disabled" };
+    const unchanged = summary && "unchanged" in summary && summary.unchanged === true;
+    if (unchanged && !isGraphExtractionEnabled()) return summary;
     const fireVoid = (function_id: string, payload: unknown) =>
       sdk
         .trigger({ function_id, payload, action: TriggerAction.Void() })
@@ -152,24 +156,32 @@ export function registerEventTriggers(
             error: err instanceof Error ? err.message : String(err),
           }),
         );
-    if (isReflectEnabled()) {
+    const reflect = !unchanged && isReflectEnabled();
+    const consolidate = !unchanged && !data.skipConsolidation && isConsolidationEnabled();
+    const needsFullSession = reflect || (consolidate && hasLLMProviderConfigured());
+    const mixedArchive = session && needsFullSession
+      ? (await readArchiveVisibility(kv)).hasArchivedObservations(session.id) : false;
+    if (reflect && !mixedArchive) {
       fireVoid("mem::slot-reflect", { sessionId: data.sessionId });
     }
     // Structural extraction stays available without an LLM. When semantic
     // extraction is enabled, send only the unprocessed tail from the exact
     // official session so a per-turn Stop never replays the whole session.
     try {
-      const candidateSession = await kv.get<Session>(KV.sessions, data.sessionId);
-      const completion = candidateSession ? await readGraphCompletionContext(kv, candidateSession) : undefined;
+      const completion = session ? await readGraphCompletionContext(kv, session) : undefined;
       const graphDispatch = await withKeyedLock(
         sessionLifecycleLockKey(data.sessionId),
         async () => {
           const session = await kv.get<Session>(KV.sessions, data.sessionId);
+          if (!session || isOutOfAgentScope(session) || isExcludedCodexAmbientSession(session)) return null;
+          const archived = await readArchiveVisibility(kv);
+          if (archived({ kind: "session", id: session.id })) return null;
           const observations = await kv.list<CompressedObservation>(
             KV.observations(data.sessionId),
           );
-          const compressed = orderedSessionObservations(data.sessionId, observations);
-          if (!session || compressed.length === 0) return null;
+          const compressed = orderedSessionObservations(data.sessionId, observations).filter(row =>
+            !archived({ kind: "observation", id: row.id, sessionId: session.id }));
+          if (compressed.length === 0) return null;
           let selected = compressed;
           let semanticBatch: ReturnType<typeof selectSemanticGraphBatch> = null;
           if (isGraphExtractionEnabled()) {
@@ -191,7 +203,7 @@ export function registerEventTriggers(
           ...(isGraphExtractionEnabled() && kv.usesManagedState ? { deferIfBusy: true } : {}),
           project: graphDispatch.session.project,
           sessionId: graphDispatch.session.id,
-          observations: graphDispatch.selected,
+          observations: graphDispatch.selected.map(publicObservation),
           ...(graphDispatch.semanticBatch
             ? {
                 cursorMode: graphDispatch.semanticBatch.cursorMode,
@@ -223,21 +235,16 @@ export function registerEventTriggers(
     // are full-corpus LLM work with no internal "nothing changed" guard, so
     // firing them every turn is a cost/latency storm for connected agents.
     // Bound the global corpus consolidation to once per cooldown window.
-    if (isConsolidationEnabled() && !data.skipConsolidation) {
+    if (consolidate) {
       if (await consolidationDue(kv)) {
         fireVoid("mem::consolidate-pipeline", { tier: "all", force: true });
         fireVoid("mem::auto-crystallize", { olderThanDays: 0 });
-        if (hasLLMProviderConfigured()) {
+        if (!mixedArchive && hasLLMProviderConfigured()) {
           fireVoid("mem::skill-extract", { sessionId: data.sessionId });
         }
       }
     }
     return summary;
-  });
-  sdk.registerTrigger({
-    type: "durable:subscriber",
-    function_id: "event::session::stopped",
-    config: { topic: "agentmemory.session.stopped" },
   });
 
   sdk.registerFunction(
@@ -250,11 +257,6 @@ export function registerEventTriggers(
             reason: result.error === "already_completed" ? "already_completed" : "not_found" };
     },
   );
-  sdk.registerTrigger({
-    type: "durable:subscriber",
-    function_id: "event::session::ended",
-    config: { topic: "agentmemory.session.ended" },
-  });
 
   // React to observation count changes and emit a lightweight live event for dashboards/viewer.
   sdk.registerFunction(
@@ -266,7 +268,9 @@ export function registerEventTriggers(
       new_value?: Session;
     }) => {
       noteSessionChange(payload.old_value, isStateDelete(payload) ? null : payload.new_value);
-      if (isOutOfAgentScope(payload.new_value ?? payload.old_value)) {
+      const session = payload.new_value ?? payload.old_value;
+      if (isOutOfAgentScope(session) || (session && isExcludedCodexAmbientSession(session)) ||
+          await hidden({ kind: "session", id: payload.key }, session?.project)) {
         return { emitted: false };
       }
       if (isStateDelete(payload)) {
@@ -310,7 +314,8 @@ export function registerEventTriggers(
     }) => {
       const deleted = isStateDelete(payload);
       noteMemoryChange(payload.old_value, deleted ? null : payload.new_value);
-      if (isOutOfAgentScope(payload.new_value ?? payload.old_value)) {
+      const row = payload.new_value ?? payload.old_value;
+      if (isOutOfAgentScope(row) || await hidden({ kind: "memory", id: payload.key }, row?.project)) {
         return { emitted: false };
       }
       const memory = payload.new_value;

@@ -122,6 +122,32 @@ describe("observe reactivates abandoned sessions", () => {
     expect(session.endedAt).toBeUndefined();
     expect(session.observationCount).toBe(4);
   });
+
+  it("reopens a completed session when a later turn captures more", async () => {
+    const { registerObserveFunction } = await import("../src/functions/observe.js");
+    const sdk = mockSdk();
+    const kv = mockKV();
+    seedSession(kv.store, "ses_completed", "completed");
+    kv.store.get("mem:sessions")!.set("ses_completed", {
+      ...(kv.store.get("mem:sessions")!.get("ses_completed") as Record<string, unknown>),
+      endedAt: new Date(Date.now() - 60 * 1000).toISOString(),
+    });
+    registerObserveFunction(sdk as never, kv as never);
+
+    await sdk.trigger("mem::observe", {
+      sessionId: "ses_completed",
+      project: "/home/user/myrepo",
+      cwd: "/home/user/myrepo",
+      hookType: "post_tool_use",
+      timestamp: new Date().toISOString(),
+      data: { tool_name: "Edit", tool_input: { file_path: "z.ts" } },
+    });
+
+    const session = kv.store.get("mem:sessions")!.get("ses_completed") as Record<string, unknown>;
+    expect(session.status).toBe("active");
+    expect("endedAt" in session).toBe(false);
+    expect(session.observationCount).toBe(4);
+  });
 });
 
 
@@ -131,7 +157,7 @@ describe('native managed observe activity',()=>{
     const sdk=mockSdk();const kv=mockKV();seedSession(kv.store,'native','abandoned');
     const prior=kv.store.get('mem:sessions')!.get('native') as Record<string,unknown>;
     const lastActivityAt=new Date(Date.now()-48*60*60*1000).toISOString();
-    kv.store.get('mem:sessions')!.set('native',{...prior,lastActivityAt,codexNativeCapture:{version:1}});
+    kv.store.get('mem:sessions')!.set('native',{...prior,lastActivityAt,codexNativeCapture:{version:1,source:{sessionId:'native',relativePath:'fixture/rollout.jsonl'}}});
     registerObserveFunction(sdk as never,kv as never);
     const timestamp=new Date(Date.now()+(kind==='future'?60*60*1000:-1000)).toISOString();
     const data=kind==='assistant'?{tool_name:'assistant_response',tool_output:'late final',codex_turn_id:'turn-live'}:{prompt:kind==='ambient'?'<subagent_notification>internal</subagent_notification>':'new user request',codex_turn_id:'turn-live',...(kind==='backfill'?{backfill:true}:{})};

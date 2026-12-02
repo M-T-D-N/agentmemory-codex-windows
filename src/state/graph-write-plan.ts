@@ -5,28 +5,43 @@ import type { StateKV } from "./kv.js";
 import { KV } from "./schema.js";
 import { checkPayloadFrameSize } from "./frame-guard.js";
 import { withObservationWrite } from "./observation-write.js";
+import { getGraphGeneration, graphStoreOwner, isGraphRetrievalShard, isGenerationScoped, physicalScope, pinGraphStateGeneration, readActiveGraphGeneration } from "./graph-generation.js";
+import { isKeyedLockHeld } from "./keyed-mutex.js";
 
 type Store = Pick<StateKV, "get" | "set" | "delete"> & Partial<Pick<StateKV, "flush">>;
 type Intent = GraphWritePlan | GraphWritePlanPages;
 const PAGE_BYTES = 1024 * 1024;
-const applying = new AsyncLocalStorage<{ kv: Store; plan: GraphWritePlan | null; pages: number; active: boolean }>();
-const activeApplications = new WeakMap<Store, Promise<void>>();
-export function hasActiveGraphWritePlan(kv: Store): boolean { return activeApplications.has(kv); }
-export async function waitForGraphWritePlan(kv: Store): Promise<void> { await activeApplications.get(kv); }
+const applying = new AsyncLocalStorage<{ kv: object; plan: GraphWritePlan | null; pages: number; active: boolean }>();
+const activeApplications = new WeakMap<object, Promise<void>>();
+export function hasActiveGraphWritePlan(kv: Store): boolean { return activeApplications.has(graphStoreOwner(kv)); }
+export async function waitForGraphWritePlan(kv: Store): Promise<void> {
+  const owner = graphStoreOwner(kv);
+  const current = applying.getStore();
+  if (current?.active && current.kv === owner) throw Error("Mutation outside the active graph write plan");
+  await activeApplications.get(owner);
+}
 export function permitsGraphPlanAccess(kv: Store, scope: string, key?: string, mutation = false): boolean {
   const current = applying.getStore();
   const page = typeof key === "string" && /^page:(0|[1-9][0-9]*)$/.test(key) ? Number(key.slice(5)) : -1;
-  return Boolean(current?.active && current.kv === kv && (!mutation || scope === KV.graphWritePlan &&
-    (key === "current" || page >= 0 && page < current.pages) ||
-    current.plan?.writes.some(write => write.scope === scope && write.key === key)));
+  if (!current?.active || current.kv !== graphStoreOwner(kv)) return false;
+  if (!mutation) return true;
+  if (scope === KV.graphWritePlan) return key === "current" || page >= 0 && page < current.pages;
+  if (!current.plan) return false;
+  const generation = current.plan.generation ?? null;
+  if (current.plan.writes.some(write => physicalScope(write.scope, generation) === scope && write.key === key)) return true;
+  // The index maintains its own WAL while carrying out an authorized canonical assignment.
+  return isKeyedLockHeld(`graph:retrieval:${generation ?? "legacy"}`) &&
+    (scope === physicalScope(KV.graphRetrievalControl, generation) || scope === physicalScope(KV.graphRetrievalData, generation) ||
+     isGraphRetrievalShard(scope, generation));
 }
 async function withPlan<T>(kv: Store, plan: GraphWritePlan | null, action: () => Promise<T>, pages = 0): Promise<T> {
-  if (activeApplications.has(kv)) throw Error("Graph write plan application is already active");
+  const owner = graphStoreOwner(kv);
+  if (activeApplications.has(owner)) throw Error("Graph write plan application is already active");
   let release!: () => void;
-  activeApplications.set(kv, new Promise<void>(resolve => { release = resolve; }));
-  const current = { kv, plan, pages, active: true };
+  activeApplications.set(owner, new Promise<void>(resolve => { release = resolve; }));
+  const current = { kv: owner, plan, pages, active: true };
   try { return await applying.run(current, () => withObservationWrite(action)); }
-  finally { current.active = false; activeApplications.delete(kv); release(); }
+  finally { current.active = false; activeApplications.delete(owner); release(); }
 }
 export type GraphPlanStore = Pick<StateKV, "get" | "set">;
 export type GraphPlanOverlay = GraphPlanStore & Pick<StateKV, "delete">;
@@ -103,7 +118,10 @@ export function validateGraphWritePlan(input: unknown): GraphWritePlan {
     if (seen.has(key)) throw Error("Duplicate graph write plan target");
     seen.add(key);
   }
-  const normalized = { version: plan.version, createdAt: plan.createdAt, sources: plan.sources, writes: plan.writes };
+  if (plan.generation !== undefined && (typeof plan.generation !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(plan.generation))) throw Error("Invalid graph write plan generation");
+  const normalized = { version: plan.version, createdAt: plan.createdAt, sources: plan.sources, writes: plan.writes,
+    ...(plan.generation !== undefined ? { generation: plan.generation } : {}) };
   if (plan.id !== identity(normalized)) throw Error("Graph write plan checksum mismatch");
   return { ...normalized, id: plan.id };
 }
@@ -163,6 +181,8 @@ async function clearIntent(kv: Store, intent: Intent): Promise<void> {
 // StateModule remains authoritative; preparing the overlay does not change it.
 export async function prepareGraphWritePlan<T>(kv: GraphPlanStore, build: (store: GraphPlanOverlay) => Promise<T>, sources: Source[] = []) {
   if (sources.length > 500) throw Error("Graph write plan source batch is too large");
+  const generation = await getGraphGeneration(kv);
+  kv = pinGraphStateGeneration(kv, generation);
   const bindings = [];
   for (const source of sources) bindings.push(await bindSource(kv, source));
   const reads = new Map<string, Promise<unknown>>();
@@ -198,7 +218,8 @@ export async function prepareGraphWritePlan<T>(kv: GraphPlanStore, build: (store
   const result = await build(store);
   const assignments = [...writes.values()].filter(write => write.before !== digest(write.delete ? null : write.value));
   const body = { version: (assignments.some(write => write.delete || deletionScopes.has(write.scope)) ? 2 : 1) as 1 | 2,
-    createdAt: new Date().toISOString(), sources: bindings, writes: assignments };
+    createdAt: new Date().toISOString(), sources: bindings, writes: assignments,
+    ...(generation !== null ? { generation } : {}) };
   const plan = validateGraphWritePlan({ ...body, id: identity(body) });
   return { plan, result };
 }
@@ -224,13 +245,22 @@ async function applyAssignments(kv: Store, plan: GraphWritePlan): Promise<void> 
   }
 }
 
+async function checkSharedTargets(kv: Store, plan: GraphWritePlan): Promise<void> {
+  if (plan.writes.some(write => !isGenerationScoped(write.scope)) &&
+      await readActiveGraphGeneration(kv) !== (plan.generation ?? null)) {
+    throw Error("Graph generation changed before shared records could be updated");
+  }
+}
+
 // Lifecycle barriers must prevent other writers while the durable plan is pending.
 // A failed state acknowledgement requires the existing worker recovery procedure.
 export async function applyGraphWritePlan(kv: Store, candidate: GraphWritePlan): Promise<void> {
   const plan = validateGraphWritePlan(candidate);
+  kv = pinGraphStateGeneration(kv, plan.generation ?? null);
   const bytes = Buffer.from(JSON.stringify(plan), "utf8");
   const staged = bytes.length > PAGE_BYTES ? pageManifest(plan, bytes) : null;
   return withPlan(kv, plan, async () => {
+  await checkSharedTargets(kv, plan);
   const pending = await kv.get<Intent>(KV.graphWritePlan, PLAN_KEY);
   let intent: Intent = plan;
   if (pending) {
@@ -273,7 +303,9 @@ export async function resumeGraphWritePlan(kv: Store): Promise<{ recovered: bool
     return { recovered: true, writes: record.phase === "complete" ? record.writes : 0 };
   }
   const plan = await loadIntent(kv, intent);
+  kv = pinGraphStateGeneration(kv, plan.generation ?? null);
   await withPlan(kv, plan, async () => {
+    await checkSharedTargets(kv, plan);
     await applyAssignments(kv, plan);
     if (intent.version === 3) {
       await kv.flush?.();

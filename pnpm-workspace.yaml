@@ -11,5 +11,6 @@ allowBuilds:
   onnxruntime-node: true
   protobufjs: true
   sharp: true
+
 patchedDependencies:
-  iii-sdk@0.22.1: patches/iii-sdk@0.22.1.patch
+  iii-sdk@0.25.1: patches/iii-sdk@0.25.1.patch

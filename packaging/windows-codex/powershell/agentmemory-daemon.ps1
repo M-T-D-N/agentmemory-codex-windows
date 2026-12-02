@@ -18,7 +18,10 @@ $NodePath = $layout.NodePath
 $envScript = Join-Path $resolvedRoot 'scripts\agentmemory-env.ps1'
 $lifecycleScript = Join-Path $resolvedRoot 'scripts\agentmemory-lifecycle.ps1'
 $enginePath = Join-Path $resolvedRoot 'bin\iii.exe'
-$engineConfig = Join-Path $resolvedRoot 'config\iii-config.yaml'
+$engineConfig = Join-Path $resolvedRoot 'data\iii-config.managed.yaml'
+$httpConfig = Join-Path $resolvedRoot 'data\iii-http.managed.yaml'
+$nativeSupervisor = Join-Path $resolvedRoot 'bin\agentmemory-native-worker.exe'
+$servicesConfig = Join-Path $resolvedRoot 'bin\managed-services.mjs'
 $installManifestPath = Join-Path $resolvedRoot 'config\install-manifest.json'
 $workerWrapper = Join-Path $resolvedRoot 'bin\agentmemory-worker.mjs'
 $workerCli = Join-Path $layout.PackageRoot 'dist\cli.mjs'
@@ -29,7 +32,7 @@ $logsPath = Join-Path $resolvedRoot 'logs'
 $servicePorts = Get-AgentMemoryServicePorts -Root $resolvedRoot
 $reservedPorts = @($servicePorts.rest, $servicePorts.stream, $servicePorts.viewer, $servicePorts.mcp, $servicePorts.engine)
 
-foreach ($requiredFile in @($envScript, $lifecycleScript, $enginePath, $engineConfig, $installManifestPath, $NodePath, $workerWrapper, $workerCli)) {
+foreach ($requiredFile in @($envScript, $lifecycleScript, $enginePath, $nativeSupervisor, $servicesConfig, (Join-Path $resolvedRoot 'bin\iii-state.exe'), (Join-Path $resolvedRoot 'bin\iii-http.exe'), $installManifestPath, $NodePath, $workerWrapper, $workerCli)) {
     if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
         throw "Required AgentMemory file is missing: $requiredFile"
     }
@@ -125,13 +128,52 @@ namespace AgentMemory {
             this.error = error;
         }
 
-        public static NoWindowProcess Start(string filePath, string[] arguments, string workingDirectory, string outputPath, string errorPath) {
-            var output = new StreamWriter(new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
-            var error = new StreamWriter(new FileStream(errorPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
-            output.AutoFlush = true;
-            error.AutoFlush = true;
+        private StreamWriter managedInput;
+        private IntPtr managedInputHandle;
+        public bool ManagedShutdownRequested { get; private set; }
+        public Exception StartupError { get; private set; }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint GetFileType(IntPtr handle);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetHandleInformation(IntPtr handle, out uint flags);
+
+        private static IntPtr ValidateManagedInput(StreamWriter input) {
+            var stream = input.BaseStream as FileStream;
+            if (stream == null) throw new InvalidOperationException("Managed stdin is not an owned file stream.");
+            IntPtr handle = stream.SafeFileHandle.DangerousGetHandle();
+            uint flags;
+            if (handle == IntPtr.Zero || handle == new IntPtr(-1) ||
+                GetFileType(handle) != 3 || !GetHandleInformation(handle, out flags) ||
+                (flags & 1) != 0) {
+                throw new InvalidOperationException("Managed stdin must be a non-inheritable parent pipe writer.");
+            }
+            return handle;
+        }
+
+        public void RequestManagedShutdown() {
+            if (ManagedShutdownRequested) return;
+            if (managedInput == null || Process.HasExited) {
+                throw new InvalidOperationException("The live managed child input is unavailable.");
+            }
+            if (ValidateManagedInput(managedInput) != managedInputHandle) {
+                throw new InvalidOperationException("The managed child input handle changed.");
+            }
+            managedInput.Close();
+            ManagedShutdownRequested = true;
+        }
+
+        public static NoWindowProcess Start(string filePath, string[] arguments, string workingDirectory, string outputPath, string errorPath, bool managedEngineInput = false) {
+            StreamWriter output = null;
+            StreamWriter error = null;
             Process process = null;
+            NoWindowProcess launched = null;
+            bool started = false;
             try {
+                output = new StreamWriter(new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
+                error = new StreamWriter(new FileStream(errorPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
+                output.AutoFlush = true;
+                error.AutoFlush = true;
                 var start = new ProcessStartInfo {
                     FileName = filePath,
                     Arguments = BuildArguments(arguments),
@@ -144,8 +186,10 @@ namespace AgentMemory {
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
+                start.EnvironmentVariables.Remove("III_MANAGED_STDIN_SHUTDOWN");
+                if (managedEngineInput) start.EnvironmentVariables["III_MANAGED_STDIN_SHUTDOWN"] = "1";
                 process = new Process { StartInfo = start, EnableRaisingEvents = true };
-                var launched = new NoWindowProcess(process, output, error);
+                launched = new NoWindowProcess(process, output, error);
                 process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs eventArgs) {
                     if (eventArgs.Data == null) return;
                     lock (launched.outputLock) launched.output.WriteLine(eventArgs.Data);
@@ -155,15 +199,25 @@ namespace AgentMemory {
                     lock (launched.errorLock) launched.error.WriteLine(eventArgs.Data);
                 };
                 if (!process.Start()) throw new InvalidOperationException("The no-window child process did not start.");
-                process.StandardInput.Close();
+                started = true;
+                if (managedEngineInput) {
+                    launched.managedInput = process.StandardInput;
+                    launched.managedInputHandle = ValidateManagedInput(launched.managedInput);
+                } else {
+                    process.StandardInput.Close();
+                }
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
                 return launched;
             }
-            catch {
+            catch (Exception failure) {
+                if (started && launched != null) {
+                    launched.StartupError = failure;
+                    return launched;
+                }
                 if (process != null) process.Dispose();
-                output.Dispose();
-                error.Dispose();
+                if (output != null) output.Dispose();
+                if (error != null) error.Dispose();
                 throw;
             }
         }
@@ -200,8 +254,9 @@ namespace AgentMemory {
 
         public void Dispose() {
             if (disposed) return;
+            if (!Process.HasExited) throw new InvalidOperationException("A live child launch must be preserved.");
             disposed = true;
-            if (Process.HasExited) Process.WaitForExit();
+            Process.WaitForExit();
             lock (outputLock) output.Dispose();
             lock (errorLock) error.Dispose();
         }
@@ -233,12 +288,19 @@ if (
     throw 'AgentMemory hidden launcher hash does not match the protected install manifest.'
 }
 
+$nativeHash = [string]$installManifest.source_hashes.'bin\agentmemory-native-worker.exe'
+if ($nativeHash -notmatch '^[A-Fa-f0-9]{64}$' -or (Get-FileHash -LiteralPath $nativeSupervisor -Algorithm SHA256).Hash -ine $nativeHash) {
+    throw 'Native worker supervisor does not match the install manifest.'
+}
+$null = [Reflection.Assembly]::LoadFrom($nativeSupervisor)
+
 function Get-ReservedConnections {
+    param([int[]]$OwnedProcessIds = @())
     $netstatPath = Join-Path $env:SystemRoot 'System32\netstat.exe'
-    $connections = foreach ($line in @(& $netstatPath -ano -p TCP)) {
+    $connections = foreach ($line in @(& $netstatPath -ano)) {
         if ($line -match '^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$') {
             $port = [int]$Matches[2]
-            if ($port -in $reservedPorts) {
+            if ($port -in $reservedPorts -or [int]$Matches[3] -in $OwnedProcessIds) {
                 [pscustomobject]@{
                     LocalAddress = [string]$Matches[1]
                     LocalPort = $port
@@ -335,10 +397,17 @@ function Start-OwnedProcess {
         [Parameter(Mandatory = $true)][string]$FilePath,
         [Parameter(Mandatory = $true)][string[]]$Arguments,
         [Parameter(Mandatory = $true)][string]$StandardOutputPath,
-        [Parameter(Mandatory = $true)][string]$StandardErrorPath
+        [Parameter(Mandatory = $true)][string]$StandardErrorPath,
+        [ValidateSet("engine","state","http")][string]$NativeRole,
+        [switch]$ManagedEngineInput
     )
     $expectedPath = [System.IO.Path]::GetFullPath($FilePath)
-    $launch = [AgentMemory.NoWindowProcess]::Start($expectedPath, $Arguments, $resolvedRoot, $StandardOutputPath, $StandardErrorPath)
+    if ($NativeRole -and $ManagedEngineInput) { throw 'Choose one normal-shutdown transport per child.' }
+    $launch = if ($NativeRole) {
+        [AgentMemoryCodex.NativeWorker]::Start($NativeRole, $runId, $Arguments)
+    } else {
+        [AgentMemory.NoWindowProcess]::Start($expectedPath, $Arguments, $resolvedRoot, $StandardOutputPath, $StandardErrorPath, $ManagedEngineInput.IsPresent)
+    }
     $process = $launch.Process
     $identity = $null
     try {
@@ -395,22 +464,11 @@ function Start-OwnedProcess {
             creation_date = $startTime.ToUniversalTime().ToString('o')
             handle = $process.Handle.ToInt64()
         }
-        return [pscustomobject]@{ Process = $process; Identity = $identity; Launch = $launch }
+        if ($launch.StartupError) { throw $launch.StartupError }
+        return [pscustomobject]@{ Process = $process; Identity = $identity; Launch = $launch; Failure = $null }
     }
     catch {
-        $captureError = $_
-        if ($identity -and (Test-OwnedProcess -Process $process -Identity $identity)) {
-            $process.Kill()
-            [void]$process.WaitForExit(5000)
-        }
-        elseif (-not $process.HasExited) {
-            Write-Warning "A started process did not reach a complete owned identity and was not terminated (PID $($process.Id))."
-        }
-        if ($process.HasExited) {
-            $launch.Dispose()
-            $process.Dispose()
-        }
-        throw $captureError
+        return [pscustomobject]@{ Process = $process; Identity = $identity; Launch = $launch; Failure = $_.Exception.Message }
     }
 }
 
@@ -507,78 +565,103 @@ function Assert-OwnedWorkerStoppedCleanly {
     if (-not $StopRequested) { throw 'AgentMemory worker exited without an authenticated stop request.' }
 }
 
-function Stop-OwnedProcess {
-    param(
-        [Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process,
-        [Parameter(Mandatory = $true)]$Identity,
-        [string]$GracefulStopPath,
-        [string]$GracefulStopToken,
-        [switch]$PreserveUnconfirmed
-    )
-    if (-not (Test-OwnedProcess -Process $Process -Identity $Identity)) {
-        return
-    }
-    if ($GracefulStopPath -and $GracefulStopToken) {
-        $requestTemporaryPath = "$GracefulStopPath.$PID.tmp"
-        $requestJson = [ordered]@{
-            schema_version = 1
-            token = $GracefulStopToken
-            worker_pid = [int]$Identity.pid
-            requested_at_utc = [DateTime]::UtcNow.ToString('o')
-        } | ConvertTo-Json
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($requestTemporaryPath, $requestJson, $utf8NoBom)
-        Move-Item -LiteralPath $requestTemporaryPath -Destination $GracefulStopPath -Force
-        if ($Process.WaitForExit(10000)) {
-            return
-        }
-    }
-    else {
-        [void]$Process.CloseMainWindow()
-        if ($Process.WaitForExit(2000)) {
-            return
-        }
-    }
-    if ($PreserveUnconfirmed) { return }
-    if (Test-OwnedProcess -Process $Process -Identity $Identity) {
-        $Process.Kill()
-        [void]$Process.WaitForExit(5000)
+function Wait-PreservedProcessExit {
+    param([Parameter(Mandatory = $true)][Diagnostics.Process]$Process, [string]$Reason)
+    Write-OwnedShutdownWarning "Preserving the child and its parent Job: $Reason"
+    while ($true) {
+        try { if ($Process.WaitForExit(1000)) { return } }
+        catch { Start-Sleep -Milliseconds 1000 }
     }
 }
 
-function Test-EngineReady {
-    param([int]$EnginePid)
+function Stop-OwnedProcess {
+    param(
+        [Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process,
+        [AllowNull()]$Identity,
+        $Launch,
+        [string]$GracefulStopToken
+    )
     try {
-        Assert-LoopbackOnly
-        $connections = Get-ReservedConnections
-        foreach ($port in @($servicePorts.rest, $servicePorts.stream, $servicePorts.engine)) {
-            if (-not @($connections | Where-Object { $_.LocalPort -eq $port -and $_.OwningProcess -eq $EnginePid })) {
-                return $false
-            }
+        if ($Process.HasExited) { return }
+        if (-not $Identity -or -not (Test-OwnedProcess -Process $Process -Identity $Identity)) {
+            Wait-PreservedProcessExit -Process $Process -Reason 'The complete child identity is unconfirmed; no stop was delivered.'
+            return
         }
-        return $true
+        if ($GracefulStopToken) {
+            $state = @{ requested_at_utc = [DateTime]::UtcNow.ToString('o'); delivery = 'pending'; attempts = 0; next_attempt_utc = [DateTime]::MinValue }
+            $warningDeadline = [DateTime]::UtcNow.AddSeconds(10)
+            while (-not $Process.WaitForExit(250)) {
+                try { Update-OwnedStopDelivery -Process $Process -Identity $Identity -ExpectedToken $GracefulStopToken -State $state }
+                catch { $state.delivery = 'uncertain' }
+                if ([DateTime]::UtcNow -ge $warningDeadline) {
+                    Wait-PreservedProcessExit -Process $Process -Reason "Worker graceful stop remains $($state.delivery); no force fallback."
+                    break
+                }
+            }
+            return
+        }
+        try {
+            if (-not $Launch) { throw 'The native console owner is unavailable.' }
+            $Launch.RequestManagedShutdown()
+        }
+        catch {
+            Write-OwnedShutdownWarning 'Native Ctrl+C delivery is unconfirmed; preserving the process.'
+            Wait-PreservedProcessExit -Process $Process -Reason 'Native console delivery could not be confirmed.'
+            return
+        }
+        if (-not $Process.WaitForExit(10000)) {
+            Wait-PreservedProcessExit -Process $Process -Reason 'Native process has not confirmed exit after Ctrl+C.'
+        }
     }
     catch {
-        return $false
+        Wait-PreservedProcessExit -Process $Process -Reason 'Child state or stop delivery failed; no force fallback.'
     }
+}
+
+function Test-NativeEndpoints {
+    param([int]$EnginePid, [int]$StatePid = 0, [int]$HttpPid = 0)
+    $nativeIds = @($EnginePid, $StatePid, $HttpPid) | Where-Object { $_ -gt 0 }
+    $expected = @{ ([int]$servicePorts.engine) = $EnginePid; ([int]$servicePorts.stream) = $EnginePid }
+    if ($HttpPid) { $expected[[int]$servicePorts.rest] = $HttpPid }
+    $found = @{}
+    foreach ($row in @(Get-ReservedConnections -OwnedProcessIds $nativeIds)) {
+        if (!$expected.ContainsKey($row.LocalPort) -and $row.OwningProcess -notin $nativeIds) { continue }
+        if ($row.LocalAddress -ne '127.0.0.1' -or !$expected.ContainsKey($row.LocalPort) -or $expected[$row.LocalPort] -ne $row.OwningProcess) { return $false }
+        $found[$row.LocalPort] = $true
+    }
+    return $found.Count -eq $expected.Count
+}
+
+function Test-NativeWorkerRegistrations {
+    param([int]$StatePid, [int]$HttpPid)
+    # Direct standalone workers have a null PID in engine::workers::list.
+    # Bind the two OS processes to the manager socket before trusting registrations.
+    $connected = @{}
+    $managerEndpoint = "127.0.0.1:$($servicePorts.engine)"
+    $netstat = Join-Path $env:SystemRoot 'System32\netstat.exe'
+    foreach ($line in @(& $netstat -ano -p TCP)) {
+        if ($line -match '^\s*TCP\s+127\.0\.0\.1:\d+\s+(\S+)\s+ESTABLISHED\s+(\d+)\s*$' -and $Matches[1] -eq $managerEndpoint) {
+            $connected[[int]$Matches[2]] = $true
+        }
+    }
+    if (!$connected.ContainsKey($StatePid) -or !$connected.ContainsKey($HttpPid)) { return $false }
+    try {
+        $rows = & $enginePath --no-update-check trigger 'engine::workers::list' --engine "ws://$managerEndpoint" --json '{}' --timeout-ms 1500 2>$null
+        if ($LASTEXITCODE -ne 0) { return $false }
+        $result = ($rows -join [Environment]::NewLine) | ConvertFrom-Json
+        foreach ($role in @('state','http')) {
+            if (@($result.workers | Where-Object { $_.name -ceq $role -and $_.status -ceq 'connected' }).Count -ne 1) { return $false }
+        }
+        return $true
+    } catch { return $false }
 }
 
 function Test-ServiceReady {
     param([int]$EnginePid, [int]$WorkerPid)
     try {
-        if (-not (Test-AgentMemoryHealth)) {
-            return $false
-        }
-        if (-not (Test-AgentMemoryMcpHttp -VerifyFailClosed)) {
-            return $false
-        }
+        if (!(Test-NativeEndpoints $EnginePid $nativeStarts.state.Process.Id $nativeStarts.http.Process.Id)) { return $false }
         Assert-LoopbackOnly
         $connections = Get-ReservedConnections
-        foreach ($port in @($servicePorts.rest, $servicePorts.stream, $servicePorts.engine)) {
-            if (-not @($connections | Where-Object { $_.LocalPort -eq $port -and $_.OwningProcess -eq $EnginePid })) {
-                return $false
-            }
-        }
         $viewerConnections = @($connections | Where-Object { $_.LocalPort -eq $servicePorts.viewer })
         if ($viewerConnections.Count -gt 0 -and @($viewerConnections | Where-Object { $_.OwningProcess -ne $WorkerPid }).Count -gt 0) {
             return $false
@@ -586,7 +669,7 @@ function Test-ServiceReady {
         if (-not @($connections | Where-Object { $_.LocalPort -eq $servicePorts.mcp -and $_.OwningProcess -eq $WorkerPid })) {
             return $false
         }
-        return $true
+        return ((Test-AgentMemoryHealth) -and (Test-AgentMemoryMcpHttp -VerifyFailClosed))
     }
     catch {
         return $false
@@ -701,7 +784,8 @@ function Write-RuntimeState {
         $WorkerIdentity,
         [string]$ErrorMessage,
         [string]$TerminalReason,
-        [AllowNull()][object]$ShutdownRequest = $null
+        [AllowNull()][object]$ShutdownRequest = $null,
+        [AllowNull()][object]$EngineShutdown = $null
     )
     if ($Status -eq 'failed' -and -not $EngineIdentity -and -not $WorkerIdentity -and (Test-Path -LiteralPath $statePath -PathType Leaf)) {
         $previousState = Get-Content -Encoding UTF8 -Raw -LiteralPath $statePath | ConvertFrom-Json
@@ -711,7 +795,7 @@ function Write-RuntimeState {
     }
     $daemonProcess = Get-Process -Id $PID -ErrorAction Stop
     $state = [ordered]@{
-        schema_version = 1
+        schema_version = 2
         run_id = $runId
         status = $Status
         lifecycle_mode = 'windows_codex_desktop_window'
@@ -726,7 +810,11 @@ function Write-RuntimeState {
             creation_date = $daemonProcess.StartTime.ToUniversalTime().ToString('o')
         }
         engine = $EngineIdentity
+        engine_shutdown = $EngineShutdown
         worker = $WorkerIdentity
+        state_worker = if ($nativeStarts.ContainsKey('state')) { $nativeStarts.state.Identity } else { $null }
+        http_worker = if ($nativeStarts.ContainsKey('http')) { $nativeStarts.http.Identity } else { $null }
+        native_shutdown = $nativeShutdown
         error_message = $ErrorMessage
         shutdown_request = if ($ShutdownRequest) { [ordered]@{ requested_at_utc = $ShutdownRequest.requested_at_utc; delivery = $ShutdownRequest.delivery; attempts = $ShutdownRequest.attempts } } else { $null }
     }
@@ -770,6 +858,8 @@ $workerErr = Join-Path $logsPath "worker-$runId.stderr.log"
 $engine = $null
 $worker = $null
 $engineLaunch = $null
+$nativeStarts = @{}
+$nativeShutdown = @{}
 $workerLaunch = $null
 $engineIdentity = $null
 $workerIdentity = $null
@@ -778,6 +868,7 @@ $terminalError = $null
 $terminalReason = $null
 $explicitStopRequested = $false
 $stopDelivery = $null
+$engineShutdown = @{ delivery = 'not_requested'; exit_code = $null }
 $stopToken = Get-StopToken -RunId $runId -DaemonPid $PID
 
 if (Test-Path -LiteralPath $stopPath -PathType Leaf) {
@@ -801,22 +892,37 @@ try {
         throw "Reserved AgentMemory ports are already in use: $($occupiedPorts.LocalPort -join ', ')"
     }
 
-    $engineTemplate = [IO.File]::ReadAllText($engineConfig)
-    $engineConfig = Join-Path $resolvedRoot 'data\iii-config.managed.yaml'
-    $enginePortTokens = @{ '49134' = $servicePorts.engine; '3111' = $servicePorts.rest; '3112' = $servicePorts.stream; '3113' = $servicePorts.viewer }
-    $engineTemplate = [regex]::Replace($engineTemplate, '\b(?:49134|3111|3112|3113)\b', [Text.RegularExpressions.MatchEvaluator]{ param($match) [string]$enginePortTokens[$match.Value] })
-    [IO.File]::WriteAllText($engineConfig, $engineTemplate, (New-Object Text.UTF8Encoding($false)))
-    $engineStart = Start-OwnedProcess -FilePath $enginePath -Arguments @('--config', $engineConfig, '--no-update-check') -StandardOutputPath $engineOut -StandardErrorPath $engineErr
+    & $NodePath $servicesConfig $resolvedRoot $layout.PackageRoot $servicePorts.engine $servicePorts.stream $servicePorts.rest $servicePorts.viewer
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the effective local service configuration.' }
+    $engineStart = Start-OwnedProcess -FilePath $enginePath -Arguments @('--config', $engineConfig, '--no-update-check') -StandardOutputPath $engineOut -StandardErrorPath $engineErr -NativeRole engine
     $engine = $engineStart.Process
     $engineLaunch = $engineStart.Launch
     $engineIdentity = $engineStart.Identity
+    if ($engineStart.Failure) { throw $engineStart.Failure }
     # Loading a large persisted state can exceed 20 seconds on a cold start.
     Wait-Condition -Condition {
         if ($engine.HasExited) {
             throw "The iii engine exited during startup with code $($engine.ExitCode). Engine logs: '$engineOut', '$engineErr'."
         }
-        return Test-EngineReady -EnginePid $engine.Id
+        return Test-NativeEndpoints -EnginePid $engine.Id
     } -TimeoutSeconds 300 -FailureMessage 'The iii engine did not become loopback-ready.'
+
+    $url = "ws://127.0.0.1:$($servicePorts.engine)"
+    foreach ($role in @('state','http')) {
+        $arguments = @('--url', $url)
+        if ($role -eq 'http') { $arguments += @('--config', $httpConfig) }
+        $child = Start-OwnedProcess -NativeRole $role -FilePath (Join-Path $resolvedRoot "bin\iii-$role.exe") -Arguments $arguments -StandardOutputPath (Join-Path $logsPath "$role-$runId.stdout.log") -StandardErrorPath (Join-Path $logsPath "$role-$runId.stderr.log")
+        $nativeStarts[$role] = $child
+        if ($child.Failure) { throw $child.Failure }
+    }
+    Wait-Condition -Condition {
+        foreach ($role in @('state','http')) {
+            if ($nativeStarts[$role].Process.HasExited) { throw "$role exited during startup with code $($nativeStarts[$role].Process.ExitCode)" }
+        }
+        if ($engine.HasExited) { throw "Engine exited during native startup with code $($engine.ExitCode)" }
+        if (!(Test-NativeEndpoints $engine.Id $nativeStarts.state.Process.Id $nativeStarts.http.Process.Id)) { return $false }
+        return Test-NativeWorkerRegistrations $nativeStarts.state.Process.Id $nativeStarts.http.Process.Id
+    } -TimeoutSeconds 300 -FailureMessage 'Native HTTP and State startup endpoints were not confirmed.'
 
     $previousDiagnosticsFile = [Environment]::GetEnvironmentVariable('AGENTMEMORY_DIAGNOSTICS_FILE', 'Process')
     $previousDiagnosticsRun = [Environment]::GetEnvironmentVariable('AGENTMEMORY_DIAGNOSTICS_RUN_ID', 'Process')
@@ -838,6 +944,7 @@ try {
     $worker = $workerStart.Process
     $workerLaunch = $workerStart.Launch
     $workerIdentity = $workerStart.Identity
+    if ($workerStart.Failure) { throw $workerStart.Failure }
     Wait-Condition -Condition {
         if ($engine.HasExited) {
             throw "The iii engine exited during worker startup with code $($engine.ExitCode). Engine logs: '$engineOut', '$engineErr'."
@@ -915,6 +1022,9 @@ try {
                 }
             }
         }
+        foreach ($role in @('state','http')) {
+            if ($nativeStarts[$role].Process.HasExited) { throw "$role exited unexpectedly with code $($nativeStarts[$role].Process.ExitCode)" }
+        }
         if ($engine.HasExited) {
             throw "The iii engine exited unexpectedly with code $($engine.ExitCode)."
         }
@@ -931,22 +1041,70 @@ catch {
     throw
 }
 finally {
-    if ($worker -and $workerIdentity) {
-        Stop-OwnedProcess -Process $worker -Identity $workerIdentity -GracefulStopPath $stopPath -GracefulStopToken $stopToken
+    try {
+        if ($worker) {
+            Stop-OwnedProcess -Process $worker -Identity $workerIdentity -GracefulStopToken $stopToken
+        }
+        $workerClean = -not $worker
+        if ($worker) {
+            $workerClean = $worker.HasExited -and $worker.ExitCode -eq 0 -and (Test-StopRequest -WorkerPid $worker.Id -ExpectedToken $stopToken)
+            if (-not $workerClean) {
+                $terminalStatus = 'failed'
+                $detail = 'Worker drain/index/durability completion is unconfirmed; the engine was preserved.'
+                $terminalError = if ($terminalError) { $terminalError + ' ' + $detail } else { $detail }
+            }
+        }
+        foreach ($role in @('http','state')) {
+            if (!$nativeStarts.ContainsKey($role)) { continue }
+            $child = $nativeStarts[$role]
+            if (!$workerClean) {
+                Wait-PreservedProcessExit -Process $child.Process -Reason $terminalError
+            } else {
+                Stop-OwnedProcess -Process $child.Process -Identity $child.Identity -Launch $child.Launch
+            }
+            $nativeShutdown[$role] = @{ delivery = if ($child.Launch.ManagedShutdownRequested) { 'ctrl_c' } else { 'unconfirmed' }; exit_code = $child.Process.ExitCode }
+            if (!$child.Launch.ManagedShutdownRequested -or $child.Process.ExitCode -ne 0) {
+                $terminalStatus = 'failed'
+                $terminalError = "$terminalError $role normal shutdown was not confirmed.".Trim()
+            }
+            $child.Launch.Dispose()
+        }
+        if ($engine) {
+            if (-not $workerClean) {
+                try { Write-RuntimeState -Status 'failed' -EngineIdentity $engineIdentity -WorkerIdentity $workerIdentity -ErrorMessage $terminalError -TerminalReason $terminalReason -ShutdownRequest $stopDelivery -EngineShutdown $engineShutdown } catch { Write-OwnedShutdownWarning 'Shutdown failure state could not be persisted; the live child and parent Job remain preserved.' }
+                Wait-PreservedProcessExit -Process $engine -Reason $terminalError
+            } else {
+                Stop-OwnedProcess -Process $engine -Identity $engineIdentity -Launch $engineLaunch
+            }
+            $engineShutdown.delivery = if ($engineLaunch -and $engineLaunch.ManagedShutdownRequested) { 'ctrl_c' } else { 'unconfirmed' }
+            $engineShutdown.exit_code = $engine.ExitCode
+            if ($engineShutdown.delivery -ne 'ctrl_c' -or $engine.ExitCode -ne 0) {
+                $terminalStatus = 'failed'
+                $detail = 'Engine shutdown was not a confirmed managed Ctrl+C followed by exit 0.'
+                $terminalError = if ($terminalError) { $terminalError + ' ' + $detail } else { $detail }
+            }
+        }
+        if ($workerLaunch -and $worker -and $worker.HasExited) { $workerLaunch.Dispose() }
+        if ($engineLaunch -and $engine -and $engine.HasExited) { $engineLaunch.Dispose() }
+        if ($engineIdentity -or $workerIdentity -or $terminalStatus -eq 'failed') {
+            Write-RuntimeState -Status $terminalStatus -EngineIdentity $engineIdentity -WorkerIdentity $workerIdentity -ErrorMessage $terminalError -TerminalReason $terminalReason -ShutdownRequest $stopDelivery -EngineShutdown $engineShutdown
+        }
+        if ($terminalStatus -eq 'inactive' -and (Test-Path -LiteralPath $stopPath -PathType Leaf)) {
+            Remove-Item -Force -LiteralPath $stopPath
+        }
     }
-    if ($engine -and $engineIdentity) {
-        Stop-OwnedProcess -Process $engine -Identity $engineIdentity
-    }
-    if ($workerLaunch -and $worker -and $worker.HasExited) {
-        $workerLaunch.Dispose()
-    }
-    if ($engineLaunch -and $engine -and $engine.HasExited) {
-        $engineLaunch.Dispose()
-    }
-    if ($engineIdentity -or $workerIdentity -or $terminalStatus -eq 'failed') {
-        Write-RuntimeState -Status $terminalStatus -EngineIdentity $engineIdentity -WorkerIdentity $workerIdentity -ErrorMessage $terminalError -TerminalReason $terminalReason -ShutdownRequest $stopDelivery
-    }
-    if (Test-Path -LiteralPath $stopPath -PathType Leaf) {
-        Remove-Item -Force -LiteralPath $stopPath
+    catch {
+        $terminalStatus = 'failed'
+        $detail = 'Runtime finalization could not confirm child completion; the parent Job was preserved.'
+        $terminalError = if ($terminalError) { $terminalError + ' ' + $detail } else { $detail }
+        try { Write-RuntimeState -Status 'failed' -EngineIdentity $engineIdentity -WorkerIdentity $workerIdentity -ErrorMessage $terminalError -TerminalReason $terminalReason -ShutdownRequest $stopDelivery -EngineShutdown $engineShutdown }
+        catch { Write-OwnedShutdownWarning 'Finalization failure state could not be persisted; the parent Job remains preserved.' }
+        Write-OwnedShutdownWarning 'Runtime finalization failed; waiting for every recorded child before allowing the parent Job to close.'
+        foreach ($remaining in @($worker, $engine) + @($nativeStarts.Keys | Where-Object { !$nativeShutdown.ContainsKey($_) } | ForEach-Object { $nativeStarts[$_].Process })) {
+            if ($null -ne $remaining) {
+                Wait-PreservedProcessExit -Process $remaining -Reason 'Runtime finalization could not confirm child completion.'
+            }
+        }
+        throw
     }
 }

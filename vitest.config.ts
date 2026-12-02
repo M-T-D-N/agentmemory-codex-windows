@@ -1,4 +1,4 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync, realpathSync, rmdirSync } from "node:fs";
@@ -26,12 +26,15 @@ process.once("exit", () => {
 export default defineConfig({
   test: {
     maxWorkers: 4,
+    exclude: [...configDefaults.exclude, "integrations/orca/**"],
     env: {
       TEMP: testTemp,
       TMP: testTemp,
       TMPDIR: testTemp,
       HOME: testHome,
       USERPROFILE: testHome,
+      APPDATA: join(testHome, "AppData", "Roaming"),
+      LOCALAPPDATA: join(testHome, "AppData", "Local"),
     },
   },
 });

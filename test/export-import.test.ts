@@ -5,7 +5,17 @@ vi.mock("../src/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { registerExportImportFunction } from "../src/functions/export-import.js";
+import { registerExportImportFunction as registerTransfer } from "../src/functions/export-import.js";
+
+function registerExportImportFunction(
+  sdk: Parameters<typeof registerTransfer>[0], kv: Parameters<typeof registerTransfer>[1],
+  onObservationsImported?: () => void,
+) {
+  // This legacy corpus explicitly exercises authorized complete/recovery
+  // imports in synthetic stores, including the opt-in replace branch.
+  registerTransfer(sdk, kv, { transfer: "windows-lifecycle", blockReplace: false, onObservationsImported });
+}
+
 import { inObservationRecovery, withObservationWrite } from "../src/state/observation-write.js";
 import { selectSemanticGraphBatch } from "../src/functions/semantic-graph-backlog.js";
 import { VERSION, CODEX_LIFECYCLE_EXPORT_VERSION } from "../src/version.js";
@@ -164,9 +174,10 @@ describe("Export/Import Functions", () => {
     await withObservationWrite(async () => {
       await expect(sdk.trigger("mem::export", {})).rejects.toThrow("writers are active");
     });
+    const backup = await sdk.trigger("mem::export", {});
     await kv.set(KV.graphWritePlan, "current", { pending: true });
     await expect(sdk.trigger("mem::export", {})).rejects.toThrow("Graph recovery must finish");
-    await expect(sdk.trigger("mem::import", { strategy: "replace", exportData: {} })).rejects.toThrow("Graph recovery must finish");
+    await expect(sdk.trigger("mem::import", { strategy: "replace", exportData: backup })).rejects.toThrow("Graph recovery must finish");
     expect(await kv.get(KV.sessions, testSession.id)).toEqual(testSession);
   });
 
@@ -389,6 +400,34 @@ describe("Export/Import Functions", () => {
 
     const memHit = idx.search("postgres pooling");
     expect(memHit.some((r) => r.obsId === "mem_imported")).toBe(true);
+  });
+
+  it.each(["portable", "windows-lifecycle"] as const)("rejects duplicate memory IDs before any write through %s", async transfer => {
+    const transferSdk = mockSdk();
+    registerTransfer(transferSdk as never, kv as never, { transfer });
+    const exportData: ExportData = {
+      version: "0.3.0",
+      exportedAt: new Date().toISOString(),
+      sessions: [],
+      observations: {},
+      memories: [testMemory, { ...testMemory, isLatest: false }],
+      summaries: [],
+    };
+
+    const before = structuredClone(kv.store);
+    const set = vi.spyOn(kv, "set");
+    const update = vi.spyOn(kv, "update");
+    const remove = vi.spyOn(kv, "delete");
+    const request = transferSdk.trigger("mem::import", { exportData, strategy: "merge" });
+    if (transfer === "windows-lifecycle") {
+      await expect(request).rejects.toThrow(/^Duplicate imported memories identity$/);
+    } else {
+      await expect(request).resolves.toEqual({ success: false, error: `Duplicate memory id in import: ${testMemory.id}` });
+    }
+    expect(set).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    expect(kv.store).toEqual(before);
   });
 
   it("import with skip strategy does not overwrite existing", async () => {
@@ -683,6 +722,200 @@ describe("Export/Import Functions", () => {
     expect(await freshKv.get<Session>(KV.sessions, testSession.id)).toHaveProperty("codexNativeCapture.status", "reconcile_required");
     expect((await freshKv.get<Session>(KV.sessions, testSession.id))!.codexNativeCapture).not.toHaveProperty("unresolvedCaptures");
   });
+  it.each([["merge", "summary"], ["skip", "summary"], ["merge", "observation"], ["skip", "observation"]] as const)(
+    "keeps a held native session unchanged during %s via an indirect %s", async (strategy, reference) => {
+    const held = { ...testSession, codexNativeCapture: true };
+    const unrelated = { ...testSession, id: "unrelated-new-session" };
+    await kv.set(KV.sessions, held.id, held);
+    const list = kv.list;
+    kv.list = async scope => scope === KV.sessions ? [] : list(scope);
+    const write = vi.spyOn(kv, "set");
+    const remove = vi.spyOn(kv, "delete");
+
+    const result = await sdk.trigger("mem::import", { strategy, exportData: {
+      version: VERSION, sessions: [unrelated], memories: [],
+      observations: reference === "observation" ? { [held.id]: [] } : {},
+      summaries: reference === "summary" ? [testSummary] : [],
+    } });
+    expect(result).toMatchObject({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD" });
+    expect(write).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    expect(await kv.get(KV.sessions, held.id)).toEqual(held);
+    expect(await kv.get(KV.sessions, unrelated.id)).toBeNull();
+  });
+
+  it.each(["merge", "skip"] as const)("protects graph-tracked native sessions from indirect %s writes", async strategy => {
+    const held = { ...testSession, codexNativeCapture: true, semanticGraphCompletionVersion: 1 };
+    await kv.set(KV.sessions, held.id, held);
+    const write = vi.spyOn(kv, "set"), update = vi.spyOn(kv, "update"), remove = vi.spyOn(kv, "delete");
+    const result = await sdk.trigger("mem::import", { strategy, exportData: {
+      version: VERSION, sessions: [], observations: {}, memories: [], summaries: [],
+      graphNodes: [{ id: "changed-node", type: "decision", name: "Changed" }],
+    } });
+    expect(result).toMatchObject({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD" });
+    expect(write).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it("refuses replace before deletion when only a retained summary reveals an omitted held session", async () => {
+    await kv.delete(KV.observations(testSession.id), testObs.id);
+    kv.store.delete(KV.observations(testSession.id));
+    await kv.delete(KV.memories, testMemory.id);
+    await kv.set(KV.sessions, testSession.id, { ...testSession, codexNativeCapture: true });
+    const list = kv.list;
+    kv.list = async scope => scope === KV.sessions ? [] : list(scope);
+    const write = vi.spyOn(kv, "set"), update = vi.spyOn(kv, "update"), remove = vi.spyOn(kv, "delete");
+    const result = await sdk.trigger("mem::import", { strategy: "replace", exportData: {
+      version: VERSION, sessions: [], observations: {}, memories: [], summaries: [],
+    } });
+    expect(result).toMatchObject({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD" });
+    expect(write).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    expect(await kv.get(KV.summaries, testSession.id)).toEqual(testSummary);
+  });
+
+  it("gives a native hold precedence over an omitted ordinary session in the same import", async () => {
+    await kv.set(KV.sessions, testSession.id, { ...testSession, codexNativeCapture: true });
+    const ordinary = { ...testSession, id: "ordinary-omitted" };
+    await kv.set(KV.sessions, ordinary.id, ordinary);
+    const list = kv.list;
+    kv.list = async scope => scope === KV.sessions ? [] : list(scope);
+    const update = vi.spyOn(kv, "update");
+    const result = await sdk.trigger("mem::import", { strategy: "merge", exportData: {
+      version: VERSION, sessions: [ordinary], observations: {}, memories: [{ ...testMemory, sessionIds: [testSession.id] }], summaries: [],
+    } });
+    expect(result).toMatchObject({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD" });
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes an unsupported graph version from invalid native capture state", async () => {
+    const native = { version: 1, status: "caught_up", initializedAt: testSession.startedAt,
+      source: { sessionId: testSession.id, cwd: testSession.cwd, createdAt: testSession.startedAt, source: "cli", relativePath: "sessions/rollout-a.jsonl" } };
+    await kv.set(KV.sessions, testSession.id, { ...testSession, codexNativeCapture: native, semanticGraphCompletionVersion: 2 });
+    const update = vi.spyOn(kv, "update");
+    await expect(sdk.trigger("mem::import", { strategy: "skip", exportData: {
+      version: VERSION, sessions: [], observations: {}, memories: [], summaries: [testSummary],
+    } })).rejects.toThrow("Unsupported graph completion transfer version");
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it.each(["merge", "skip"] as const)("holds an omitted session referenced only by a retained graph node during %s", async strategy => {
+    await kv.set(KV.sessions, testSession.id, { ...testSession, codexNativeCapture: true, semanticGraphCompletionVersion: 1 });
+    await kv.set(KV.graphNodes, "retained", { id: "retained", name: "Prior", type: "decision", sourceSessionIds: [testSession.id] });
+    const list = kv.list;
+    kv.list = async scope => scope === KV.sessions ? [] : list(scope);
+    const result = await sdk.trigger("mem::import", { strategy, exportData: {
+      version: VERSION, sessions: [], observations: {}, memories: [], summaries: [],
+      graphNodes: [{ id: "new-node", type: "decision", name: "New" }],
+    } });
+    expect(result).toMatchObject({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD" });
+    expect(await kv.get(KV.graphNodes, "new-node")).toBeNull();
+  });
+
+  it("does not overwrite a memory by dropping its only link to a held native session", async () => {
+    await kv.set(KV.sessions, testSession.id, { ...testSession, codexNativeCapture: true });
+    const prior = { ...testMemory, sessionIds: [testSession.id] };
+    await kv.set(KV.memories, prior.id, prior);
+    const result = await sdk.trigger("mem::import", { strategy: "merge", exportData: {
+      version: VERSION, sessions: [], observations: {}, summaries: [],
+      memories: [{ ...prior, sessionIds: [], title: "Replacement" }],
+    } });
+    expect(result).toMatchObject({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD" });
+    expect(await kv.get(KV.memories, prior.id)).toEqual(prior);
+  });
+
+  it.each(["merge", "skip"] as const)("holds an unlisted zero-node graph receipt before %s changes the graph", async strategy => {
+    const held = { ...testSession, codexNativeCapture: true, semanticGraphCompletionVersion: 1 };
+    await kv.set(KV.sessions, held.id, held);
+    kv.store.delete(KV.observations(held.id));
+    await kv.set(KV.graphObservationResults(held.id), "receipt", { id: "receipt", sessionId: held.id });
+    const list = kv.list;
+    kv.list = async scope => scope === KV.sessions ? [] : list(scope);
+    const write = vi.spyOn(kv, "set"), update = vi.spyOn(kv, "update"), remove = vi.spyOn(kv, "delete");
+    const result = await sdk.trigger("mem::import", { strategy, exportData: {
+      version: VERSION, sessions: [], observations: {}, memories: [], summaries: [],
+      graphNodes: [{ id: "new-node", type: "decision", name: "New" }],
+    } });
+    expect(result).toMatchObject({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD" });
+    expect(write).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it.each(["merge", "skip"] as const)("protects unknown completion versions during a %s graph change", async strategy => {
+    const future = { ...testSession, semanticGraphCompletionVersion: 2 };
+    const request = { strategy, exportData: { version: VERSION, sessions: [], observations: {}, memories: [], summaries: [],
+      graphNodes: [{ id: "new-node", type: "decision", name: "New" }] } };
+    await kv.set(KV.sessions, testSession.id, future);
+    await expect(sdk.trigger("mem::import", request)).rejects.toThrow("Unsupported graph completion transfer version");
+    await kv.set(KV.sessions, testSession.id, { ...future, codexNativeCapture: true });
+    expect(await sdk.trigger("mem::import", request)).toMatchObject({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD" });
+    expect(await kv.get(KV.graphNodes, "new-node")).toBeNull();
+  });
+
+  it.each(["duplicate", "changed-total"] as const)("refuses an inconsistent managed session inventory (%s) before writing", async issue => {
+    const later = { ...testSession, id: "later" };
+    const listPage = async (_scope: string, offset: number) => offset === 0
+      ? { entries: [{ key: testSession.id, value: testSession }], total: 2, next_offset: 1 }
+      : issue === "duplicate"
+        ? { entries: [{ key: testSession.id, value: testSession }], total: 2, next_offset: null }
+        : { entries: [{ key: later.id, value: later }, { key: "last", value: { ...later, id: "last" } }], total: 3, next_offset: null };
+    Object.assign(kv, { usesManagedState: true, listPage });
+    const write = vi.spyOn(kv, "set");
+    await expect(sdk.trigger("mem::import", { strategy: "merge", exportData: {
+      version: VERSION, sessions: [later], observations: {}, memories: [], summaries: [],
+    } })).rejects.toThrow(/inventory/i);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("finds a graph-tracked session on the last managed page without any secondary record", async () => {
+    const ordinary = { ...testSession, id: "ordinary" };
+    const held = { ...testSession, codexNativeCapture: true, semanticGraphCompletionVersion: 1 };
+    const sessions = [ordinary, held];
+    const listPage = vi.fn(async (scope: string, offset: number) => {
+      expect(scope).toBe(KV.sessions);
+      return { entries: [{ key: sessions[offset].id, value: sessions[offset] }],
+        total: 2, next_offset: offset === 0 ? 1 : null };
+    });
+    Object.assign(kv, { usesManagedState: true, listPage });
+    const result = await sdk.trigger("mem::import", { strategy: "merge", exportData: {
+      version: VERSION, sessions: [], observations: {}, memories: [], summaries: [],
+      graphNodes: [{ id: "new-node", type: "decision", name: "New" }],
+    } });
+    expect(listPage.mock.calls.map(([scope, offset]) => [scope, offset])).toEqual([[KV.sessions, 0], [KV.sessions, 1]]);
+    expect(result).toMatchObject({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD" });
+    expect(await kv.get(KV.graphNodes, "new-node")).toBeNull();
+  });
+
+  it("keeps a memory linked to a held session solely by a canonical observation", async () => {
+    await kv.set(KV.sessions, testSession.id, { ...testSession, codexNativeCapture: true });
+    const prior = { ...testMemory, sessionIds: [], sourceObservationIds: [testObs.id] };
+    await kv.set(KV.memories, prior.id, prior);
+    const result = await sdk.trigger("mem::import", { strategy: "merge", exportData: {
+      version: VERSION, sessions: [], observations: {}, summaries: [],
+      memories: [{ ...prior, sourceObservationIds: [], title: "Replacement" }],
+    } });
+    expect(result).toMatchObject({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD" });
+    expect(await kv.get(KV.memories, prior.id)).toEqual(prior);
+  });
+
+  it("reports a graph fanout hold even when an ordinary incoming session is missing from the roster", async () => {
+    const ordinary = { ...testSession, id: "ordinary-omitted" };
+    const held = { ...testSession, codexNativeCapture: true, semanticGraphCompletionVersion: 1 };
+    await kv.set(KV.sessions, ordinary.id, ordinary);
+    await kv.set(KV.sessions, held.id, held);
+    const list = kv.list;
+    kv.list = async <T>(scope: string): Promise<T[]> => scope === KV.sessions ? [held as T] : list(scope);
+    const result = await sdk.trigger("mem::import", { strategy: "merge", exportData: {
+      version: VERSION, sessions: [ordinary], observations: {}, memories: [], summaries: [],
+      graphNodes: [{ id: "new-node", type: "decision", name: "New" }],
+    } });
+    expect(result).toMatchObject({ success: false, code: "LEGACY_NATIVE_SESSION_HOLD" });
+    expect(await kv.get(KV.graphNodes, "new-node")).toBeNull();
+  });
+
   it("invalidates a native cursor after observations-only import and rejects invalid source paths before writing", async () => {
     const native = { ...testSession, codexNativeCapture: { version: 1, status: "caught_up", initializedAt: "2026-09-13T00:00:00Z",
       source: { sessionId: testSession.id, cwd: testSession.cwd, createdAt: testSession.startedAt, source: "cli", relativePath: "sessions/rollout-a.jsonl" },

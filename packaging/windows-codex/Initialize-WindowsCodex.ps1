@@ -38,11 +38,66 @@ function Get-InstallPortConflicts {
     return @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -in @($servicePorts.rest, $servicePorts.stream, $servicePorts.viewer, $servicePorts.mcp, $servicePorts.engine) })
 }
 
+function Get-PreparedActivationDigest {
+    param([byte[]]$Bytes)
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-','') }
+    finally { $sha.Dispose() }
+}
+
+function Read-PreparedActivationBytes {
+    param([IO.FileStream]$Stream)
+    $Stream.Position=0
+    $reader=[IO.BinaryReader]::new($Stream,[Text.Encoding]::UTF8,$true)
+    try {
+        $bytes=$reader.ReadBytes([int]$Stream.Length)
+        if ($bytes.Length -ne $Stream.Length) { throw 'Prepared activation metadata read is incomplete.' }
+        return ,$bytes
+    } finally { $reader.Dispose() }
+}
+
+function Write-PreparedActivationManifest {
+    param([IO.FileStream]$Stream,[byte[]]$OriginalBytes,$Manifest,[string]$OriginalPath,[Parameter(Mandatory)][byte[]]$OwnerBytes)
+    $base=[IO.Path]::GetFullPath([string]$Manifest.install_root).TrimEnd('\')
+    $path=[IO.Path]::GetFullPath($OriginalPath)
+    if (-not $path.StartsWith($base+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Activation original escapes installation.' }
+    $relative=$path.Substring($base.Length+1).Replace('\','/')
+    if ($relative -notmatch '^config/install-manifest\.activation-[a-f0-9]{32}\.original\.json$' -or
+        $Manifest.PSObject.Properties['activation_manifest_original']) { throw 'Unsupported activation original declaration.' }
+    $backup=[IO.File]::Open($path,'CreateNew','ReadWrite','Read')
+    try {
+        $backup.Write($OriginalBytes,0,$OriginalBytes.Length);$backup.Flush($true)
+        $digest=Get-PreparedActivationDigest $OriginalBytes
+        if ((Get-PreparedActivationDigest (Read-PreparedActivationBytes $backup)) -cne $digest) {
+            throw 'Activation original readback differs; current metadata was not overwritten.'
+        }
+        $Manifest|Add-Member -NotePropertyName activation_manifest_original -NotePropertyValue ([pscustomobject]@{
+            schema_version=1;kind='agentmemory-prepared-manifest-original';path=$relative;sha256=$digest;owner_sha256=(Get-PreparedActivationDigest $OwnerBytes)
+        })
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($Manifest | ConvertTo-Json -Depth 12))
+        try {
+            $Stream.Position=0;$Stream.SetLength(0)
+            $Stream.Write($bytes,0,$bytes.Length);$Stream.Flush($true)
+            if ((Get-PreparedActivationDigest (Read-PreparedActivationBytes $Stream)) -cne (Get-PreparedActivationDigest $bytes)) {
+                throw 'Activated metadata readback differs.'
+            }
+        } catch {
+            try {
+                $Stream.Position=0;$Stream.SetLength(0)
+                $Stream.Write($OriginalBytes,0,$OriginalBytes.Length);$Stream.Flush($true)
+                if ((Get-PreparedActivationDigest (Read-PreparedActivationBytes $Stream)) -cne (Get-PreparedActivationDigest $OriginalBytes)) {
+                    throw 'Prepared metadata restoration readback differs.'
+                }
+            } catch { throw "UNKNOWN activation metadata recovery; original preserved: $OriginalPath" }
+            throw "Activation metadata publication failed; prepared bytes restored; original preserved: $OriginalPath"
+        }
+    } finally { $backup.Dispose() }
+}
+
 function Invoke-FreshInstallation {
     param([switch]$Activate, [switch]$Execute)
     foreach ($path in @($root, $workspace, $registry, $node)) { Assert-LocalInstallPath $path }
-    $nodeVersion = (& $node --version).Trim()
-    if ($LASTEXITCODE -ne 0 -or $nodeVersion -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 24) { throw 'Node.js 24 or newer is required.' }
+    Assert-AgentMemoryInstallNodeIdentity -Identity $installNodeIdentity -NodePath $node
     $registryDocument = Get-Content -Encoding UTF8 -Raw -LiteralPath $registry | ConvertFrom-Json
     if ($null -eq $registryDocument.PSObject.Properties['projects'] -or $registryDocument.projects -isnot [Array]) { throw 'ProjectRegistry must contain a projects array.' }
     if (-not (Test-Path -LiteralPath $workspace -PathType Container) -or
@@ -58,13 +113,24 @@ function Invoke-FreshInstallation {
     if ($sid -in @('S-1-5-18', 'S-1-5-19', 'S-1-5-20')) { throw 'Run installation as the Windows user who will use Codex.' }
     $nonce = [Guid]::NewGuid().ToString('N')
     if ($Activate) {
-        $owner = Get-Content -Encoding UTF8 -Raw -LiteralPath $ownerPath | ConvertFrom-Json
-        $installed = Get-Content -Encoding UTF8 -Raw -LiteralPath $installManifestPath | ConvertFrom-Json
+        . (Join-Path $payload 'scripts\agentmemory-upgrade-retention.ps1')
+        $activationOwnerBytes=[IO.File]::ReadAllBytes($ownerPath)
+        $activationManifestBytes=[IO.File]::ReadAllBytes($installManifestPath)
+        $activationOwnerDigest=Get-PreparedActivationDigest $activationOwnerBytes
+        $activationManifestDigest=Get-PreparedActivationDigest $activationManifestBytes
+        $owner=ConvertFrom-AgentMemoryCloseoutObjectJson ([Text.Encoding]::UTF8.GetString($activationOwnerBytes).TrimStart([char]0xfeff))
+        $installed=ConvertFrom-AgentMemoryCloseoutObjectJson ([Text.Encoding]::UTF8.GetString($activationManifestBytes).TrimStart([char]0xfeff))
+        Assert-AgentMemoryCloseoutMetadata -Manifest $installed -InstallRoot $root -Operation update
+        Assert-AgentMemoryPreparedOriginal $installed
+        $preparedSources=@{}
+        foreach($file in $releaseManifest.immutable_files){$key=([string]$file.path).Replace('\','/');if($preparedSources.ContainsKey($key)){throw 'Ambiguous activation release source path.'};$preparedSources[$key]=[string]$file.sha256}
+        if($preparedSources.Count -ne @($installed.source_hashes.PSObject.Properties).Count){throw 'Prepared source map differs from this release.'}
+        foreach($property in $installed.source_hashes.PSObject.Properties){$key=$property.Name.Replace('\','/');if(-not $preparedSources.ContainsKey($key) -or $preparedSources[$key] -ine $property.Value){throw 'Prepared source path or digest differs from this release.'}}
         if ((Get-ManagedDataContractVersion -Manifest $installed) -ne $targetDataContract) {
             throw 'Prepared installation data contract does not match the activation release.'
         }
         if ([string]$installed.installation_status -ne 'prepared' -or [string]$installed.owner_sid -ne $sid -or
-            [string]$installed.install_root -ne $root -or [string]$owner.install_nonce -ne [string]$installed.install_nonce -or
+            [string]$installed.install_root -ne $root -or [string]$owner.intended_root -ne $root -or [string]$owner.install_nonce -ne [string]$installed.install_nonce -or
             [string]$installed.release_manifest_sha256 -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseManifestPath).Hash) {
             throw 'Activation requires this user''s prepared installation of this exact release.'
         }
@@ -147,13 +213,14 @@ function Invoke-FreshInstallation {
         Write-Utf8NoBom (Join-Path $root 'config\watchdog-task-registration.json') ($watchdog | ConvertTo-Json)
         $hashes = [ordered]@{}
         foreach ($file in $releaseManifest.immutable_files) { $hashes[([string]$file.path).Replace('/', '\')] = [string]$file.sha256 }
-        $installed = [ordered]@{ schema_version = 3; status = 'prepared'; installation_status = 'prepared'; install_nonce = $nonce; owner_sid = $sid; install_root = $root
+        $installed = [pscustomobject][ordered]@{ schema_version = 3; status = 'prepared'; installation_status = 'prepared'; install_nonce = $nonce; owner_sid = $sid; install_root = $root
             product = [string]$releaseManifest.product; product_id = [string]$releaseManifest.product_id
             downstream_version = [string]$releaseManifest.downstream_version; agentmemory_version = [string]$releaseManifest.agentmemory_version
             release_revision = [string]$releaseManifest.release_revision; package_relative_path = [string]$releaseManifest.package_relative_path
             data_contract_version = $targetDataContract
-            node_path = $node; release_manifest_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseManifestPath).Hash
+            node_path = $installNodeIdentity.Path; node_version = $installNodeIdentity.Version; release_manifest_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseManifestPath).Hash
             source_hashes = $hashes; security = @{} }
+        Set-InstalledNodeIdentity -Manifest $installed -Identity $installNodeIdentity -NodePath $node
         Write-Utf8NoBom $installManifestPath ($installed | ConvertTo-Json -Depth 12)
         $summary.prepared = $true
         $summary.next_step = 'Repeat the package command with --activate-prepared (dry-run), then add --execute to register tasks and hooks.'
@@ -161,6 +228,34 @@ function Invoke-FreshInstallation {
         $created = @()
         $createdRequirements = $false
         try {
+            $activationLock=$null;$activationOwnerStream=$null;$activationManifestStream=$null
+            $activationLockPath=Join-Path $root 'data\startup.lock'
+            foreach($path in @($activationLockPath,$ownerPath,$installManifestPath)){Assert-LocalInstallPath $path}
+            $activationLock=[IO.File]::Open($activationLockPath,'OpenOrCreate','ReadWrite','None')
+            $activationOwnerStream=[IO.File]::Open($ownerPath,'Open','Read','Read')
+            $activationManifestStream=[IO.File]::Open($installManifestPath,'Open','ReadWrite','Read')
+            $lockedOwnerBytes=Read-PreparedActivationBytes $activationOwnerStream
+            $lockedManifestBytes=Read-PreparedActivationBytes $activationManifestStream
+            if ((Get-PreparedActivationDigest $lockedOwnerBytes) -cne $activationOwnerDigest -or
+                (Get-PreparedActivationDigest $lockedManifestBytes) -cne $activationManifestDigest) {
+                throw 'Prepared activation metadata changed after preflight.'
+            }
+            $owner=ConvertFrom-AgentMemoryCloseoutObjectJson ([Text.Encoding]::UTF8.GetString($lockedOwnerBytes).TrimStart([char]0xfeff))
+            $installed=ConvertFrom-AgentMemoryCloseoutObjectJson ([Text.Encoding]::UTF8.GetString($lockedManifestBytes).TrimStart([char]0xfeff))
+            Assert-AgentMemoryCloseoutMetadata -Manifest $installed -InstallRoot $root -Operation update
+            Assert-AgentMemoryPreparedOriginal $installed
+            $preparedSources=@{}
+            foreach($file in $releaseManifest.immutable_files){$key=([string]$file.path).Replace('\','/');if($preparedSources.ContainsKey($key)){throw 'Ambiguous activation release source path.'};$preparedSources[$key]=[string]$file.sha256}
+            if($preparedSources.Count -ne @($installed.source_hashes.PSObject.Properties).Count){throw 'Prepared source map differs from this release.'}
+            foreach($property in $installed.source_hashes.PSObject.Properties){$key=$property.Name.Replace('\','/');if(-not $preparedSources.ContainsKey($key) -or $preparedSources[$key] -ine $property.Value){throw 'Prepared source path or digest differs from this release.'}}
+            if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $sid -or
+                [string]$installed.owner_sid -cne $sid -or [string]$installed.install_root -cne $root -or
+                [string]$owner.intended_root -cne $root -or [string]$installed.install_nonce -cne $nonce -or
+                [string]$owner.install_nonce -cne $nonce -or [string]$installed.installation_status -cne 'prepared' -or
+                (Get-ManagedDataContractVersion -Manifest $installed) -ne $targetDataContract -or
+                [string]$installed.release_manifest_sha256 -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseManifestPath).Hash) {
+                throw 'Prepared activation owner or release identity changed.'
+            }
             $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited
             $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
             foreach ($registration in @($daemon, $watchdog)) {
@@ -177,7 +272,11 @@ function Invoke-FreshInstallation {
             try { $bytes = [Text.Encoding]::UTF8.GetBytes($hooks.Toml); $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
             $installed.installation_status = 'activated'
             $installed.status = 'active'
-            Write-Utf8NoBom $installManifestPath ($installed | ConvertTo-Json -Depth 12)
+            Set-InstalledNodeIdentity -Manifest $installed -Identity $installNodeIdentity -NodePath $node
+            $activationOriginalPath=Join-Path $root ('config\install-manifest.activation-'+[Guid]::NewGuid().ToString('N')+'.original.json')
+            Assert-LocalInstallPath $activationOriginalPath
+            Write-PreparedActivationManifest -Stream $activationManifestStream -OriginalBytes $lockedManifestBytes -Manifest $installed -OriginalPath $activationOriginalPath -OwnerBytes $lockedOwnerBytes
+            $summary.activation_manifest_original=$activationOriginalPath
         } catch {
             $failure = $_
             foreach ($registration in $created) {
@@ -188,6 +287,10 @@ function Invoke-FreshInstallation {
                 Remove-Item -LiteralPath $managedRequirements
             }
             throw $failure
+        } finally {
+            if($activationManifestStream){$activationManifestStream.Dispose()}
+            if($activationOwnerStream){$activationOwnerStream.Dispose()}
+            if($activationLock){$activationLock.Dispose()}
         }
         $summary.activated = $true
         $summary.next_step = "Restart Codex, then run scripts\agentmemory-mcp.ps1 -Root '$root' -ValidateOnly to start and verify the owned service before adding the HTTP MCP connection."

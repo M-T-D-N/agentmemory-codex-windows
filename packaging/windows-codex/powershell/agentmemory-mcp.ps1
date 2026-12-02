@@ -47,11 +47,12 @@ catch {
 }
 
 function Get-ReservedConnections {
+    param([int[]]$OwnedProcessIds = @())
     $netstatPath = Join-Path $env:SystemRoot 'System32\netstat.exe'
-    $connections = foreach ($line in @(& $netstatPath -ano -p TCP)) {
+    $connections = foreach ($line in @(& $netstatPath -ano)) {
         if ($line -match '^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$') {
             $port = [int]$Matches[2]
-            if ($port -in $reservedPorts) {
+            if ($port -in $reservedPorts -or [int]$Matches[3] -in $OwnedProcessIds) {
                 [pscustomobject]@{
                     LocalAddress = [string]$Matches[1]
                     LocalPort = $port
@@ -82,19 +83,33 @@ function Test-IPv4LoopbackAddress {
     return $parsed.GetAddressBytes()[0] -eq 127
 }
 
+function Test-OwnedListenerPorts($State) {
+    $owned=@($State.daemon.pid,$State.engine.pid,$State.worker.pid,$State.state_worker.pid,$State.http_worker.pid)
+    $connections=@(Get-ReservedConnections -OwnedProcessIds $owned)
+    foreach ($connection in $Connections) {
+        $expectedPid = if ($connection.LocalPort -in @($servicePorts.viewer, $servicePorts.mcp)) { $state.worker.pid } elseif ($connection.LocalPort -eq $servicePorts.rest) { $state.http_worker.pid } else { $state.engine.pid }
+        if (-not (Test-IPv4LoopbackAddress -Address $connection.LocalAddress) -or $connection.LocalPort -notin $reservedPorts -or $connection.OwningProcess -ne $expectedPid) { return $false }
+    }
+    foreach ($port in @($servicePorts.rest, $servicePorts.stream, $servicePorts.engine, $servicePorts.mcp)) {
+        if (-not @($Connections | Where-Object { $_.LocalPort -eq $port })) { return $false }
+    }
+    return $true
+}
+
 function Test-OwnedServiceConnections {
-    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Connections)
     try {
         $statePath = Join-Path $resolvedRoot 'data\runtime-state.json'
         $state = Get-Content -Encoding UTF8 -Raw -LiteralPath $statePath | ConvertFrom-Json
-        if ($state.status -ne 'active' -or [string]$state.root -ine $resolvedRoot -or -not $state.run_id) { return $false }
+        if ($state.schema_version -ne 2 -or $state.status -ne 'active' -or [string]$state.root -ine $resolvedRoot -or -not $state.run_id) { return $false }
         $expectedPaths = @{
             daemon = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
             engine = Join-Path $resolvedRoot 'bin\iii.exe'
+            state_worker = Join-Path $resolvedRoot 'bin\iii-state.exe'
+            http_worker = Join-Path $resolvedRoot 'bin\iii-http.exe'
             worker = $NodePath
         }
         if ([string]$state.daemon.script_path -ine $daemonScript) { return $false }
-        foreach ($role in @('daemon', 'engine', 'worker')) {
+        foreach ($role in @('daemon', 'engine', 'state_worker', 'http_worker', 'worker')) {
             $identity = $state.$role
             if ([int]$identity.pid -le 0 -or [string]$identity.executable_path -ine $expectedPaths[$role]) { return $false }
             $process = Get-Process -Id ([int]$identity.pid) -ErrorAction Stop
@@ -107,6 +122,10 @@ function Test-OwnedServiceConnections {
                     if ([int]$identity.parent_pid -ne [int]$state.daemon.pid) { return $false }
                     $arguments = if ($role -eq 'engine') {
                         @('--config', (Join-Path $resolvedRoot 'data\iii-config.managed.yaml'), '--no-update-check')
+                    } elseif ($role -eq 'state_worker') {
+                        @('--url', "ws://127.0.0.1:$($servicePorts.engine)")
+                    } elseif ($role -eq 'http_worker') {
+                        @('--url', "ws://127.0.0.1:$($servicePorts.engine)", '--config', (Join-Path $resolvedRoot 'data\iii-http.managed.yaml'))
                     } else { @((Join-Path $resolvedRoot 'bin\agentmemory-worker.mjs'), '--no-engine', '--tools', 'all', '--port', [string]$servicePorts.rest) }
                     $expectedCommand = ((@('"' + $expectedPaths[$role] + '"') + $arguments) -join ' ')
                     if ([string]$identity.expected_command_line -cne $expectedCommand -or
@@ -117,13 +136,7 @@ function Test-OwnedServiceConnections {
         $launcher = Get-Process -Id ([int]$state.daemon.parent_pid) -ErrorAction Stop
         try { if ($launcher.HasExited -or [string]$launcher.Path -ine $hiddenLauncherPath) { return $false } }
         finally { $launcher.Dispose() }
-        foreach ($connection in $Connections) {
-            $expectedPid = if ($connection.LocalPort -in @($servicePorts.viewer, $servicePorts.mcp)) { $state.worker.pid } else { $state.engine.pid }
-            if (-not (Test-IPv4LoopbackAddress -Address $connection.LocalAddress) -or $connection.LocalPort -notin $reservedPorts -or $connection.OwningProcess -ne $expectedPid) { return $false }
-        }
-        foreach ($port in @($servicePorts.rest, $servicePorts.stream, $servicePorts.engine, $servicePorts.mcp)) {
-            if (-not @($Connections | Where-Object { $_.LocalPort -eq $port })) { return $false }
-        }
+        if (!(Test-OwnedListenerPorts $state)) { return $false }
         $current = Get-Content -Encoding UTF8 -Raw -LiteralPath $statePath | ConvertFrom-Json
         return $current.status -eq 'active' -and $current.root -ieq $resolvedRoot -and $current.run_id -ceq $state.run_id
     } catch { return $false }
@@ -131,14 +144,14 @@ function Test-OwnedServiceConnections {
 
 function Test-ServiceReady {
     try {
+        if (!(Test-OwnedServiceConnections)) { return $false }
         if (-not (Test-AgentMemoryHealth)) {
             return $false
         }
         if (-not (Test-AgentMemoryMcpHttp)) {
             return $false
         }
-        $connections = Get-ReservedConnections
-        return Test-OwnedServiceConnections -Connections $connections
+        return $true
     }
     catch {
         return $false

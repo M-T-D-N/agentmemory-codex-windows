@@ -8,7 +8,7 @@ import {createWindowsHostAdapter,createSyntheticWindowsHostAdapter} from './wind
 import {randomUUID} from 'node:crypto';
 import {fixedCopyFailure,verifyFixedCopyFailureOutcome} from './windows-fixed-copy-failure.mjs';
 import {verifyPreparedResumeEvidence,preparedResumeClaimKey,verifyPreparedConfigureContinuation,assertConfigureContinuationOrdinal} from './windows-prepared-resume.mjs';
-import {hash,verifyMemoryPreservation} from './distribution-qualification.mjs';
+import {hash,verifyMemoryPreservation,windowsRuntimeRoles,verifyNativeWorkerIdentity} from './distribution-qualification.mjs';
 import {ensureWindowsEvidenceParents,assertWindowsLauncherPolicyInheritance,createWindowsExecutionPreparation,createSyntheticWindowsExecutionPreparation} from './windows-execution-preparation.mjs';
 
 const phases={restart:['stop','start'],managed_update:['update'],failure_recovery:['inject','recover']};
@@ -18,11 +18,13 @@ const fixedKeys=(x,keys)=>assert(x && Object.keys(x).every(k=>keys.includes(k)),
 async function realDigest(path){const s=await lstat(path);assert(s.isFile() && !s.isSymbolicLink(),'Unsafe candidate file');const h=createHash('sha256');for await(const b of createReadStream(path))h.update(b);return h.digest('hex');}
 const realIO={read:readFile,digest:realDigest,now:()=>new Date().toISOString()};
 
-export function verifyWindowsOwnershipObservation(value,{plan,target,operation,previous,allowTransition=false}) {
+export function verifyWindowsOwnershipObservation(value,{plan,target,operation,previous,allowTransition=false,runtimeRoles}) {
   assert(value && value.execution_id===plan.execution_id && value.install_root===target.root && value.owner_sid===target.owner_sid && value.operation===operation,'Ownership observation binding mismatch');
   assert(Number.isFinite(Date.parse(value.observed_at_utc)),'Missing ownership observation time');
   if(operation==='preflight'){assert.equal(value.status,'absent');return value;}
   assert.equal(value.install_nonce,target.install_nonce,'Ownership nonce mismatch');
+  if(previous && previous.installed_manifest_sha256 && (!allowTransition || operation.startsWith('cleanup-')))
+    assert.equal(value.installed_manifest_sha256?.toLowerCase(),previous.installed_manifest_sha256.toLowerCase(),'Installed manifest changed without an owned update');
   assert(['prepared','active','inactive','failed','retired'].includes(value.status),'Unknown ownership state');
   assert.equal(typeof value.watchdog_active,'boolean');
   assert(Array.isArray(value.tasks)&&value.tasks.length===2 && Array.isArray(value.processes),'Incomplete owned task/process observation');
@@ -38,15 +40,22 @@ export function verifyWindowsOwnershipObservation(value,{plan,target,operation,p
     else {const a=task.actual_action;assert(a && a.owner_sid===r.owner_sid && a.arguments===r.arguments && win32.normalize(a.execute).toLowerCase()===win32.normalize(r.execute).toLowerCase() && win32.normalize(a.working_directory).toLowerCase()===win32.normalize(r.working_directory).toLowerCase(),'Observed task action differs');}
     if(previous){const old=previous.tasks.find(x=>x.kind===task.kind);assert(old && old.identity_sha256===task.identity_sha256,'Protected task registration changed');}
   }
-  const roles=new Set();
+  const roles=new Set(), livePids=new Set();
   for(const proc of value.processes){
-    assert(['daemon','engine','worker','watchdog'].includes(proc.role)&&!roles.has(proc.role),'Unknown/duplicate recorded process');roles.add(proc.role);
+    assert(['daemon','engine','worker','state_worker','http_worker','watchdog'].includes(proc.role)&&!roles.has(proc.role),'Unknown/duplicate recorded process');roles.add(proc.role);
     assert(Number.isSafeInteger(proc.pid)&&proc.pid>0 && ['absent','present'].includes(proc.state) && Number.isFinite(Date.parse(proc.creation_date)) && Date.parse(proc.creation_date)<=Date.parse(value.observed_at_utc),'Unknown or malformed process identity');
     if(proc.state==='present')assert(Number.isSafeInteger(proc.parent_pid)&&proc.parent_pid>0 && /^[a-f0-9]{64}$/.test(proc.command_sha256) && (inside(target.root,proc.executable_path)||win32.normalize(proc.executable_path).toLowerCase()===win32.normalize(plan.node_path).toLowerCase()||win32.normalize(proc.executable_path).toLowerCase()===win32.normalize(plan.windows_e2e.powershell.path).toLowerCase()),'Process command/parent/executable mismatch');
+    if(proc.state==='present'){
+      assert(!livePids.has(proc.pid),'Repeated live process identity');livePids.add(proc.pid);
+      verifyNativeWorkerIdentity(proc.role,proc,value.processes.find(p=>p.role==='daemon'),target.root);
+    }
     if(previous&&(!allowTransition||operation.startsWith('cleanup-'))){const old=previous.processes.find(x=>x.role===proc.role);assert(old&&old.pid===proc.pid&&old.creation_date===proc.creation_date,'PID/run identity changed without an owned action');if(proc.state==='present')assert(old.state==='present'&&old.parent_pid===proc.parent_pid&&old.command_sha256===proc.command_sha256&&old.executable_path===proc.executable_path,'Process command/parent binding changed');}
   }
   if(previous&&(!allowTransition||operation.startsWith('cleanup-')))assert(previous.processes.every(x=>roles.has(x.role)),'Recorded process identity disappeared from observation');
-  if(value.status==='active')assert(['daemon','worker','engine'].every(role=>value.processes.some(x=>x.role===role&&x.state==='present')),'Active runtime process evidence missing or absent');
+  if(value.status==='active'){
+    assert(Array.isArray(runtimeRoles) && runtimeRoles.every(role=>value.processes.some(p=>p.role===role&&p.state==='present')),'Active runtime process evidence missing or absent');
+    assert(value.processes.every(p=>p.role==='watchdog'||runtimeRoles.includes(p.role)),'Process role differs from fixed payload inventory');
+  }
   if(operation.startsWith('cleanup-')){assert.equal(value.status,'retired');assert.deepEqual([...value.tasks_removed].sort(),value.tasks.map(t=>t.name).sort(),'Owned task removal proof missing');assert.equal(value.root_removed,operation==='cleanup-remove');assert.equal(value.auth_retained,!value.root_removed);}
   return value;
 }
@@ -88,7 +97,17 @@ async function create(options,io,synthetic,makeHost,makePreparation,resumeSpec,c
   async function save(value){await init();const path=join(root,'producer-'+(++seq)+'.json'),b=Buffer.from(JSON.stringify(value,null,2));const f=await open(path,'wx');try{await f.writeFile(b);await f.sync();}finally{await f.close();}return {path,sha256:hash(b)};}
   async function load(ref){const relative=win32.relative(root,ref.path);assert(relative&&!relative.startsWith('..')&&!win32.isAbsolute(relative),'Foreign capture');const b=await readFile(ref.path);assert.equal(hash(b),ref.sha256,'Capture changed');return parse(b);}
   const target=id=>{assert(targets[id]&&!removed.has(id),'Unknown or retired target');return {...targets[id],install_nonce:nonces.get(id)};};
-  async function probe(id,operation='inspect',expected,allowTransition=false,requireStopped=false){const prior=expected?.value??observations.get(id)?.value;const receipt=await host.ownership({installationId:id,operation,...(expected?{expected:expected.ref.observation}:{} )});const value=await load(receipt.observation);verifyWindowsOwnershipObservation(value,{plan,target:target(id),operation,previous:prior?.status==='absent'?undefined:prior,allowTransition});if(requireStopped){assert(expected&&prior,'Stop must retain its pre-action ownership proof');assert(value.processes.every(p=>(requireStopped==='runtime'&&p.role==='watchdog')||p.state==='absent'),'Stopped PID remains present or absence is unconfirmed');assert(prior.processes.every(old=>value.processes.some(p=>p.role===old.role&&p.pid===old.pid&&p.creation_date===old.creation_date&&((requireStopped==='runtime'&&p.role==='watchdog')?p.state===old.state:p.state==='absent'))),'Pre-stop PID absence is unconfirmed');}observations.set(id,{ref:receipt,value});return value;}
+  async function installedRuntimeRoles(value, target, expectedManifest) {
+    if(value.status === 'absent') return;
+    assert.equal(value.installed_manifest_sha256?.toLowerCase(),expectedManifest,'Installed manifest differs from expected lifecycle phase');
+    if(value.status !== 'active') return;
+    if(expectedManifest === plan.manifest_sha256) return windowsRuntimeRoles(manifest.immutable_files.map(file=>file.path));
+    assert(target.predecessor_release_root && expectedManifest === target.predecessor_manifest_sha256, 'Unknown active installation manifest');
+    const bytes = await io.read(win32.join(target.predecessor_release_root, 'release-manifest.json'));
+    assert.equal(hash(bytes),target.predecessor_manifest_sha256,'Predecessor inventory changed');
+    return windowsRuntimeRoles(parse(bytes).immutable_files.map(file=>file.path));
+  }
+  async function probe(id,operation='inspect',expected,allowTransition=false,requireStopped=false,expectedManifest){const prior=expected?.value??observations.get(id)?.value;const receipt=await host.ownership({installationId:id,operation,...(expected?{expected:expected.ref.observation}:{} )});const value=await load(receipt.observation);verifyWindowsOwnershipObservation(value,{plan,target:target(id),operation,previous:prior?.status==='absent'?undefined:prior,allowTransition,runtimeRoles:await installedRuntimeRoles(value,target(id),expectedManifest??prior?.installed_manifest_sha256?.toLowerCase()??plan.manifest_sha256)});if(requireStopped){assert(expected&&prior,'Stop must retain its pre-action ownership proof');assert(value.processes.every(p=>(requireStopped==='runtime'&&p.role==='watchdog')||p.state==='absent'),'Stopped PID remains present or absence is unconfirmed');assert(prior.processes.every(old=>value.processes.some(p=>p.role===old.role&&p.pid===old.pid&&p.creation_date===old.creation_date&&((requireStopped==='runtime'&&p.role==='watchdog')?p.state===old.state:p.state==='absent'))),'Pre-stop PID absence is unconfirmed');}observations.set(id,{ref:receipt,value});return value;}
   async function guard(action){assert(!busy,'Producer operation in flight');assert(!fault,'Producer is held after prior failure or unknown outcome');assert(execute,'Producer execution disabled');busy=true;try{if(activeProof){for(const ref of activeProof.original_refs)assert.equal(hash(await io.read(ref.archive_path??ref.path)),ref.sha256,'Original active-timeout evidence changed');if(activeClaimRef)assert.equal(hash(await io.read(activeClaimRef.path)),activeClaimRef.sha256,'Active admission claim changed');}await init();return await action();}catch(error){fault=error;try{error.producer_failure=await save({...flags,status:'held',original_error:String(error.message),original_receipt:error.receipt??null});}catch(storage){error.producer_storage_error=storage;}throw error;}finally{busy=false;}}
   async function memory(id,spec,kind,memoryId){const invoke=authorization=>host.memory({installationId:id,kind,authorization,...(kind==='created'?{body:spec.remember}:kind==='search'?{body:spec.search}:{id:memoryId})});const ref=preparation?await preparation.withCredential({installationId:id,installNonce:nonces.get(id)},invoke):await invoke(spec.authorization);const v=await load(ref);assert(v.status_code>=200&&v.status_code<300,'Actual memory API failed');const body=await load(v.response);return {ref,body};}
   function specCheck(spec){fixedKeys(spec,preparation?['scenario','installationId','remember','search']:['scenario','installationId','authorization','remember','search']);const t=target(spec.installationId);if(preparation)assert(configured.has(spec.installationId),'Scoped configuration is required before activation');else assert(typeof spec.authorization==='string'&&spec.authorization&&!/[\r\n]/.test(spec.authorization),'Explicit synthetic credential injection required');assert(spec.remember?.project===t.project&&spec.search?.project===t.project,'Wrong memory project');}
@@ -99,7 +118,7 @@ async function create(options,io,synthetic,makeHost,makePreparation,resumeSpec,c
     admitExisting:({installationId:id})=>guard(async()=>{
       const t=target(id);assert(preparation&&t.enroll_fresh!==true&&!configured.has(id),'Unused existing target admission required');
       assert(/^[a-f0-9]{64}$/.test(t.predecessor_manifest_sha256)&&t.predecessor_manifest_sha256!==plan.manifest_sha256,'Pinned distinct predecessor required');
-      const current=await probe(id);assert.equal(current.status,'active');assert.equal(current.model_origin,'http://127.0.0.1:1/v1');
+      const current=await probe(id,'inspect',undefined,false,false,t.predecessor_manifest_sha256);assert.equal(current.status,'active');assert.equal(current.model_origin,'http://127.0.0.1:1/v1');
       const admission=await preparation.inspectExisting({installationId:id,installNonce:nonces.get(id),installedManifestSha256:t.predecessor_manifest_sha256});
       assert(Date.parse(admission.observed_at_utc)>=Date.parse(current.observed_at_utc),'Existing configuration observation predates ownership');
       configured.add(id);await save({...flags,phase:'existing_target_admitted',installation_id:id,admission,ownership:observations.get(id).ref});return admission;
@@ -161,7 +180,8 @@ async function create(options,io,synthetic,makeHost,makePreparation,resumeSpec,c
       if(name==='failure_recovery'){
         assert.deepEqual(plan.windows_e2e.failure_fixture,fixedCopyFailure,'No reviewed fixed qualification fixture; default installer is not a failure injector');
       }
-      const admission=await probe(id);assert.equal(admission.model_origin,'http://127.0.0.1:1/v1','Explicit closed model endpoint required; producer never writes config');
+      const initialManifest=['managed_update','failure_recovery'].includes(name)?t.predecessor_manifest_sha256:plan.manifest_sha256;
+      const admission=await probe(id,'inspect',undefined,false,false,initialManifest);assert.equal(admission.model_origin,'http://127.0.0.1:1/v1','Explicit closed model endpoint required; producer never writes config');
       let memoryId;
       if(name!=='fresh_install'){const created=await memory(id,spec,'created');record.memory.created=created.ref;memoryId=(created.body.result?.memory??created.body.memory)?.id;assert(typeof memoryId==='string'&&memoryId,'Missing actual created ID');}
       for(const phase of name==='fresh_install'?['activate','start']:phases[name]){
@@ -189,7 +209,10 @@ async function create(options,io,synthetic,makeHost,makePreparation,resumeSpec,c
           const fields=['original_error','original_error_id','original_error_hresult','restore_error','phase','outcome','restoration_completed','runtime_ready','runtime_stopped'];
           record.failure=await host.failure({installationId:id,failedAction:process,details:Object.fromEntries(fields.filter(k=>Object.hasOwn(details,k)).map(k=>[k,details[k]])),...(restoredState?{restoredState}:{})});
         }
-        if(phase!=='stop'&&!activationOnly)await probe(id,'inspect',undefined,true);
+        if(phase!=='stop'&&!activationOnly){
+          const expectedManifest=phase==='inject'?t.predecessor_manifest_sha256:plan.manifest_sha256;
+          await probe(id,'inspect',undefined,true,false,expectedManifest);
+        }
       }
       if(preparation&&t.enroll_fresh!==true)await preparation.inspectExisting({installationId:id,installNonce:nonces.get(id),installedManifestSha256:plan.manifest_sha256});
       if(name==='fresh_install'){const created=await memory(id,spec,'created');record.memory.created=created.ref;memoryId=(created.body.result?.memory??created.body.memory)?.id;assert(typeof memoryId==='string'&&memoryId);}

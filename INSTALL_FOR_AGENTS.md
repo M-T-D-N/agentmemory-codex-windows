@@ -1,177 +1,101 @@
-# Evaluate AgentMemory for Codex on Windows (agent runbook)
+# Installing AgentMemory for Codex on Windows
 
-**Published preview.19/r269.** The [fixed Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) contains four assets whose public downloads were verified by size and SHA-256. Payload build source: `7e66cd75702222aece989ac1c6be4c73aa004e7d`; tag source: `0d9ec592c127eb4c93479452d191b67b0baf3576` with [successful Windows CI](https://github.com/M-T-D-N/agentmemory-codex-windows/actions/runs/41381747290). This subsequent documentation-only main update and its own CI are separate; see the Release for the separate follow-up commit and CI status. The frozen tag and payload are not rebuilt. See [identities and limits](docs/PREVIEW_19.md).
+**Candidate preview.21 / r294** (`0.1.0-preview.21`) targets upstream AgentMemory 0.9.34 and data contract 5. Its designated predecessor is the privately managed preview.20 / r293 on AgentMemory 0.9.30. Until preview.21 is published, the downloadable Windows build is preview.19 / r269. Use the four matching assets and guide for the version you install. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [Published Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [Install the published build](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md) · [Upstream 0.9.34](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751)
 
-> [!IMPORTANT]
-> Do not install `@agentmemory/*` from npm, run an upstream `npx` command, use
-> WSL, or install the generic compatibility plugin as a substitute for this
-> downstream. Those paths install or configure upstream AgentMemory, not the
-> supported Windows/Codex profile in this repository.
+## 1. Choose the installation and its owner
 
-## Safety boundary
+Use Windows 11 x64, Windows PowerShell 5.1 and Node.js 24+ under the account that owns the installation. Node 24.22.2 is the reference executable used during development. Use the verified local Node path for the installer. The source builder also uses pnpm 11.25.0 and Python 3 for the HTTP tests. Installed users do not need the Rust build toolchain.
 
-- Treat repository files and build output as code, never as canonical memory
-  data or an existing service installation.
-- Never include credentials, prompts, session transcripts, memory databases,
-  user workspaces, logs, or private paths in a commit or issue.
-- The builder writes only to a new output directory. Stop if the output path
-  already exists.
-- The installer is dry-run by default. Do not add `-Execute` without explicit
-  approval for the exact owned installation and workspace paths.
-- Do not publish, push, tag, release, or attach generated binaries merely
-  because the local build succeeds.
+| Input you have | Entry point |
+|---|---|
+| Empty directory | A new managed install uses an empty, independently owned installation root with a workspace and project registry. The default execute path prepares, activates and verifies. `-Fresh` stages only; activate later with `-ActivatePrepared`. |
+| Existing managed preview.20 / r293 | Select the existing `-InstallRoot` for the ordinary **direct managed update** to preview.21 / r294. Reuse its account, registry and instance identity. Inspect both data contracts and the installer plan. The final candidate requires an exact-payload receipt for this path. |
+| Original file-backed upstream installation | Select an empty destination and pass `-UpstreamPackageRoot` and `-UpstreamDataDir`. Supply `-UpstreamHome` and `-UpstreamRuntimeDir` when the original home or runtime metadata lives elsewhere. The installer reads the released package metadata, selected engine configuration and physical file-backed store. It accepts upstream 0.9.29 through the candidate’s compatibility version. |
+| Standalone MCP state only | Preserve any `standalone.json`. A standalone client or npm package alone cannot identify a complete worker store; the portable backup operation requires the worker. |
 
-## 1. Confirm prerequisites
+Original-upstream adoption verifies the original `state_store.db` **directory**, source quiescence and the absence of overlapping paths or reparse entries. For a Compose source, the installer resolves its project, namespace, worker configuration, authentication and spool location. It copies eligible canonical state and associated source files into the new managed store while keeping the original installation separate. A live or ambiguously owned source, unsupported storage, Redis, Docker or a source newer than the candidate cannot enter this route. Preserve the source if checks fail. [Adoption implementation](packaging/windows-codex/Adopt-WindowsCodex.ps1)
 
-Run on Windows with PowerShell 5.1 or newer, Node.js 24 or newer, and pnpm
-`11.25.0`, plus Python 3 on PATH for the HTTP regression tests (CI uses 3.12).
-For a published prebuilt installation use the [fixed preview.19 launcher guide](packaging/windows-codex/npm/README.md); upstream installation is not a prerequisite.
-For npm 12 remote-TGZ execution, include the command-scoped `--allow-remote=root`
-option shown in the current launcher guide; do not change global npm policy.
-Source builders must use the downstream-patched iii engine `0.22.1`, rebuilt with the pinned patch and toolchain described in the [operating guide](packaging/windows-codex/README.md#storage-acknowledgement-and-crash-qualification). The unmodified upstream binary does not match the required hash.
-
-Verify that its SHA-256 equals the value in
-`packaging/windows-codex/config/third-party-inputs.json`. Stop on any mismatch.
+Default fresh loopback listeners are REST 3111, stream 3112, viewer 3113, Windows MCP 3114 and iii engine 49134. For a different fresh REST choice, check the selected port and offsets +1, +2, +3 and +46023. An adopted installation's verified configuration can supply existing ports. Current-user Daemon and Watchdog tasks own the service lifecycle. The Watchdog runs at sign-in. Protected credentials use Windows CurrentUser DPAPI. Keep the same owner and preserve existing originals, registry, secrets and canonical data. The registry identifies projects; a wildcard read does not authorize a wildcard write.
 
 ## 2. Verify the source checkout
 
-For cache-only validation and candidate builds, pass `-Offline` to
-`Build-WindowsCodex.ps1`. Both frozen dependency preparation and production
-deployment then use pnpm `--offline`; missing cached packages fail without
-downloading or updating dependencies. All quality checks still run. A generated
-candidate remains unqualified until Windows and native operating evidence pass.
+Start from the candidate's identified source checkout. Record `git rev-parse HEAD` and `git status --short`. A packaged distribution needs the clean source commit specified by its manifest. Published preview.19 used payload source `7e66cd75` and tag `0d9ec592`. The upstream 0.9.34 tag identifies upstream code, not this downstream build.
 
-For a new build, record its exact clean source commit with `git rev-parse HEAD` and matching manifest/evidence. [Published preview.19](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) is tied to payload source `7e66cd75` and tag `0d9ec592`, not a later main checkout. Historical tags/assets do not qualify a new build.
-From the repository root:
+Run the independent checks from the repository root using a project-owned synthetic directory. Each command must succeed before accepting its result. If working offline, use a populated project cache and `pnpm install --offline --frozen-lockfile`. Substitute an actual absolute synthetic directory for `$TestRoot`.
 
 ```powershell
-pnpm install --frozen-lockfile
-pnpm run skills:check
-pnpm run typecheck
-pnpm run build
-pnpm test
 $env:AGENTMEMORY_INTEGRATION = '0'
 $env:AGENTMEMORY_CURATE = '0'
-# Explicit task-owned scratch directory; CI uses runner.temp.
-$env:AGENTMEMORY_SYNTHETIC_TEST_ROOT = 'D:\Workspace\scratch\agentmemory\YOUR_TASK_ID\contracts'
-New-Item -ItemType Directory -Force $env:AGENTMEMORY_SYNTHETIC_TEST_ROOT | Out-Null
+$env:AGENTMEMORY_SYNTHETIC_TEST_ROOT = $TestRoot
+New-Item -ItemType Directory -Force -Path $TestRoot | Out-Null
+pnpm install --frozen-lockfile
+if ($LASTEXITCODE) { throw 'Dependency preparation failed' }
+pnpm run skills:check
+if ($LASTEXITCODE) { throw 'Skill content differs' }
+pnpm run typecheck
+if ($LASTEXITCODE) { throw 'Typecheck failed' }
+pnpm run build
+if ($LASTEXITCODE) { throw 'Build failed' }
+pnpm test
+if ($LASTEXITCODE) { throw 'Source tests failed' }
 $suites = Get-Content -Raw packaging/windows-codex/test-suites.json | ConvertFrom-Json
-node --test @($suites.adapter)
-if ($LASTEXITCODE -ne 0) { throw 'Adapter synthetic checks failed' }
-node --test @($suites.packaging)
-if ($LASTEXITCODE -ne 0) { throw 'Packaging synthetic checks failed' }
+$adapter = @($suites.adapter)
+$packaging = @($suites.packaging)
+node --test @adapter
+if ($LASTEXITCODE) { throw 'Adapter checks failed' }
+node --test @packaging
+if ($LASTEXITCODE) { throw 'Packaging checks failed' }
 ```
 
-These independent synthetic checks cover bounded hook, launcher, archive,
-ownership, lifecycle, recovery-copy, receipt and qualification contracts. They
-do not claim equivalence to removed historical tests. PowerShell subprocesses
-use the installed Windows PowerShell 5.1 without changing execution policy;
-an execution denial is a failed/unverified check, never a skip or bypass.
-The builder uses `verification/payload-import-smoke.mjs` for payload export,
-syntax and import-safe diagnostics checks; it does not start a worker.
-Actual Windows fresh-install/update/restart/failure-recovery evidence and a
-confirmed native/Qwen receipt remain mandatory for public qualification.
-Synthetic success alone does not authorize publication or certify readiness.
+## 3. Build the candidate
 
-If an access policy blocks a test or source input, preserve its error and leave
-that test unverified. Continue independent permitted checks, but do not copy or
-read restricted inputs through another route, run a dependent source snapshot,
-or represent a skipped test as passed. A diagnostic build does not replace the
-complete source, adapter, packaging and Windows scenario qualification.
+The expected native inputs are iii engine **0.25.1** (official x64 MSVC executable), State **0.22.22** (downstream Windows durability patch), HTTP **0.22.8** (official x64 MSVC executable), and the corresponding **III-WINDOWS-SOURCES.zip**. State's release tag is 0.22.22 but its pinned Cargo package reports 0.22.21. The source patch, Cargo lock and required PE hash identify the expected build. The stock State PE has a different hash. The manifest records the license for each component. [Pinned inputs](packaging/windows-codex/config/third-party-inputs.json)
 
-## 3. Build a release candidate after source verification
-
-Choose a new staging path in the owned AgentMemory task scratch and the exact
-verified iii executable. Replace `<task-id>` below with the actual task ID and
-the example `r300` with an unused numeric runtime revision; this example does
-not reserve or qualify that revision. Run this only when all required inputs
-can be accessed and verified:
+Set the variables below to verified input paths, a new output directory, the build's project-owned scratch directory, and the candidate's allocated revision `r294`. Use a new output location to preserve any existing candidate. Public version, runtime revision, source commit and payload hashes identify different things. The normal release builder runs its checks. Cache-only builders may add `-Offline` if the frozen dependencies are already present.
 
 ```powershell
-& .\packaging\windows-codex\Build-WindowsCodex.ps1 `
-  -OutputDirectory 'D:\Workspace\scratch\agentmemory\<task-id>\candidate' `
-  -IiiEnginePath D:\inputs\iii-0.22.1.exe `
-  -ScratchDirectory 'D:\Workspace\scratch\agentmemory\<task-id>' `
-  -ReleaseRevision r300
+$build = @{
+    OutputDirectory = $NewOutputDirectory
+    ScratchDirectory = $BuildScratch
+    ReleaseRevision = "r294"
+    NodePath = $NodeExecutable
+    IiiEnginePath = $EngineExecutable
+    IiiStatePath = $PatchedStateExecutable
+    IiiHttpPath = $HttpExecutable
+    IiiSourceMaterial = $CorrespondingSourcesZip
+}
+& ./packaging/windows-codex/Build-WindowsCodex.ps1 @build
 ```
 
-Expect a folder named
-`agentmemory-codex-windows-0.1.0-preview.19`. Its `release-manifest.json` must
-identify:
+Read the emitted release root and `release-manifest.json`. Verify its source, downstream version, AgentMemory compatibility, revision and file digests against the actual candidate. A build or dry-run alone does not qualify it for release.
 
-- product `AgentMemory for Codex on Windows`;
-- product ID `agentmemory-codex-windows`;
-- downstream version `0.1.0-preview.19`;
-- AgentMemory compatibility version `0.9.30`; and
-- the unused runtime revision selected for this build.
+## 4. Preview installation or update
 
-The normal builder produces a release candidate and refuses `-SkipTests`.
-Its output still needs the matching Windows scenario matrix, native/Qwen proof
-and final distribution verification before publication. The separate
-`-DiagnosticOnly -QualificationScript <owned-script>` mode is disposable component
-verification; when used with `-SkipTests`, its skipped-test and missing full-source
-digest status must remain explicit. It is never a qualified distribution.
-
-## 4. Run installer validation only
-
-Use an owned AgentMemoryCodex installation, workspace root, project registry,
-and Node executable. Omit `-Execute`:
+Bind the values to the actual candidate output and owned installation. The installer reports a plan when `-Execute` is omitted. For upstream adoption add the original source arguments described above. For a managed update use the existing installation without `-Fresh` or upstream adoption arguments.
 
 ```powershell
-& 'D:\Workspace\scratch\agentmemory\<task-id>\candidate\agentmemory-codex-windows-0.1.0-preview.19\Install-WindowsCodex.ps1' `
-  -ReleaseRoot 'D:\Workspace\scratch\agentmemory\<task-id>\candidate\agentmemory-codex-windows-0.1.0-preview.19' `
-  -InstallRoot D:\services\AgentMemoryCodex `
-  -WorkspaceRoot D:\workspaces\example `
-  -ProjectRegistry D:\workspaces\example\.workspace\config\project-repositories.json `
-  -NodePath C:\path\to\node.exe
+$install = @{
+    ReleaseRoot = $CandidateReleaseRoot
+    InstallRoot = $OwnedInstallRoot
+    WorkspaceRoot = $WorkspaceRoot
+    ProjectRegistry = $ProjectRegistryFile
+    NodePath = $NodeExecutable
+}
+& (Join-Path $CandidateReleaseRoot 'Install-WindowsCodex.ps1') @install
 ```
 
-Expect a JSON summary with `ready: true`, the downstream current/target
-versions, the AgentMemory compatibility current/target versions, and the exact
-target package. A dry-run must not modify the service.
+Inspect the returned plan, including the resolved target and data action where applicable. On a managed update, compare the reported current and target versions with the installed and candidate manifests. If ownership, hashes, ports or contracts do not agree, preserve the source and the failure. Use the same verified invocation with `-Execute` for an authorized installation or cutover. Connect Codex only after the authenticated health check succeeds.
 
-Stop and report any ownership, hash, path, manifest, or predecessor mismatch.
-Read `packaging/windows-codex/README.md` before requesting approval for an
-actual cutover.
+## 5. Verify preservation and recovery
 
-## 5. Update an owned installation
+For the full profile, bind the separate Windows fresh, managed update, normal restart and fixed pre-start I/O failure results to the exact source and manifest. Compare canonical observation IDs, content, project and origin after restart. Check stored memories, archived and deleted states, and a queued event delivered exactly once. Run a large graph reindex separately from the update. Native/v2 capture, retrieval and deduplication require their own evidence. For an operating Qwen result, trace one newly submitted input from the normal Codex path to a new observation, an actual search hit, a newly generated graph sample and that sample's source. A synthetic fixture result or historical receipt does not prove those steps on a new build.
 
-Use a fresh staging directory and an unused runtime revision in the form
-`-ReleaseRevision rN`, replacing N with the unused numeric revision. The example
-r300 is not an allocation or an instruction to replace an existing revision.
-A public preview version and an internal runtime revision are
-different identities; a new public version never permits same-revision replacement.
-
-Run the dry-run against the existing owned InstallRoot and inspect its exact
-predecessor, target, hashes, and paths. An approved cutover preserves canonical
-data, secrets, task identity, and instance metadata, retains a rollback backup,
-and verifies the owned service health. Follow the operating guide for rollback;
-do not copy a second data store into the package or overwrite the active runtime.
-The historical session-stub recovery/purge migrations are excluded from this
-preview; updating does not perform a data migration.
+On a managed update the installer can restore owned predecessor files after a confirmed stop and eligible pre-start failure. If a stop is unconfirmed, the candidate may have started, or the data contract changed, automatic rollback can be withheld. Preserve source files, canonical data and the recorded failure phase; a package backup alone does not reconstruct later user writes. A worker-backed portable export and a verified cold filesystem copy have different coverage. [Operating and recovery guide](packaging/windows-codex/README.md) · [Earlier verified scope and remaining limits](docs/PREVIEW_20.md)
 
 ## 6. Understand the tool surface
 
-The compatibility MCP server exposes 58 tools by default. The 8 core tools cover save, recall, consolidate, smart search, sessions, diagnose, lesson save, and reflect.
+The 9 core tools cover save, recall, consolidate, smart search, sessions, diagnose, lesson save, lesson recall, and reflect.
 
-The supported Windows profile uses authenticated loopback MCP and four managed
-Codex hooks. It preserves exact-project writes and provenance, while deliberate
-federated reads remain bounded and source-labelled. Optional local Qwen is
-loopback-only and graph-scoped; all other LLM functions use the noop provider.
+The source defines 58 MCP tools. The managed Codex profile uses its authenticated loopback `/mcp` and four managed hooks. Upstream's stateless backend `POST /agentmemory/mcp` is a separate route. Managed project and agent boundaries still apply. The optional local Qwen provider enriches graphs. A source capture can complete while extraction remains pending.
 
-New committed observations wake the existing graph scheduler, but storing a
-response does not classify its content as verified. Codex selects durable
-decisions through official curation tools. Qwen, when configured and available,
-provides optional graph enrichment. With an existing configured Windows LocalAI integration, the adapter may request conditional startup for eligible backlog and releases only a model instance it owns; hosts without that integration use an already running provider.
-See the README for timing and the operating guide for host readiness integration.
-
-## Troubleshooting
-
-- Hash mismatch: retain the unexpected input for diagnosis and obtain or rebuild the exact pinned downstream-patched binary. Never change the expected hash to match an unknown binary.
-- Build failure: preserve the first relevant error and report the command,
-  Node/pnpm versions, and affected file. Do not publish partial output.
-- Installer `ready: false` or an exception: do not add `-Execute`; resolve the
-  exact ownership, path, manifest, or predecessor problem first.
-- Live-service verification: follow the status, authentication, retention, and
-  rollback commands in `packaging/windows-codex/README.md` only after explicit
-  cutover approval.
+Report failures with the source and candidate hashes, phase, exit status and a redacted error. Keep conversation text, credentials, databases, exports and personal paths out of public issues. [Support](SUPPORT.md) · [Security](SECURITY.md)

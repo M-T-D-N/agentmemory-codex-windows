@@ -9,16 +9,26 @@ import { sessionLifecycleLockKey } from "./session-lifecycle.js";
 import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
 import { logger } from "../logger.js";
 import { localQwenBackgroundDeferral } from "../providers/local-qwen-lifecycle.js";
-import { readCodexThreadIndex } from "./codex-source-index.js";
+import { iterateCodexThreadIndex, lookupCodexSourceIndex, readCodexThreadIndex } from "./codex-source-index.js";
 import { discoverCodexSession, existingCodexDiscoveryStatus } from "./codex-source-discovery.js";
 import { projectFor, readProjectRegistry } from "../../packaging/windows-codex/hooks/codex-project.mjs";
 import { readArchiveVisibility } from "./archive.js";
-import { readCodexSourceStatus } from "./codex-source-status.js";
+import { codexDiscoveryCursorReasons, isCodexDiscoveryReason, readCodexSourceStatus } from "./codex-source-status.js";
+import { CodexCursorValidationError } from "../replay/codex-window.js";
 import { CodexReadBudgetError } from "../replay/codex-read-budget.js";
+import { CodexMetadataOnlyError } from "./codex-source-metadata.js";
 
 // Stable reasons preserve useful diagnostics without returning source text or paths.
 export function codexDiscoveryFailureReason(error: unknown): string {
+  if (error instanceof CodexMetadataOnlyError) return error.code === "metadata_only_unknown"
+    ? "native_source_metadata_outcome_unknown" : "native_source_correspondence_unverified";
   if (error instanceof CodexReadBudgetError) return "native_source_read_budget_exceeded";
+  if (error instanceof CodexCursorValidationError) {
+    const reason = error.diagnostic?.reason;
+    return typeof reason === "string" && Object.hasOwn(codexDiscoveryCursorReasons, reason)
+      ? codexDiscoveryCursorReasons[reason] : "native_source_discovery_failed";
+  }
+  if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return "native_source_missing";
   const message = error instanceof Error ? error.message : "";
   if (message === "A complete supported native inventory is required before capture initialization") return "native_source_inventory_incomplete";
   if (message === "Unresolved capture correspondence or legacy forget provenance prevents initialization") return "native_source_correspondence_unverified";
@@ -40,9 +50,21 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
   let captureRoundPending = false;
   let discoveryRoundDone = false;
   let nextDiscoveryAt = 0;
-  sdk.registerFunction("mem::codex-source-index", async (input: { afterId?: string; limit?: number }) => {
+  const settledCaptures = new Map<string, string>();
+  const captureSignature = (session: Session, status: string | undefined,
+    offset: number | undefined, issue: string | undefined) =>
+    JSON.stringify([session.agentId, session.project, session.codexNativeCapture?.version,
+      session.codexNativeCapture?.source, session.codexNativeCapture?.metadataIntent,
+      session.codexNativeCapture?.cursor?.fileIdentity, status, offset, issue]);
+  sdk.registerFunction("mem::codex-source-index", async (input: { afterId?: string; limit?: number; sessionId?: unknown; project?: unknown }) => {
     if (!process.env.AGENTMEMORY_CODEX_SOURCE_ROOT || !agentId()) return { disabled: true };
     checkStopping();
+    if (input.sessionId !== undefined || input.project !== undefined) {
+      if (input.afterId !== undefined || input.limit !== undefined) throw Error("Exact source lookup does not accept pagination");
+      return lifecycle.run(() => lookupCodexSourceIndex(kv, input, {
+        sourceRoot: process.env.AGENTMEMORY_CODEX_SOURCE_ROOT!, agentId: agentId()!,
+      }, lifecycle.signal));
+    }
     return lifecycle.run(() => readCodexThreadIndex(process.env.AGENTMEMORY_CODEX_SOURCE_ROOT!, { afterId: input.afterId, limit: input.limit, signal: lifecycle.signal }));
   });
   sdk.registerFunction("mem::codex-source-discover", () => lifecycle.run(() => withKeyedLock("codex-source-discover", async () => {
@@ -52,7 +74,7 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     const configuration = JSON.stringify([sourceRoot, workspaceRoot, registryPath, owner]);
     if (configuration !== discoveryConfiguration) { discoveryAfterId = undefined; discoveryConfiguration = configuration; }
     const startedAt = Date.now();
-    const page = await readCodexThreadIndex(sourceRoot, { afterId: discoveryAfterId, limit: 500, signal: lifecycle.signal });
+    const entries = iterateCodexThreadIndex(sourceRoot, { afterId: discoveryAfterId, limit: 500, signal: lifecycle.signal });
     const sessions = new Map((await kv.list<Session>(KV.sessions)).map(session => [session.id, session]));
     const archived = await readArchiveVisibility(kv);
     let registry: ReturnType<typeof readProjectRegistry> | undefined;
@@ -61,7 +83,9 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
       cycleComplete: false, readySessionIds: [] as string[], reconciliation: [] as Array<{ sessionId: string; reason: string }>,
       failures: [] as Array<{ sessionId: string; error: string }> };
     let inspected = 0;
-    for (const entry of page.entries) {
+    let hasMore = false;
+    for await (const next of entries) {
+      const entry = next.entry; hasMore = next.hasMore;
       checkStopping();
       result.scanned++;
       try {
@@ -92,12 +116,12 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
       discoveryAfterId = entry.sessionId;
       if (result.readySessionIds.length || inspected >= 8 || Date.now() - startedAt >= 2000) break;
     }
-    if (result.scanned === page.entries.length && !page.nextAfterId) {
+    if (!hasMore) {
       discoveryAfterId = undefined; result.cycleComplete = true;
     }
     return result;
   })));
-  sdk.registerFunction("mem::codex-source-drain", () => lifecycle.run(() => withKeyedLock("codex-source-drain", async () => {
+  sdk.registerFunction("mem::codex-source-drain", (input?: { continueCapture?: boolean }) => lifecycle.run(() => withKeyedLock("codex-source-drain", async () => {
     checkStopping();
     const owner = process.env.AGENTMEMORY_CODEX_SOURCE_ROOT && agentId();
     if (!owner) return { disabled: true };
@@ -105,7 +129,9 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
       process.env.AGENTMEMORY_WORKSPACE_ROOT, process.env.AGENTMEMORY_PROJECT_REGISTRY]);
     if (configuration !== captureConfiguration) {
       captureAfterId = undefined; captureRoundPending = false; discoveryRoundDone = false; nextDiscoveryAt = 0; captureConfiguration = configuration;
+      settledCaptures.clear();
     }
+    if (input?.continueCapture !== true) settledCaptures.clear();
     if (Date.now() >= nextDiscoveryAt) discoveryRoundDone = false;
     const ranDiscovery = !discoveryRoundDone;
     const discovery = !ranDiscovery ? { unknown: 0, reconcileRequired: 0 } :
@@ -121,28 +147,35 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     const archived = await readArchiveVisibility(kv);
     const ownedSessions = (await kv.list<Session>(KV.sessions)).filter(session => session.agentId === owner &&
       session.codexNativeCapture !== undefined && !isExcludedCodexAmbientSession(session));
-    const archivedUnavailable = ownedSessions.filter(session => sourceUnavailable(session) && archived({ kind: "session", id: session.id }));
+    const archivedUnavailable = ownedSessions.filter(session => session.codexNativeCapture?.metadataIntent === undefined &&
+      sourceUnavailable(session) && archived({ kind: "session", id: session.id }));
     const retiredIds = new Set(archivedUnavailable.map(session => session.id));
     const sessions = ownedSessions.filter(session => !retiredIds.has(session.id));
-    const eligible = sessions.filter(session => typeof session.id === "string" && session.id.trim() === session.id && session.id !== "*" && session.id.length > 0 && session.id.length <= 512 &&
+    const captureSessions = sessions.filter(session => session.codexNativeCapture?.metadataIntent === undefined);
+    const eligible = captureSessions.filter(session => typeof session.id === "string" && session.id.trim() === session.id && session.id !== "*" && session.id.length > 0 && session.id.length <= 512 &&
       typeof session.project === "string" && session.project.trim() === session.project && session.project !== "*" && session.project.length > 0 && session.project.length <= 512 &&
       session.codexNativeCapture !== undefined && [1, 2].includes(session.codexNativeCapture.version) && session.codexNativeCapture.cursor &&
       ["pending", "caught_up", "caught_up_with_holds", "unknown"].includes(session.codexNativeCapture.status) &&
       (session.codexNativeCapture.checkedAt === undefined || typeof session.codexNativeCapture.checkedAt === "string" && Number.isFinite(Date.parse(session.codexNativeCapture.checkedAt))))
       .sort((a, b) => a.id.localeCompare(b.id));
-    const remaining = eligible.filter(session => captureAfterId === undefined || session.id.localeCompare(captureAfterId) > 0);
+    const eligibleIds = new Set(eligible.map(session => session.id));
+    for (const id of settledCaptures.keys()) if (!eligibleIds.has(id)) settledCaptures.delete(id);
+    const readyIds = new Set(discovery.readySessionIds ?? []);
+    const remaining = eligible.filter(session => (readyIds.has(session.id) ||
+      settledCaptures.get(session.id) !== captureSignature(session, session.codexNativeCapture?.status,
+        session.codexNativeCapture?.cursor?.byteOffset, session.codexNativeCapture?.issue)) &&
+      (captureAfterId === undefined || session.id.localeCompare(captureAfterId) > 0));
     const backgroundHeld = localQwenBackgroundDeferral() === "background_held";
     const heldTransport = (session: Session) => backgroundHeld && /^local_qwen_transport_failed:ECONNREFUSED(?::|$)/.test(session.semanticGraphLastError ?? "");
     const result = { sourceHolds: sessions.reduce((sum, row) => sum + (row.codexNativeCapture?.sourceHolds?.length ?? 0), 0), unresolvedCaptures: sessions.reduce((sum, row) => sum + (row.codexNativeCapture?.unresolvedCaptures?.length ?? 0), 0), initializedSessions: sessions.length, requiresReconciliation: sessions.length - eligible.length,
       scannedSessions: 0, windows: 0, inserted: 0, unknown: discovery.unknown ?? 0, discovery, captureCycleComplete: false, moreCaptureWork: false,
-      captureUnknown: sessions.filter(session => session.codexNativeCapture?.status === "unknown").length,
-      sourceUnavailable: sessions.filter(sourceUnavailable).length,
+      captureUnknown: captureSessions.filter(session => session.codexNativeCapture?.status === "unknown").length,
+      sourceUnavailable: captureSessions.filter(sourceUnavailable).length,
       archivedSourceUnavailable: archivedUnavailable.length,
       graphFailures: sessions.filter(session => session.semanticGraphStatus === "deferred" && session.semanticGraphLastError &&
         !session.semanticGraphLastError.startsWith("local_qwen_deferred:") && !heldTransport(session)).length,
       graphHeldTransportHistory: sessions.filter(session => session.semanticGraphStatus === "deferred" && heldTransport(session)).length,
       failures: [] as Array<{ sessionId: string; error: string; reason?: string }> };
-    const readyIds = new Set(discovery.readySessionIds ?? []);
     const ready = eligible.filter(session => readyIds.has(session.id));
     const ordinary = remaining.filter(session => !readyIds.has(session.id)).slice(0, 8 - ready.length);
     for (const session of [...ready, ...ordinary]) {
@@ -153,7 +186,10 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
       let progressingTail = false;
       let reportedUnknown = session.codexNativeCapture!.status === "unknown";
       let reportedUnavailable = sourceUnavailable(session);
+      let lastStatus: string | undefined = session.codexNativeCapture!.status;
+      let lastIssue = session.codexNativeCapture!.issue;
       const updateStatus = (status: string | undefined, issue: string | undefined) => {
+        lastStatus = status; lastIssue = issue;
         const unknown = status === "unknown", unavailable = unknown && issue === "native_source_missing";
         result.captureUnknown += Number(unknown) - Number(reportedUnknown);
         result.sourceUnavailable += Number(unavailable) - Number(reportedUnavailable);
@@ -188,6 +224,7 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
             if (!latest || latest.id !== session.id || latest.project !== session.project || latest.agentId !== owner ||
                 !latest.codexNativeCapture || isExcludedCodexAmbientSession(latest)) return latest;
             const state = latest.codexNativeCapture;
+            if (state.metadataIntent !== undefined) return latest;
             if (state.status === "reconcile_required" ||
                 (["caught_up", "caught_up_with_holds"].includes(state.status) &&
                  Date.parse(state.checkedAt ?? "") >= attemptStartedAt)) return latest;
@@ -210,6 +247,8 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
       }
       if (!priority) captureAfterId = session.id;
       captureRoundPending ||= progressingTail;
+      if (progressingTail) settledCaptures.delete(session.id);
+      else settledCaptures.set(session.id, captureSignature(session, lastStatus, priorOffset, lastIssue));
       if (!priority && Date.now() - startedAt >= 2000) break;
     }
     result.captureCycleComplete = remaining.every(session => readyIds.has(session.id) ||
@@ -230,6 +269,9 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
   let timer: ReturnType<typeof setInterval> | undefined;
   let running: Promise<void> | undefined;
   let continuation: ReturnType<typeof setTimeout> | undefined;
+  let continuationDueAt = Infinity;
+  let normalDrainRequested = false;
+  let runningFast = false;
   // A hook may arrive before Codex appends its user row. Retry only that exact
   // turn via the canonical capture function; regular fair draining still runs.
   const promptRetryDelays = [250, 1000, 3000, 10000];
@@ -243,16 +285,13 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
   let discoveryIssues = 0, completedDiscoveryIssues = 0, captureIssues = 0, sourceUnavailableCount = 0, archivedUnavailableCount = 0, graphFailures = 0, unresolvedCaptures = 0, sourceHolds = 0;
   const discoveryRecords = new Map<string, { sessionId: string | null; category: string; reason: string; observedAt: string }>();
   let completedDiscoveryRecords: Array<{ sessionId: string | null; category: string; reason: string; observedAt: string }> = [];
-  const discoveryReasons = new Set(["unsupported_source", "unsupported_thread_source", "invalid_thread_metadata", "invalid_thread_path",
-    "existing_source_requires_reconciliation", "relocated_source_identity_changed", "returned_source_identity_changed", "returned_source_requires_reconciliation", "source_identity_changed", "native_source_missing",
-    "native_source_read_failed", "source_not_created", "native_source_read_budget_exceeded", "native_source_inventory_incomplete",
-    "native_source_correspondence_unverified", "native_source_hold_changed", "native_source_scope_mismatch", "native_source_discovery_failed"]);
+
   const recordDiscovery = (rows: unknown[] | undefined, category: string) => {
     for (const raw of rows ?? []) {
       const row = raw as { sessionId?: unknown; reason?: unknown; error?: unknown } | null;
       const sessionId = typeof row?.sessionId === "string" && /^[\w.-]{1,512}$/.test(row.sessionId) ? row.sessionId : null;
       const candidate = row?.reason ?? row?.error;
-      const reason = typeof candidate === "string" && discoveryReasons.has(candidate) ? candidate : "discovery_issue_unclassified";
+      const reason = isCodexDiscoveryReason(candidate) ? candidate : "discovery_issue_unclassified";
       discoveryRecords.set(JSON.stringify([sessionId, category, reason]), { sessionId, category, reason, observedAt: new Date().toISOString() });
     }
   };
@@ -295,8 +334,16 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
     consecutiveFailures, discoveryIssues: Math.max(discoveryIssues, completedDiscoveryIssues), captureIssues, sourceUnavailable: sourceUnavailableCount, archivedSourceUnavailable: archivedUnavailableCount, graphFailures, unresolvedCaptures, sourceHolds,
   });
   };
-  const wake = () => {
-    if (stopped || !started || running) return;
+  const wake = (continueCapture = false) => {
+    if (stopped || !started) return;
+    if (running) {
+      if (continueCapture !== true && runningFast) normalDrainRequested = true;
+      return;
+    }
+    if (continueCapture !== true) normalDrainRequested = true;
+    const fastDrain = continueCapture === true && !normalDrainRequested;
+    normalDrainRequested = false;
+    runningFast = fastDrain;
     clearTimeout(continuation); continuation = undefined;
     let moreCaptureWork = false;
     running = Promise.resolve().then(async () => {
@@ -325,7 +372,7 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
         else request.dueAt = Date.now() + promptRetryDelays[request.attempt]!;
       }
       if (stopped) return;
-      const result = await sdk.trigger({ function_id: "mem::codex-source-drain", payload: {} }) as {
+      const result = await sdk.trigger({ function_id: "mem::codex-source-drain", payload: fastDrain ? { continueCapture: true } : {} }) as {
         disabled?: boolean; unknown?: number; failures?: unknown[]; captureUnknown?: number; sourceUnavailable?: number; archivedSourceUnavailable?: number; requiresReconciliation?: number; graphFailures?: number; unresolvedCaptures?: number; sourceHolds?: number;
         captureCycleComplete?: boolean; moreCaptureWork?: boolean;
         discovery?: { disabled?: boolean; unknown?: number; reconcileRequired?: number; cycleComplete?: boolean; failures?: unknown[]; reconciliation?: unknown[] };
@@ -370,15 +417,23 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
     })
       .finally(() => {
         running = undefined;
-        schedule(moreCaptureWork ? 100 : undefined);
+        runningFast = false;
+        schedule(normalDrainRequested ? 0 : moreCaptureWork ? 100 : undefined);
       });
   };
   const schedule = (normalDelay?: number) => {
     if (stopped || !started || running) return;
     const due = Math.min(...[...pendingPrompts.values()].map(row => row.dueAt));
-    const delay = Math.min(normalDelay ?? Infinity, Math.max(0, due - Date.now()));
-    clearTimeout(continuation); continuation = undefined;
-    if (Number.isFinite(delay)) { continuation = setTimeout(wake, delay); continuation.unref(); }
+    const now = Date.now();
+    const next = Math.min(due, now + (normalDelay ?? Infinity));
+    if (continuation && continuationDueAt <= next) return;
+    clearTimeout(continuation);
+    continuation = undefined;
+    if (Number.isFinite(next)) {
+      continuationDueAt = next;
+      continuation = setTimeout(() => wake(normalDelay !== undefined), Math.max(0, next - now));
+      continuation.unref();
+    }
   };
   const requestPromptCapture = (input: NativePromptCaptureRequest) => {
     if (stopped || !input || ![input.sessionId, input.project, input.promptTurnId]

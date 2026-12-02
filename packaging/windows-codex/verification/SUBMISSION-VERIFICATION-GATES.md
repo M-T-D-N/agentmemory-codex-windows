@@ -21,11 +21,13 @@ Status checkpoint: 2026-11-02 KST. The r267 build-time qualification records its
 
 ## Conditional supported commands
 
-Use task-owned paths, installed exact tools and a newly allocated revision/output. `$Package`, `$Node`, `$Engine`, `$Revision`, `$Output`, `$Scratch`, `$ReviewedSources`, `$Release`, `$Install`, `$Workspace`, `$Registry`, `$Requirements` and `$FinalCommit` must be concrete reviewed values. Check root ownership/absence and every port immediately before an approved real run. None of these commands were executed by the coordinator.
+For 0.9.33, `$IiiSources` is the matching iii and worker source ZIP. `$ReviewedSources` supplies the separate native-library source evidence archive.
+
+Use task-owned paths, installed exact tools and a newly allocated revision/output. `$Package`, `$Node`, `$Engine`, `$StateWorker`, `$HttpWorker`, `$IiiSources`, `$Revision`, `$Output`, `$Scratch`, `$ReviewedSources`, `$Release`, `$Install`, `$Workspace`, `$Registry`, `$Requirements` and `$FinalCommit` must be concrete reviewed values. Check root ownership/absence and every port immediately before an approved real run. None of these commands were executed by the coordinator.
 
 ```powershell
 $env:PNPM_CONFIG_OFFLINE = 'true'
-& "$Package/packaging/windows-codex/Build-WindowsCodex.ps1" -Offline -ReleaseRevision $Revision -OutputDirectory $Output -ScratchDirectory $Scratch -NodePath $Node -IiiEnginePath $Engine -NativeSourceEvidenceArchive $ReviewedSources
+& "$Package/packaging/windows-codex/Build-WindowsCodex.ps1" -Offline -ReleaseRevision $Revision -OutputDirectory $Output -ScratchDirectory $Scratch -NodePath $Node -IiiEnginePath $Engine -IiiStatePath $StateWorker -IiiHttpPath $HttpWorker -IiiSourceMaterial $IiiSources -NativeSourceEvidenceArchive $ReviewedSources
 # Read-only plan; not fresh-install acceptance:
 & "$Package/packaging/windows-codex/Install-WindowsCodex.ps1" -ReleaseRoot $Release -InstallRoot $Install -WorkspaceRoot $Workspace -ProjectRegistry $Registry -ManagedRequirementsPath $Requirements -NodePath $Node -RestPort $Rest -Fresh
 # Only after separate exact security/installation approval and producer readiness:

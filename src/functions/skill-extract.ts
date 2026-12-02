@@ -7,8 +7,9 @@ import type {
   MemoryProvider,
 } from "../types.js";
 import { KV, fingerprintId } from "../state/schema.js";
-import { StateKV } from "../state/kv.js";
+import { StateKV, collectAll } from "../state/kv.js";
 import { recordAudit } from "./audit.js";
+import { isCurrentSessionSummary } from "./summary-visibility.js";
 import { readArchiveVisibility } from "./archive.js";
 import { logger } from "../logger.js";
 import {
@@ -129,22 +130,20 @@ export function registerSkillExtractFunctions(
         };
       }
 
-      const [summary, observations] = await Promise.all([
-        kv.get<SessionSummary>(KV.summaries, data.sessionId).catch(() => null),
-        kv.list<CompressedObservation>(KV.observations(data.sessionId))
-          .catch(() => [])
-          .then((items) => items
-            .map((observation) => sanitizeCodexAmbientObservation(observation))
-            .filter(
-              (observation): observation is CompressedObservation => observation !== null,
-            )),
-      ]);
-      if (!summary) {
-        return {
-          success: false,
-          error: "no summary — run mem::summarize first",
-        };
+      async function readEvidence(current: Session) {
+        const archived = await readArchiveVisibility(kv);
+        if (archived({ kind: "session", id: current.id }) || archived.hasArchivedObservations(current.id)) return null;
+        const [summary, raw] = await Promise.all([
+          kv.get<SessionSummary>(KV.summaries, current.id),
+          kv.list<CompressedObservation>(KV.observations(current.id)),
+        ]);
+        const observations = raw.map(sanitizeCodexAmbientObservation)
+          .filter((obs): obs is CompressedObservation => !!obs && obs.sessionId === current.id);
+        return isCurrentSessionSummary(summary, current, observations, archived) ? { summary, observations } : null;
       }
+      const initial = await readEvidence(session);
+      if (!initial) return { success: false, error: "no current visible summary; run mem::summarize first" };
+      const { summary, observations } = initial;
       if (observations.length < 3) {
         return { success: false, error: "too few observations for skill extraction" };
       }
@@ -158,7 +157,7 @@ export function registerSkillExtractFunctions(
         const parsed = parseSkillXml(response);
 
         if (!parsed) {
-          logger.info("No skill extracted — session was exploratory", {
+          logger.info("No skill extracted ??session was exploratory", {
             sessionId: data.sessionId,
           });
           return { success: true, extracted: false, reason: "no clear procedure found" };
@@ -176,6 +175,16 @@ export function registerSkillExtractFunctions(
           .get<ProceduralMemory>(KV.procedural, fp)
           .catch(() => null);
 
+        const current = await kv.get<Session>(KV.sessions, session.id);
+        const evidence = current?.status === "completed" && current.project === session.project && current.agentId === session.agentId
+          ? await readEvidence(current) : null;
+        if (!evidence || evidence.summary.sourceDigest !== summary.sourceDigest ||
+            buildSkillPrompt(evidence.summary, evidence.observations) !== prompt) {
+          return { success: false, error: "skill source changed during extraction" };
+        }
+        if (existing && (await readArchiveVisibility(kv))({ kind: "procedural", id: existing.id })) {
+          return { success: false, error: "skill target is archived" };
+        }
         if (existing) {
           const alreadyReinforced = existing.sourceSessionIds.includes(data.sessionId);
           if (!alreadyReinforced) {
@@ -255,7 +264,7 @@ export function registerSkillExtractFunctions(
     async (data: { limit?: number }) => {
       const limit = data?.limit ?? 50;
       const archived = await readArchiveVisibility(kv);
-      const skills = await kv.list<ProceduralMemory>(KV.procedural);
+      const skills = await collectAll<ProceduralMemory>(kv, KV.procedural);
       const sorted = skills.filter(skill => !archived({ kind: "procedural", id: skill.id }))
         .sort((a, b) => b.strength - a.strength);
       return {
@@ -276,7 +285,7 @@ export function registerSkillExtractFunctions(
       const query = data.query.toLowerCase();
       const terms = query.split(/\s+/).filter((t) => t.length > 2);
 
-      const skills = await kv.list<ProceduralMemory>(KV.procedural);
+      const skills = await collectAll<ProceduralMemory>(kv, KV.procedural);
 
       const archived = await readArchiveVisibility(kv);
       const scored = skills

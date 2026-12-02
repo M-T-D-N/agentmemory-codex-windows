@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { isSdkChildContext } from "./_runtime.js";
-import { shouldCaptureTool } from "./_capture-filter.js";
+import { shouldCaptureTool, truncateJson, truncateText } from "./_capture-filter.js";
 import { resolveProject, hookCwd } from "./_project.js";
 import { captureObservation, isDrainChild, runDrainChild, withEventId } from "./_capture.js";
 
@@ -46,15 +46,17 @@ async function main() {
         cwd,
         timestamp: new Date().toISOString(),
         data: {
+          ...(typeof data.agent_id === "string" && data.agent_id ? { agent_id: data.agent_id } : {}),
+          ...(typeof data.agent_type === "string" && data.agent_type ? { agent_type: data.agent_type } : {}),
           tool_name: toolName,
           tool_input:
             typeof toolInput === "string"
-              ? toolInput.slice(0, 4000)
-              : JSON.stringify(toolInput ?? "").slice(0, 4000),
+              ? truncateText(toolInput, 4000)
+              : truncateJson(toolInput ?? "", 4000),
           error:
             typeof error === "string"
-              ? error.slice(0, 4000)
-              : JSON.stringify(error ?? "").slice(0, 4000),
+              ? truncateText(error, 4000)
+              : truncateJson(error ?? "", 4000),
         },
       },
       data,

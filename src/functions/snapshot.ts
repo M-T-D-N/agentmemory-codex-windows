@@ -1,3 +1,6 @@
+import { VERSION } from "../version.js";
+import { validateGraphRecords } from "../state/graph-ingestion.js";
+import { pinGraphState } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import { execFile } from "node:child_process";
 import { constants as bufferConstants } from "node:buffer";
@@ -13,7 +16,6 @@ import type { StateKV } from "../state/kv.js";
 import { recordAudit } from "./audit.js";
 import { captureExportData, importExportData } from "./export-import.js";
 import { logger } from "../logger.js";
-
 const COMMIT_HASH_RE = /^[0-9a-f]{7,40}$/i;
 const MAX_SNAPSHOT_BYTES = bufferConstants.MAX_STRING_LENGTH;
 
@@ -37,7 +39,7 @@ async function ensureGitRepo(dir: string): Promise<void> {
 
 export function registerSnapshotFunction(
   sdk: IIIClient,
-  kv: StateKV,
+  state: StateKV,
   snapshotDir: string,
   onObservationsImported?: () => void,
 ): void {
@@ -49,6 +51,7 @@ export function registerSnapshotFunction(
 
   sdk.registerFunction("mem::snapshot-create",
     async (data?: { message?: string }) => {
+      const kv = await pinGraphState(state);
       if (snapshotInFlight) {
         return { success: true, message: "Snapshot already in progress" };
       }
@@ -58,7 +61,8 @@ export function registerSnapshotFunction(
         await ensureGitRepo(snapshotDir);
         const ts = new Date().toISOString();
 
-        const state = { ...await captureExportData(kv), timestamp: ts };
+        const exported = await captureExportData(kv);
+        const state = { ...exported, accessLogs: exported.accessLogs ?? [], timestamp: ts };
         const serialized = JSON.stringify(state, null, 2);
         if (Buffer.byteLength(serialized, "utf-8") > MAX_SNAPSHOT_BYTES) throw Error("Snapshot exceeds the supported JSON byte limit");
 
@@ -144,6 +148,7 @@ export function registerSnapshotFunction(
 
   sdk.registerFunction("mem::snapshot-restore",
     async (data: { commitHash: string } | undefined) => {
+      const kv = await pinGraphState(state);
       if (!data || typeof data.commitHash !== "string" || !data.commitHash.trim()) {
         return { success: false, error: "commitHash is required" };
       }
@@ -160,8 +165,10 @@ export function registerSnapshotFunction(
         }
         const content = await gitExec(snapshotDir, ["show", object], size + 1);
         const state = JSON.parse(content) as Partial<ExportData>;
+        if (!state || typeof state !== "object" || Array.isArray(state)) throw Error("Invalid Git snapshot");
+        validateGraphRecords(state.graphNodes === undefined ? [] : state.graphNodes, state.graphEdges === undefined ? [] : state.graphEdges);
         const result = await importExportData(kv, { strategy: "merge", exportData: {
-          sessions: [], memories: [], summaries: [], observations: {}, ...state,
+          version: VERSION, sessions: [], memories: [], summaries: [], observations: {}, ...state,
         } as ExportData }, onObservationsImported);
         if (!result.success) return result;
 

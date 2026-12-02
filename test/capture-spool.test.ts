@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,6 +8,7 @@ import {
   parseSentMark,
   reconcileSent,
   retainSent,
+  spoolHasRecords,
   spoolPaths,
   spoolPolicy,
   spoolSummary,
@@ -98,6 +99,14 @@ describe("capture spool", () => {
     expect(summary.stats.lastDropReason).toBe("full");
   });
 
+  it("flags a spool it cannot read instead of reporting it empty", () => {
+    expect(spoolSummary(URL, { dir: join(dir, "missing"), policy }).unreadable).toBe(0);
+    mkdirSync(spoolPaths(URL, dir).file, { recursive: true });
+    const summary = spoolSummary(URL, { dir, policy });
+    expect(summary.records).toBe(0);
+    expect(summary.unreadable).toBe(1);
+  });
+
   it("does nothing when the spool is disabled", () => {
     const r = appendSpool(URL, "evc_eeeeeeeeeeee", body("off"), "unreachable", { dir, policy: { ...policy, enabled: false } });
     expect(r).toEqual({ spooled: false, dropped: "disabled" });
@@ -112,7 +121,7 @@ describe("capture spool", () => {
   });
 
   it("drains in order, removes delivered records and keeps the rest after a failure", async () => {
-    for (let i = 0; i < 5; i++) appendSpool(URL, `evc_${String(i).padStart(12, "0")}`, body(`m${i}`), "unreachable", { dir, policy });
+    for (let i = 0; i < 5; i++) appendSpool(URL, `evc_${String(i).padStart(12, "0")}`, body(`m${i}`), "offline", { dir, policy });
     const sent: string[] = [];
     const result = await drainSpool(
       URL,
@@ -124,7 +133,9 @@ describe("capture spool", () => {
       { dir, policy },
     );
     expect(result).toMatchObject({ claimed: 5, delivered: 1, duplicates: 1, remaining: 3 });
-    const left = lines(spoolPaths(URL, dir).file);
+    const pending = readdirSync(dir).filter(name => name.endsWith("-requeue.jsonl"));
+    expect(pending).toHaveLength(1);
+    const left = lines(join(dir, pending[0]!));
     expect(left.map((r) => r.eventId)).toEqual(["evc_000000000002", "evc_000000000003", "evc_000000000004"]);
     expect(left[0]!.attempts).toBe(1);
     const second = await drainSpool(URL, async () => "delivered", { dir, policy });
@@ -134,8 +145,9 @@ describe("capture spool", () => {
   });
 
   it("sends a spooled event id once even if it was spooled twice", async () => {
-    appendSpool(URL, "evc_ffffffffffff", body("dup"), "timeout", { dir, policy });
-    appendSpool(URL, "evc_ffffffffffff", body("dup"), "timeout", { dir, policy });
+    const original = body("dup");
+    appendSpool(URL, "evc_ffffffffffff", original, "offline", { dir, policy });
+    appendSpool(URL, "evc_ffffffffffff", original, "offline", { dir, policy });
     let calls = 0;
     const result = await drainSpool(URL, async () => (calls++, "delivered"), { dir, policy });
     expect(calls).toBe(1);
@@ -143,7 +155,7 @@ describe("capture spool", () => {
   });
 
   it("drops records older than the age limit instead of sending them", async () => {
-    appendSpool(URL, "evc_gggggggggggg", body("old"), "timeout", { dir, policy });
+    appendSpool(URL, "evc_gggggggggggg", body("old"), "http-404", { dir, policy });
     const paths = spoolPaths(URL, dir);
     const [rec] = lines(paths.file);
     writeFileSync(paths.file, JSON.stringify({ ...rec, spooledAt: new Date(Date.now() - 2 * 3600_000).toISOString() }) + "\n");
@@ -154,21 +166,25 @@ describe("capture spool", () => {
   });
 
   it("keeps records appended while a drain is running", async () => {
-    appendSpool(URL, "evc_hhhhhhhhhhh1", body("first"), "timeout", { dir, policy });
+    appendSpool(URL, "evc_hhhhhhhhhhh1", body("first"), "offline", { dir, policy });
     const result = await drainSpool(
       URL,
       async () => {
-        appendSpool(URL, "evc_hhhhhhhhhhh2", body("during"), "timeout", { dir, policy });
+        appendSpool(URL, "evc_hhhhhhhhhhh2", body("during"), "offline", { dir, policy });
         return "retry";
       },
       { dir, policy },
     );
     expect(result.remaining).toBe(1);
-    expect(lines(spoolPaths(URL, dir).file).map((r) => r.eventId).sort()).toEqual(["evc_hhhhhhhhhhh1", "evc_hhhhhhhhhhh2"]);
+    expect(spoolSummary(URL, {dir, policy}).records).toBe(2);
+    const replayed: string[] = [];
+    const next = await drainSpool(URL, async row => { replayed.push(row.eventId); return "delivered"; }, {dir, policy});
+    expect(next).toMatchObject({delivered: 2, remaining: 0});
+    expect(replayed.sort()).toEqual(["evc_hhhhhhhhhhh1", "evc_hhhhhhhhhhh2"]);
   });
 
   it("refuses a second concurrent drain", async () => {
-    appendSpool(URL, "evc_iiiiiiiiiiii", body("one"), "timeout", { dir, policy });
+    appendSpool(URL, "evc_iiiiiiiiiiii", body("one"), "offline", { dir, policy });
     let release: () => void = () => {};
     const gate = new Promise<void>((r) => (release = r));
     const first = drainSpool(URL, async () => (await gate, "delivered"), { dir, policy });
@@ -193,6 +209,137 @@ describe("capture spool", () => {
     expect(seen).toEqual(["evc_jjjjjjjjjjjj"]);
     expect(existsSync(orphan)).toBe(false);
   });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "keeps a claimed file it cannot read and reports it",
+    async () => {
+      appendSpool(URL, "evc_kkkkkkkkkkkk", body("locked"), "timeout", { dir, policy });
+      const paths = spoolPaths(URL, dir);
+      const blocked = join(dir, `${paths.name}.draining-99998-1.jsonl`);
+      writeFileSync(blocked, readFileSync(paths.file, "utf-8"));
+      writeFileSync(paths.file, "");
+      appendSpool(URL, "evc_llllllllllll", body("readable"), "timeout", { dir, policy });
+      const { chmodSync } = await import("node:fs");
+      const old = new Date(Date.now() - 10 * 60_000);
+      utimesSync(blocked, old, old);
+      chmodSync(blocked, 0o000);
+      try {
+        const seen: string[] = [];
+        const result = await drainSpool(URL, async (rec) => (seen.push(rec.eventId), "delivered"), { dir, policy });
+        expect(seen).toEqual([]);
+        expect(result).toMatchObject({ delivered: 0, unreadable: 1, held: "source-invalid" });
+        expect(existsSync(blocked)).toBe(true);
+        expect(spoolSummary(URL, { dir, policy }).stats.lastDrainUnreadable).toBe(1);
+        expect(spoolSummary(URL, { dir, policy }).unreadable).toBe(1);
+
+        const fresh = new Date();
+        utimesSync(blocked, fresh, fresh);
+        appendSpool(URL, "evc_mmmmmmmmmmmm", body("later"), "timeout", { dir, policy });
+        await drainSpool(URL, async () => "delivered", { dir, policy });
+        const summary = spoolSummary(URL, { dir, policy });
+        expect(summary.stats.lastDrainUnreadable).toBe(0);
+        expect(summary.unreadable).toBe(1);
+
+        chmodSync(blocked, 0o600);
+        utimesSync(blocked, old, old);
+        for (const file of readdirSync(dir).filter(name => name.startsWith(paths.name + ".draining-"))) {
+          utimesSync(join(dir, file), old, old);
+        }
+        seen.length = 0;
+        await drainSpool(URL, async (rec) => (seen.push(rec.eventId), "delivered"), { dir, policy });
+        expect(seen.sort()).toEqual(["evc_kkkkkkkkkkkk", "evc_llllllllllll"]);
+        expect(existsSync(blocked)).toBe(false);
+      } finally {
+        if (existsSync(blocked)) chmodSync(blocked, 0o600);
+      }
+    },
+  );
+});
+
+describe("capture spool retained claims", () => {
+  let dir: string;
+  const policy: SpoolPolicy = { enabled: true, maxBytes: 64 * 1024, maxAgeMs: 3600_000, maxRecordBytes: 16 * 1024 };
+
+  beforeEach(() => {
+    dir = join(mkdtempSync(join(tmpdir(), "am-spool-claims-")), "capture-spool");
+  });
+
+  function writeClaim(name: string, content: string, ageMs: number): string {
+    const paths = spoolPaths(URL, dir);
+    mkdirSync(dir, { recursive: true });
+    const claim = join(dir, `${paths.name}.draining-${name}.jsonl`);
+    writeFileSync(claim, content);
+    const at = new Date(Date.now() - ageMs);
+    utimesSync(claim, at, at);
+    return claim;
+  }
+
+  it("reports records waiting when only an eligible retained claim is left", () => {
+    expect(spoolHasRecords(URL, dir)).toBe(false);
+    const claim = writeClaim("99997-1", "", 0);
+    writeFileSync(claim, `${JSON.stringify({ v: 1, eventId: "evc_nnnnnnnnnnnn", spooledAt: new Date().toISOString(), reason: "timeout", attempts: 0, body: body("n") })}\n`);
+    expect(spoolHasRecords(URL, dir)).toBe(false);
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(claim, old, old);
+    expect(spoolHasRecords(URL, dir)).toBe(true);
+  });
+
+  it("counts retained claim bytes against the spool size limit and keeps the claim", () => {
+    const claim = writeClaim("99996-1", "x".repeat(policy.maxBytes - 100), 10 * 60_000);
+    const result = appendSpool(URL, "evc_oooooooooooo", body("over"), "timeout", { dir, policy });
+    expect(result).toEqual({ spooled: false, dropped: "full" });
+    expect(existsSync(claim)).toBe(true);
+    expect(existsSync(spoolPaths(URL, dir).file)).toBe(false);
+  });
+
+  it("keeps a delivered record's backup even when the claim being drained nearly fills the spool", async () => {
+    const now = new Date().toISOString();
+    const records = Array.from({ length: 6 }, (_, i) =>
+      `${JSON.stringify({ v: 1, eventId: `evc_drn${String(i).padStart(9, "0")}`, spooledAt: now, reason: "timeout", attempts: 0, body: body(`d${i}`, { pad: "p".repeat(10 * 1024) }) })}\n`).join("");
+    writeClaim("99995-1", records, 10 * 60_000);
+    const kept: boolean[] = [];
+    const result = await drainSpool(URL, async (rec) => {
+      kept.push(retainSent(URL, rec.eventId, rec.body, { bootId: "aaaaaaaaaaaaaaaaaaaaaaaa", durableAfterMs: 60_000 }, { dir, policy }));
+      return kept.at(-1) ? {retained:"delivered"} : "retry";
+    }, { dir, policy });
+    expect(result.delivered).toBe(6);
+    expect(kept).toEqual([true, true, true, true, true, true]);
+  });
+
+  it("counts a claim no drain is reading against the limit for sent backups", () => {
+    writeClaim("99996-1", "x".repeat(60 * 1024), 10 * 60_000);
+    let kept = 0;
+    for (let i = 0; i < 20; i++) {
+      if (retainSent(URL, `evc_u${String(i).padStart(11, "0")}`, body(`u${i}`), { bootId: "aaaaaaaaaaaaaaaaaaaaaaaa", durableAfterMs: 60_000 }, { dir, policy })) kept++;
+    }
+    const held = readdirSync(dir).reduce((n, f) => n + statSync(join(dir, f)).size, 0);
+    expect(kept).toBeLessThan(20);
+    expect(held).toBeLessThanOrEqual(policy.maxBytes + 1024);
+  });
+
+  it("keeps sent backups when evicting them cannot make room for the new record", () => {
+    writeClaim("99994-1", "x".repeat(59 * 1024), 10 * 60_000);
+    let sentBytes = 0;
+    for (let i = 0; sentBytes < 4 * 1024; i++) {
+      expect(retainSent(URL, `evc_q${String(i).padStart(11, "0")}`, body(`q${i}`), { bootId: "aaaaaaaaaaaaaaaaaaaaaaaa", durableAfterMs: 60_000 }, { dir, policy })).toBe(true);
+      sentBytes = readdirSync(dir).filter((f) => f.includes(".sent-")).reduce((n, f) => n + statSync(join(dir, f)).size, 0);
+    }
+    const result = appendSpool(URL, "evc_qqqqqqqqqqqq", body("big", { pad: "y".repeat(5 * 1024) }), "timeout", { dir, policy });
+    expect(result).toEqual({ spooled: false, dropped: "full" });
+    const after = readdirSync(dir).filter((f) => f.includes(".sent-")).reduce((n, f) => n + statSync(join(dir, f)).size, 0);
+    expect(after).toBe(sentBytes);
+  });
+
+  it("prunes expired live records when retained claims cause the overflow", () => {
+    writeClaim("99993-1", "x".repeat(60 * 1024), 10 * 60_000);
+    const old = new Date(Date.now() - 2 * policy.maxAgeMs).toISOString();
+    const expired = Array.from({ length: 3 }, (_, i) =>
+      `${JSON.stringify({ v: 1, eventId: `evc_exp${String(i).padStart(9, "0")}`, spooledAt: old, reason: "http-404", attempts: 0, body: body(`e${i}`, { pad: "z".repeat(800) }) })}\n`).join("");
+    writeFileSync(spoolPaths(URL, dir).file, expired);
+    const result = appendSpool(URL, "evc_rrrrrrrrrrrr", body("fresh", { pad: "w".repeat(1500) }), "http-404", { dir, policy });
+    expect(result).toEqual({ spooled: true });
+    expect(lines(spoolPaths(URL, dir).file).map((r) => r.eventId)).toEqual(["evc_rrrrrrrrrrrr"]);
+  });
 });
 
 describe("capture spool retention until durable", () => {
@@ -215,22 +362,32 @@ describe("capture spool retention until durable", () => {
     expect(parseSentMark({ status: "accepted" })).toBeNull();
     expect(parseSentMark({ bootId: "../etc", durableAfterMs: 1 })).toBeNull();
     expect(parseSentMark({ bootId: BOOT_A, durableAfterMs: -1 })).toBeNull();
-    expect(parseSentMark({ bootId: BOOT_A, durableAfterMs: 1e12 })!.durableAfterMs).toBe(600_000);
+    expect(parseSentMark({ bootId: BOOT_A, durableAfterMs: 1e12 })!.durableAfterMs).toBe(61 * 60_000);
     expect(parseSentMark(null)).toBeNull();
   });
 
-  it("keeps a sent record until the window passes, then releases it without sending", async () => {
+  it("retains a sent record after the flush window until a durable receipt exists", async () => {
     const now = 1_700_000_000_000;
     expect(retainSent(URL, "evc_keep00000001", body("kept"), { bootId: BOOT_A, durableAfterMs: 3500 }, { dir, policy, now })).toBe(true);
     expect(sentFiles()).toHaveLength(1);
     expect(spoolSummary(URL, { dir, policy })).toMatchObject({ records: 0, retained: 1 });
     expect(reconcileSent(URL, BOOT_A, { dir, policy, now: now + 1000 })).toEqual({ released: 0, requeued: 0 });
     expect(sentFiles()).toHaveLength(1);
-    expect(reconcileSent(URL, BOOT_A, { dir, policy, now: now + 5000 })).toEqual({ released: 1, requeued: 0 });
-    expect(sentFiles()).toHaveLength(0);
+    expect(reconcileSent(URL, BOOT_A, { dir, policy, now: now + 5000 })).toEqual({ released: 0, requeued: 0, heldDue: 1 });
+    expect(lines(join(dir, sentFiles()[0]!))[0]?.eventId).toBe("evc_keep00000001");
     let calls = 0;
     await drainSpool(URL, async () => (calls++, "delivered"), { dir, policy });
     expect(calls).toBe(0);
+  });
+
+  it("retains a capture through the longest supported state flush interval", () => {
+    const now = 1_700_000_000_000;
+    const mark = parseSentMark({ bootId: BOOT_A, durableAfterMs: 3_600_000 + 1500 })!;
+    expect(retainSent(URL, "evc_slowflush001", body("slow-flush"), mark, { dir, policy, now })).toBe(true);
+    expect(reconcileSent(URL, BOOT_A, { dir, policy, now: now + 600_000 })).toEqual({ released: 0, requeued: 0 });
+    expect(reconcileSent(URL, BOOT_A, { dir, policy, now: now + 3_600_000 })).toEqual({ released: 0, requeued: 0 });
+    expect(reconcileSent(URL, BOOT_A, { dir, policy, now: now + 3_602_000 })).toEqual({ released: 0, requeued: 0, heldDue: 1 });
+    expect(spoolSummary(URL, { dir, policy }).retained).toBe(1);
   });
 
   it("re-sends a kept record with the same event id once the server restarted", async () => {
@@ -252,7 +409,7 @@ describe("capture spool retention until durable", () => {
     expect(existsSync(dir)).toBe(false);
   });
 
-  it("keeps kept records inside the spool byte limit and gives way to unsent records", () => {
+  it("refuses new overflow while preserving every unconfirmed capture", () => {
     let retained = 0;
     for (let i = 0; i < 400; i++) {
       if (retainSent(URL, `evc_r${String(i).padStart(11, "0")}`, body(`r${i}`), { bootId: BOOT_A, durableAfterMs: 60_000 }, { dir, policy })) retained++;
@@ -261,10 +418,12 @@ describe("capture spool retention until durable", () => {
     expect(retained).toBeLessThan(400);
     const before = spoolSummary(URL, { dir, policy });
     expect(before.retainedBytes).toBeLessThanOrEqual(policy.maxBytes);
-    expect(appendSpool(URL, "evc_unsent000001", body("unsent"), "unreachable", { dir, policy }).spooled).toBe(true);
+    const saved = sentFiles().sort().map(name => readFileSync(join(dir, name), "utf8"));
+    expect(appendSpool(URL, "evc_unsent000001", body("unsent".repeat(100)), "unreachable", { dir, policy })).toMatchObject({spooled:false, dropped:"full"});
     const after = spoolSummary(URL, { dir, policy });
-    expect(after.records).toBe(1);
-    expect(after.retained).toBeLessThan(before.retained);
+    expect(after.records).toBe(0);
+    expect(after.retained).toBe(before.retained);
+    expect(sentFiles().sort().map(name => readFileSync(join(dir, name), "utf8"))).toEqual(saved);
     expect(after.bytes + after.retainedBytes).toBeLessThanOrEqual(policy.maxBytes);
   });
 });

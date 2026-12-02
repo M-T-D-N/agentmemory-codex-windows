@@ -1,13 +1,21 @@
+import { LocalQwenDeferred } from "./local-qwen-outcome.js";
 import { invokeQwenCoordination } from "./local-qwen-coordination.js";
 import { mkdir, open, readFile, lstat, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type {
-  MemoryProvider,
-  ProviderRuntimeInfo,
-} from "../types.js";
+import type { MemoryProvider } from "../types.js";
+
+export interface ProviderRuntimeInfo {
+  provider: string;
+  model: string;
+  contextTokens: number;
+  maxInputTokens: number;
+  maxOutputTokens: number;
+  fingerprint: string;
+  build?: string;
+}
 import { getEnvVar } from "../config.js";
-import { localQwenBackgroundDeferral } from "./local-qwen-lifecycle.js";
+import { localQwenBackgroundDeferral } from "./local-qwen-background-policy.js";
 
 const DEFAULT_TIMEOUT_MS = 45_000;
 const DEFAULT_MIN_CONTEXT_TOKENS = 8_192;
@@ -133,11 +141,11 @@ function optionalPositiveInt(raw: string | undefined): number | null {
 }
 
 function loopbackBaseUrl(raw: string): URL {
-  const url = new URL(raw);
-  const host = url.hostname.toLowerCase();
+  const url = URL.canParse(raw) ? new URL(raw) : undefined;
   if (
+    !url ||
     url.protocol !== "http:" ||
-    !["127.0.0.1", "localhost", "[::1]", "::1"].includes(host) ||
+    !["127.0.0.1", "localhost", "[::1]", "::1"].includes(url.hostname.toLowerCase()) ||
     url.username ||
     url.password ||
     url.search ||
@@ -207,7 +215,17 @@ async function fetchJson(
   if (!response.ok) {
     throw new Error(`local_qwen_probe_http_${response.status}`);
   }
-  return response.json();
+  return readResponseJson(response);
+}
+
+async function readResponseJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch (error) {
+    // JSON.parse diagnostics may quote the server response.
+    if (error instanceof SyntaxError) throw new Error("local_qwen_invalid_json");
+    throw error;
+  }
 }
 
 function objectValue(value: unknown): Record<string, unknown> | null {
@@ -308,7 +326,7 @@ export class LocalQwenProvider implements MemoryProvider {
   }
 
   private assertBackgroundAllowed(): void {
-    if (this.shutdownSignal?.aborted) throw new Error("local_qwen_deferred:shutdown");
+    if (this.shutdownSignal?.aborted) throw new LocalQwenDeferred("cancelled");
     const reason = localQwenBackgroundDeferral();
     if (reason) throw new Error(`local_qwen_deferred:${reason}`);
   }
@@ -323,6 +341,7 @@ export class LocalQwenProvider implements MemoryProvider {
     const release = await this.acquireBackgroundLease();
     let requestFailed = false;
     let requestError: unknown;
+    let result: string;
     try {
       const discovered = await this.discover();
       if (!discovered.slotsIdle) {
@@ -348,7 +367,7 @@ export class LocalQwenProvider implements MemoryProvider {
           `local_qwen_input_too_large:${estimatedInputTokens}>${discovered.info.maxInputTokens}`,
         );
       }
-      return await this.request(
+      result = await this.request(
         systemPrompt,
         userPrompt,
         this.maxOutputTokens,
@@ -366,6 +385,12 @@ export class LocalQwenProvider implements MemoryProvider {
         throw cleanupError;
       }
     }
+    this.assertBackgroundAllowed();
+    if (await activeMarker(join(this.coordinationDir, "foreground-request.json"))) {
+      throw new LocalQwenDeferred("foreground_deferred");
+    }
+    this.assertBackgroundAllowed();
+    return result;
   }
 
   async summarize(systemPrompt: string, userPrompt: string): Promise<string> {
@@ -441,7 +466,7 @@ export class LocalQwenProvider implements MemoryProvider {
     this.assertBackgroundAllowed();
     const foregroundPath = join(this.coordinationDir, "foreground-request.json");
     if (await activeMarker(foregroundPath)) {
-      throw new Error("local_qwen_deferred:foreground_requested");
+      throw new LocalQwenDeferred("foreground_deferred");
     }
     const controller = new AbortController();
     let foregroundRequested = false;
@@ -480,8 +505,8 @@ export class LocalQwenProvider implements MemoryProvider {
           : controller.signal,
       });
       if (!response.ok) {
-        const detail = (await response.text()).slice(0, 1000);
-        throw new Error(`local_qwen_http_${response.status}:${detail}`);
+        controller.abort();
+        throw new Error(`local_qwen_http_${response.status}`);
       }
       const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
       let content: string;
@@ -489,20 +514,24 @@ export class LocalQwenProvider implements MemoryProvider {
         content = await streamingChatContent(response, maxTokens, v1Endpoint(this.baseUrl, "/chat/completions"));
       } else {
         const choice = (
-          (await response.json()) as { choices?: ChatCompletionChoice[] }
+          (await readResponseJson(response)) as { choices?: ChatCompletionChoice[] }
         ).choices?.[0];
         if (choice?.finish_reason === "length") {
           throw new Error(`local_qwen_output_truncated:${maxTokens}`);
         }
         content = choiceContent(choice);
       }
+      if (foregroundRequested || await activeMarker(foregroundPath)) {
+        throw new LocalQwenDeferred("foreground_deferred");
+      }
+      if (controller.signal.aborted) throw new Error(`local_qwen_timeout:${this.timeoutMs}`);
       if (!content?.trim()) throw new Error("local_qwen_empty_response");
       this.assertBackgroundAllowed();
       return content;
     } catch (error) {
-      if (this.shutdownSignal?.aborted) throw new Error("local_qwen_deferred:shutdown");
+      if (this.shutdownSignal?.aborted) throw new LocalQwenDeferred("cancelled");
       if (foregroundRequested) {
-        throw new Error("local_qwen_deferred:foreground_requested");
+        throw new LocalQwenDeferred("foreground_deferred");
       }
       if (error instanceof Error && error.name === "AbortError") {
         throw new Error(`local_qwen_timeout:${this.timeoutMs}`);
@@ -533,7 +562,7 @@ export class LocalQwenProvider implements MemoryProvider {
       try {
         await this.publishBackgroundLease(leasePath, record);
         if (await activeMarker(foregroundPath)) {
-          const deferred = new Error("local_qwen_deferred:foreground_requested");
+          const deferred = new LocalQwenDeferred("foreground_deferred");
           try {
             await this.releaseLease(leasePath, record);
           } catch (cleanupError) {

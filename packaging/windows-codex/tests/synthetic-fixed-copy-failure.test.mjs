@@ -10,6 +10,13 @@ const installerPath=new URL('../Install-WindowsCodex.ps1',import.meta.url);
 test('fixed fixture derives from current installer and refuses ambiguous or altered boundaries',async t=>{
   const bytes=await readFile(installerPath),original=Buffer.from(bytes),derived=createPreStartCopyFailureInstaller(bytes);
   assert.deepEqual(bytes,original);assert.notDeepEqual(derived,bytes);
+  const fixture=derived.toString('utf8');
+  const copy=fixture.indexOf("$cutoverPhase = 'copy-adapter'");
+  const installFiles=fixture.indexOf("Copy-CutoverAdapterFile -Root $root",copy);
+  const failure=fixture.indexOf(fixedCopyFailureBlock);
+  const config=fixture.indexOf("$cutoverPhase = 'write-install-config'",copy);
+  assert(copy>=0 && installFiles>copy && failure>installFiles && config>failure,
+    'The failed update must exercise already copied adapter files before configuration and service start');
   const restored=derived.toString('utf8').replace(fixedCopyFailureBlock,'').replace("Join-Path $ReleaseRoot 'payload\\scripts\\agentmemory-evidence.ps1'","Join-Path $PSScriptRoot 'payload\\scripts\\agentmemory-evidence.ps1'");
   assert.deepEqual(Buffer.from(restored),bytes);
   for(const [name,bad] of Object.entries({

@@ -1,4 +1,5 @@
 import type { CompressedObservation } from "../types.js";
+import { getSearchResultLayer, isSearchResultLayer, matchesSearchLayer, type SearchLayer, type SearchResultLayer } from "./search-layer.js";
 import { stem } from "./stemmer.js";
 import { getSynonyms } from "./synonyms.js";
 import { segmentCjk, hasCjk } from "./cjk-segmenter.js";
@@ -16,6 +17,23 @@ interface IndexEntry {
   obsId: string;
   sessionId: string;
   termCount: number;
+  layer: SearchResultLayer;
+  timestamp?: string;
+}
+
+function sameTermCounts(left: ReadonlyMap<string, number> | undefined, right: ReadonlyMap<string, number>): boolean {
+  if (!left || left.size !== right.size) return false;
+  for (const [term, count] of right) if (left.get(term) !== count) return false;
+  return true;
+}
+
+const USER_PROMPT_TERM_CAP = 2000;
+const ASSISTANT_RESPONSE_TERM_CAP = 1000;
+const TOOL_OUTPUT_TERM_CAP = 1000;
+
+export interface SearchIndexRevision {
+  isCurrent(): boolean;
+  release(): void;
 }
 
 export class SearchIndex {
@@ -30,11 +48,13 @@ export class SearchIndex {
   private hangulBigrams: { revision: number; terms: Map<string, Set<string>> } | null = null;
 
   private hangulLengths: { lengths: Map<string, number>; total: number } | null = null;
+  private revisionGeneration: object = {};
+  private absentRevisions = new Map<string, { token: object; readers: number }>();
 
   private readonly k1 = 1.2;
   private readonly b = 0.75;
 
-  add(obs: CompressedObservation): void {
+  add(obs: CompressedObservation, layer: SearchResultLayer = "observation"): void {
     const terms = this.extractTerms(obs);
     const termFreq = new Map<string, number>();
     let termCount = 0;
@@ -48,16 +68,27 @@ export class SearchIndex {
     const previousTerms = this.docTermCounts.get(obs.id);
     if (
       previous?.sessionId === obs.sessionId &&
+      previous.layer === layer &&
       previous.termCount === termCount &&
-      previousTerms?.size === termFreq.size &&
-      [...termFreq].every(([term, count]) => previousTerms.get(term) === count)
-    ) return;
+      sameTermCounts(previousTerms, termFreq)
+    ) {
+      if (previous.timestamp !== obs.timestamp) {
+        this.changeCapture?.add(obs.id);
+        this.entries.set(obs.id, { ...previous, timestamp: obs.timestamp });
+        this.mutationRevision++;
+      } else {
+        this.invalidateRevision(obs.id);
+      }
+      return;
+    }
 
     this.remove(obs.id);
     this.entries.set(obs.id, {
       obsId: obs.id,
       sessionId: obs.sessionId,
       termCount,
+      layer,
+      timestamp: obs.timestamp,
     });
     this.docTermCounts.set(obs.id, termFreq);
     this.totalDocLength += termCount;
@@ -83,6 +114,48 @@ export class SearchIndex {
     return this.entries.get(id)?.sessionId;
   }
 
+  watchRevision(id: string): SearchIndexRevision {
+    const generation = this.revisionGeneration;
+    const entry = this.entries.get(id);
+    if (entry) {
+      return {
+        isCurrent: () => this.revisionGeneration === generation && this.entries.get(id) === entry,
+        release: () => {},
+      };
+    }
+    // Only absent IDs need a lease: retaining deleted-ID tombstones would grow
+    // forever, while one shared absent epoch would cancel unrelated writes.
+    let slot = this.absentRevisions.get(id);
+    if (!slot) {
+      slot = { token: {}, readers: 0 };
+      this.absentRevisions.set(id, slot);
+    }
+    slot.readers++;
+    const token = slot.token;
+    let released = false;
+    return {
+      isCurrent: () => !released && this.revisionGeneration === generation &&
+        this.entries.get(id) === undefined && slot.token === token,
+      release: () => {
+        if (released) return;
+        released = true;
+        slot.readers--;
+        if (slot.readers === 0 && this.absentRevisions.get(id) === slot) this.absentRevisions.delete(id);
+      },
+    };
+  }
+
+  private invalidateAbsentRevision(id: string): void {
+    const slot = this.absentRevisions.get(id);
+    if (slot) slot.token = {};
+  }
+
+  invalidateRevision(id: string): void {
+    this.invalidateAbsentRevision(id);
+    const entry = this.entries.get(id);
+    if (entry) this.entries.set(id, { ...entry });
+  }
+
   has(id: string): boolean {
     return this.entries.has(id);
   }
@@ -91,10 +164,25 @@ export class SearchIndex {
     return this.entries.get(id)?.sessionId;
   }
 
+  layerOf(id: string): SearchResultLayer | undefined {
+    return this.entries.get(id)?.layer;
+  }
+
+  countMissingDocuments(hasDocument: (id: string) => boolean, since?: string | null, activeIds?: ReadonlySet<string>): number {
+    const cutoff = typeof since === "string" ? Date.parse(since) : Number.NaN;
+    let missing = 0;
+    for (const entry of this.entries.values()) {
+      if (entry.layer !== "observation" && entry.layer !== "memory") continue;
+      if (Number.isFinite(cutoff) && !(Date.parse(entry.timestamp ?? "") > cutoff) && !activeIds?.has(entry.obsId)) continue;
+      if (!hasDocument(entry.obsId)) missing++;
+    }
+    return missing;
+  }
+
   observationCountsBySession(): Map<string, number> {
     const counts = new Map<string, number>();
     for (const entry of this.entries.values()) {
-      if (entry.obsId.startsWith("mem_")) continue;
+      if (entry.layer !== "observation") continue;
       counts.set(entry.sessionId, (counts.get(entry.sessionId) ?? 0) + 1);
     }
     return counts;
@@ -104,14 +192,15 @@ export class SearchIndex {
     let memories = 0;
     let lessons = 0;
     for (const entry of this.entries.values()) {
-      if (entry.obsId.startsWith("mem_")) memories++;
-      else if (entry.sessionId === "lesson") lessons++;
+      if (entry.layer === "memory") memories++;
+      else if (entry.layer === "lesson") lessons++;
     }
     return { memories, lessons };
   }
 
   remove(id: string): void {
     this.changeCapture?.add(id);
+    this.invalidateAbsentRevision(id);
     const entry = this.entries.get(id);
     if (!entry) return;
 
@@ -148,13 +237,15 @@ export class SearchIndex {
   search(
     query: string,
     limit = 20,
+    targetLayer: SearchLayer = "all",
+    accepts?: (obsId: string) => boolean,
   ): Array<{ obsId: string; sessionId: string; score: number }> {
     const terms = [...new Set(this.tokenize(query.toLowerCase()))];
     if (terms.length < 2 || !terms.some(term => this.hangulGrams(term).size > 0)) {
-      return this.searchWords(query, limit);
+      return this.searchWords(query, limit, targetLayer, accepts);
     }
-    const words = this.searchWords(query, this.size);
-    const grams = this.searchHangul(terms);
+    const words = this.searchWords(query, this.size, targetLayer, accepts);
+    const grams = this.searchHangul(terms, targetLayer, accepts);
     const combined = new Map<string, { obsId: string; sessionId: string; score: number; wordRank: number }>();
     words.forEach((row, rank) => combined.set(row.obsId, {
       ...row, score: 1 / (60 + rank + 1), wordRank: rank,
@@ -170,7 +261,7 @@ export class SearchIndex {
       .map(({ wordRank, ...row }) => row);
   }
 
-  private searchHangul(terms: string[]): Array<{ obsId: string; sessionId: string; score: number }> {
+  private searchHangul(terms: string[], targetLayer: SearchLayer, accepts?: (id: string) => boolean): Array<{ obsId: string; sessionId: string; score: number }> {
     if (this.size === 0) return [];
     if (!this.hangulLengths) {
       const lengths = new Map<string, number>();
@@ -189,7 +280,7 @@ export class SearchIndex {
     for (const term of terms) {
       const grams = this.hangulGrams(term);
       if (grams.size === 0) {
-        for (const row of this.searchWords(term, this.size)) {
+        for (const row of this.searchWords(term, this.size, targetLayer)) {
           scores.set(row.obsId, (scores.get(row.obsId) ?? 0) + row.score);
         }
         continue;
@@ -210,6 +301,8 @@ export class SearchIndex {
         }
         const idf = Math.log((this.size - frequencies.size + 0.5) / (frequencies.size + 0.5) + 1);
         for (const [id, tf] of frequencies) {
+          const entry = this.entries.get(id)!;
+          if ((accepts && !accepts(id)) || !matchesSearchLayer(id, entry.sessionId, targetLayer, entry.layer)) continue;
           const denominator = tf + this.k1 * (1 - this.b + this.b * lengths.get(id)! / average);
           const score = idf * tf * (this.k1 + 1) / denominator;
           scores.set(id, (scores.get(id) ?? 0) + score);
@@ -223,7 +316,9 @@ export class SearchIndex {
 
   private searchWords(
     query: string,
-    limit = 20,
+    limit: number,
+    targetLayer: SearchLayer,
+    accepts?: (id: string) => boolean,
   ): Array<{ obsId: string; sessionId: string; score: number }> {
     const rawTerms = this.tokenize(query.toLowerCase());
     if (rawTerms.length === 0) return [];
@@ -259,6 +354,7 @@ export class SearchIndex {
 
         for (const obsId of matchingDocs) {
           const entry = this.entries.get(obsId)!;
+          if (!matchesSearchLayer(obsId, entry.sessionId, targetLayer, entry.layer)) continue;
           const docTerms = this.docTermCounts.get(obsId);
           const tf = docTerms?.get(term) || 0;
           const docLen = entry.termCount;
@@ -288,6 +384,7 @@ export class SearchIndex {
         for (const obsId of obsIds) {
           if (matchingDocs?.has(obsId)) continue;
           const entry = this.entries.get(obsId)!;
+          if (!matchesSearchLayer(obsId, entry.sessionId, targetLayer, entry.layer)) continue;
           const docTerms = this.docTermCounts.get(obsId);
           const tf = docTerms?.get(indexTerm) || 0;
           const docLen = entry.termCount;
@@ -321,6 +418,7 @@ export class SearchIndex {
         for (const id of ids) {
           if (primaryDocs.has(id)) continue;
           const entry = this.entries.get(id)!;
+          if (!matchesSearchLayer(id, entry.sessionId, targetLayer, entry.layer)) continue;
           const tf = this.docTermCounts.get(id)!.get(candidate)!;
           const denominator = tf + this.k1 * (1 - this.b + this.b * entry.termCount / avgDocLen);
           const score = Math.min(minimumExactScore * 0.25,
@@ -329,6 +427,12 @@ export class SearchIndex {
         }
       }
       for (const [id, score] of partialScores) scores.set(id, (scores.get(id) || 0) + score);
+    }
+
+    if (accepts) {
+      for (const obsId of scores.keys()) {
+        if (!accepts(obsId)) scores.delete(obsId);
+      }
     }
 
     return Array.from(scores.entries())
@@ -349,6 +453,8 @@ export class SearchIndex {
   }
 
   clear(): void {
+    this.revisionGeneration = {};
+    this.absentRevisions.clear();
     if (this.changeCapture) this.captureReset = true;
     if (this.entries.size === 0) return;
     this.entries.clear();
@@ -363,6 +469,8 @@ export class SearchIndex {
 
   restoreFrom(other: SearchIndex): void {
     if (this.changeCapture) this.captureReset = true;
+    this.revisionGeneration = {};
+    this.absentRevisions.clear();
     this.entries = new Map(
       Array.from(other.entries.entries()).map(([k, v]) => [k, { ...v }]),
     );
@@ -394,9 +502,16 @@ export class SearchIndex {
       applyTo: target => {
         if (this.captureReset) throw new Error("Search index reset during rebuild");
         for (const id of changed) {
-          target.remove(id);
           const entry = this.entries.get(id);
           const terms = this.docTermCounts.get(id);
+          const current = target.entries.get(id);
+          if (current && entry && terms && current.sessionId === entry.sessionId &&
+              current.layer === entry.layer && sameTermCounts(target.docTermCounts.get(id), terms)) {
+            target.entries.set(id, { ...entry });
+            if (current.timestamp !== entry.timestamp) target.mutationRevision++;
+            continue;
+          }
+          target.remove(id);
           if (!entry || !terms) continue;
           target.entries.set(id, { ...entry });
           target.docTermCounts.set(id, new Map(terms));
@@ -423,7 +538,7 @@ export class SearchIndex {
 
   serialize(): string {
     const documents = [...this.entries.values()].map(
-      ({ obsId, sessionId, termCount }) => [obsId, sessionId, termCount],
+      ({ obsId, sessionId, termCount, layer, timestamp }) => [obsId, sessionId, termCount, layer, timestamp],
     );
     const terms = [...this.invertedIndex.keys()];
     const documentIds = new Map([...this.entries.keys()].map((id, position) => [id, position]));
@@ -444,16 +559,19 @@ export class SearchIndex {
     try {
       const idx = new SearchIndex();
       const data = JSON.parse(json);
-      if (data?.v === 3) {
+      if (data?.v === 3 && Object.hasOwn(data, "documents")) {
         if (!Array.isArray(data.documents) || !Array.isArray(data.terms) ||
             !Array.isArray(data.postings) || !Array.isArray(data.docTerms) ||
             data.postings.length !== data.terms.length) return idx;
         const documents: string[] = [];
-        for (const [obsId, sessionId, termCount] of data.documents) {
+        for (const [obsId, sessionId, termCount, layer, timestamp] of data.documents) {
           if (typeof obsId !== "string" || typeof sessionId !== "string" ||
               !Number.isInteger(termCount) || termCount < 0) throw new Error("Invalid index document");
           documents.push(obsId);
-          idx.entries.set(obsId, { obsId, sessionId, termCount });
+          if ((layer !== undefined && !isSearchResultLayer(layer)) ||
+              (timestamp != null && typeof timestamp !== "string")) throw new Error("Invalid index layer or timestamp");
+          idx.entries.set(obsId, { obsId, sessionId, termCount, layer: layer ?? getSearchResultLayer(obsId, sessionId),
+            ...(typeof timestamp === "string" ? {timestamp} : {}) });
         }
         const terms: string[] = data.terms;
         if (idx.entries.size !== documents.length || terms.some(term => typeof term !== "string") ||
@@ -489,7 +607,11 @@ export class SearchIndex {
         if (idx.docTermCounts.size !== documents.length) throw new Error("Incomplete index documents");
       } else {
         if (!data?.entries || !data?.inverted || !data?.docTerms) return idx;
-        for (const [key, val] of data.entries) idx.entries.set(key, val);
+        for (const [key, val] of data.entries) {
+          if (typeof key !== "string" || val?.obsId !== key || typeof val.sessionId !== "string" ||
+              val.layer !== undefined && !isSearchResultLayer(val.layer)) throw new Error("Invalid index entry");
+          idx.entries.set(key, { ...val, layer: val.layer ?? getSearchResultLayer(key, val.sessionId) });
+        }
         for (const [term, ids] of data.inverted) {
           const canonical = restoredTerm(term);
           const postings = idx.invertedIndex.get(canonical) ?? new Set<string>();
@@ -524,6 +646,20 @@ export class SearchIndex {
       ...obs.files,
       obs.type,
     ];
+    if (obs.source?.userPrompt) {
+      parts.push(obs.source.userPrompt.slice(0, USER_PROMPT_TERM_CAP));
+    }
+    if (obs.source?.assistantResponse) {
+      parts.push(
+        obs.source.assistantResponse.slice(0, ASSISTANT_RESPONSE_TERM_CAP),
+      );
+    }
+    if (
+      obs.source?.toolName === "conversation" &&
+      typeof obs.source.toolOutput === "string"
+    ) {
+      parts.push(obs.source.toolOutput.slice(0, TOOL_OUTPUT_TERM_CAP));
+    }
     return this.tokenize(parts.join(" ").toLowerCase());
   }
 
@@ -597,4 +733,9 @@ export class SearchIndex {
     }
     return lo;
   }
+}
+
+let sharedIndex: SearchIndex | undefined;
+export function getSearchIndex(): SearchIndex {
+  return sharedIndex ??= new SearchIndex();
 }

@@ -1,15 +1,14 @@
 import { stat, readFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AuditEntry, AuditMigrationState, AuditQueryResult } from "../types.js";
 import { KV, generateId } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
+import { collectAll } from "../state/kv.js";
 import { logger } from "../logger.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { getEnvVar, getAuditMigrateMaxBytes } from "../config.js";
 import { runtimeConfigPath } from "../cli/engine-launch.js";
 import { ENGINE_DEFAULT_SAVE_INTERVAL_MS, engineSaveIntervalMs, engineStateConfigPaths } from "../cli/engine-config.js";
-
 const AUDIT_MIGRATE_FUNCTION_ID = "mem::audit-migrate";
 const AUDIT_MIGRATION_COPY_CONCURRENCY = 32;
 const AUDIT_MIGRATION_DELETE_CONCURRENCY = 8;
@@ -34,8 +33,12 @@ function encodeStateIndexSegment(index: string): string {
   return out;
 }
 
+export function stateScopeFilePath(dataDir: string, scope: string): string {
+  return join(dataDir, STATE_STORE_DIR_NAME, `${encodeStateIndexSegment(scope)}.bin`);
+}
+
 function legacyAuditStateFilePath(dataDir: string): string {
-  return join(dataDir, STATE_STORE_DIR_NAME, `${encodeStateIndexSegment(KV.audit)}.bin`);
+  return stateScopeFilePath(dataDir, KV.audit);
 }
 
 export type LegacyAuditProbe =
@@ -74,7 +77,7 @@ export async function probeLegacyAuditFile(): Promise<LegacyAuditProbe> {
 export async function probeLegacyAuditScope(kv: StateKV): Promise<LegacyAuditProbe> {
   let rows: AuditEntry[];
   try {
-    rows = await kv.list<AuditEntry>(KV.audit);
+    rows = await collectAll<AuditEntry>(kv, KV.audit);
   } catch {
     return { safe: false, reason: "unreadable" };
   }
@@ -90,7 +93,7 @@ async function auditMigrationDeleteDelayMs(): Promise<number> {
   const dataDir = getEnvVar("AGENTMEMORY_DATA_DIR");
   if (!dataDir) return ENGINE_DEFAULT_SAVE_INTERVAL_MS * AUDIT_MIGRATION_DELETE_WAIT_INTERVALS;
   const configTexts: string[] = [];
-  for (const path of engineStateConfigPaths(join(homedir(), ".agentmemory"), runtimeConfigPath(dataDir))) {
+  for (const path of engineStateConfigPaths(dataDir, runtimeConfigPath(dataDir))) {
     try {
       configTexts.push(await readFile(path, "utf-8"));
     } catch {}
@@ -115,6 +118,21 @@ export function auditMonthOf(timestamp: string): string {
     ? new Date().toISOString()
     : parsed.toISOString();
   return iso.slice(0, 7);
+}
+
+const AUDIT_QUERY_MAX_CHARS = 500;
+
+// Recall callers can pass a whole prompt, injected context included, as the
+// query. Every audit row lands in the current month's scope, which the file
+// backend rewrites on each write and which has to fit in one engine frame, so
+// keep a prefix plus the original length instead of the full text.
+export function auditQueryDetails(query: string): { query: string; queryLength?: number } {
+  if (query.length <= AUDIT_QUERY_MAX_CHARS) return { query };
+  const head = query.slice(0, AUDIT_QUERY_MAX_CHARS);
+  return {
+    query: /[\uD800-\uDBFF]$/.test(head) ? head.slice(0, -1) : head,
+    queryLength: query.length,
+  };
 }
 
 function monthStartMs(month: string): number {
@@ -154,10 +172,24 @@ export async function listAuditMonthsDesc(kv: StateKV): Promise<string[]> {
   return [...months].sort().reverse();
 }
 
-let auditRecordedListener: ((entry: AuditEntry) => void) | null = null;
+export type AuditListener = (entry: AuditEntry) => void;
 
-export function setAuditRecordedListener(listener: ((entry: AuditEntry) => void) | null): void {
+let auditRecordedListener: AuditListener | null = null;
+const auditListeners = new Set<AuditListener>();
+
+export function setAuditRecordedListener(listener: AuditListener | null): void {
   auditRecordedListener = listener;
+}
+
+export function addAuditListener(listener: AuditListener): () => void {
+  auditListeners.add(listener);
+  return () => {
+    auditListeners.delete(listener);
+  };
+}
+
+function reportListenerFailure(err: unknown): void {
+  logger.warn("Audit listener failed", { error: err instanceof Error ? err.message : String(err) });
 }
 
 export async function recordAudit(
@@ -175,16 +207,22 @@ export async function recordAudit(
     operation,
     userId,
     functionId,
-    targetIds,
-    details,
+    targetIds: Object.freeze([...targetIds]) as string[],
+    details: Object.freeze({ ...details }),
     qualityScore,
   };
+  Object.freeze(entry);
   const month = auditMonthOf(entry.timestamp);
   await kv.set(KV.auditMonth(month), entry.id, entry);
   await markAuditMonth(kv, month);
-  try {
-    auditRecordedListener?.(entry);
-  } catch {}
+  const listeners = auditRecordedListener ? [auditRecordedListener, ...auditListeners] : [...auditListeners];
+  for (const listener of listeners) {
+    try {
+      void Promise.resolve(listener(entry)).catch(reportListenerFailure);
+    } catch (err) {
+      reportListenerFailure(err);
+    }
+  }
   return entry;
 }
 
@@ -295,7 +333,7 @@ export async function queryAudit(
     if (collected.length >= limit) break;
     if (toMs !== undefined && monthStartMs(month) > toMs) continue;
     if (fromMs !== undefined && monthEndMs(month) < fromMs) break;
-    const rows = await kv.list<AuditEntry>(KV.auditMonth(month));
+    const rows = await collectAll<AuditEntry>(kv, KV.auditMonth(month));
     for (const row of rows) addIfNew(row);
   }
 
@@ -305,7 +343,7 @@ export async function queryAudit(
   if (collected.length < limit) {
     const migrationState = await readAuditMigrationState(kv);
     if (migrationState?.safeToListLegacy) {
-      const legacyRows = await kv.list<AuditEntry>(KV.audit);
+      const legacyRows = await collectAll<AuditEntry>(kv, KV.audit);
       for (const row of legacyRows) addIfNew(row);
     } else if (migrationState?.status === "too-large" || migrationState?.status === "unreadable") {
       legacyFrozen = true;
@@ -395,7 +433,7 @@ export async function startAuditMigration(
   if (marker?.status !== "copied") {
     let legacy: AuditEntry[];
     try {
-      legacy = await kv.list<AuditEntry>(KV.audit);
+      legacy = await collectAll<AuditEntry>(kv, KV.audit);
     } catch (err) {
       logger.warn("audit migration could not read the legacy audit log", {
         error: err instanceof Error ? err.message : String(err),
@@ -456,7 +494,7 @@ export async function startAuditMigration(
 
   let remaining: AuditEntry[];
   try {
-    remaining = await kv.list<AuditEntry>(KV.audit);
+    remaining = await collectAll<AuditEntry>(kv, KV.audit);
   } catch (err) {
     logger.warn(
       "audit migration could not re-read the legacy audit log before deleting; it resumes on the next boot",
@@ -522,7 +560,7 @@ export async function runAuditRetentionSweep(
 
   let droppedRows = 0;
   for (const month of toDrop) {
-    const rows = await kv.list<AuditEntry>(KV.auditMonth(month));
+    const rows = await collectAll<AuditEntry>(kv, KV.auditMonth(month));
     for (const row of rows.slice().reverse()) {
       await kv.delete(KV.auditMonth(month), row.id);
       droppedRows++;

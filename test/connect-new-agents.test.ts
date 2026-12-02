@@ -1,3 +1,4 @@
+import { expectedStdioLauncher } from "./helpers/connect-stdio.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir, platform } from "node:os";
@@ -8,8 +9,12 @@ import { join } from "node:path";
 // the agent's documented config path.
 
 function freshHome(): string {
-  return mkdtempSync(join(tmpdir(), "am-connect-"));
+  const home = mkdtempSync(join(tmpdir(), "am-connect-"));
+  vi.stubEnv("APPDATA", join(home, "AppData", "Roaming"));
+  return home;
 }
+
+afterEach(() => vi.unstubAllEnvs());
 
 const ORIGINAL_HOME = process.env["HOME"];
 const ORIGINAL_USERPROFILE = process.env["USERPROFILE"];
@@ -60,8 +65,7 @@ describe("connect: Qwen Code", () => {
     const cfg = JSON.parse(
       readFileSync(join(home, ".qwen", "settings.json"), "utf-8"),
     );
-    expect(cfg.mcpServers.agentmemory.command).toBe("npx");
-    expect(cfg.mcpServers.agentmemory.args).toContain("@agentmemory/mcp");
+    expect(cfg.mcpServers.agentmemory).toMatchObject(expectedStdioLauncher);
     expect(cfg.mcpServers.agentmemory.env.AGENTMEMORY_URL).toMatch(
       /\$\{AGENTMEMORY_URL:-/,
     );
@@ -94,7 +98,9 @@ describe("connect: Antigravity", () => {
   it.each(["antigravity", "antigravity-ide", "legacy"])("detects %s and writes the shared config while preserving other servers", async (surface) => {
     const legacyDir = platform() === "darwin"
       ? join(home, "Library", "Application Support", "Antigravity", "User")
-      : join(home, ".config", "Antigravity", "User");
+      : platform() === "win32"
+        ? join(home, "AppData", "Roaming", "Antigravity", "User")
+        : join(home, ".config", "Antigravity", "User");
     mkdirSync(surface === "legacy" ? legacyDir : join(home, ".gemini", surface), { recursive: true });
     const configDir = join(home, ".gemini", "config");
     mkdirSync(configDir, { recursive: true });
@@ -106,7 +112,7 @@ describe("connect: Antigravity", () => {
     const cfg = JSON.parse(
       readFileSync(join(configDir, "mcp_config.json"), "utf-8"),
     );
-    expect(cfg.mcpServers.agentmemory.command).toBe("npx");
+    expect(cfg.mcpServers.agentmemory).toMatchObject(expectedStdioLauncher);
     expect(cfg.mcpServers.existing).toEqual({ command: "custom" });
     expect(existsSync(join(legacyDir, "mcp_config.json"))).toBe(false);
     expect(JSON.parse(readFileSync(join(configDir, "hooks.json"), "utf8")).agentmemory.enabled).toBe(true);
@@ -148,8 +154,7 @@ describe("connect: Kiro", () => {
     const cfgPath = join(home, ".kiro", "settings", "mcp.json");
     expect(existsSync(cfgPath)).toBe(true);
     const cfg = JSON.parse(readFileSync(cfgPath, "utf-8"));
-    expect(cfg.mcpServers.agentmemory.command).toBe("npx");
-    expect(cfg.mcpServers.agentmemory.args).toContain("@agentmemory/mcp");
+    expect(cfg.mcpServers.agentmemory).toMatchObject(expectedStdioLauncher);
   });
 });
 
@@ -187,8 +192,7 @@ describe("connect: Warp", () => {
     const cfgPath = join(home, ".warp", ".mcp.json");
     expect(existsSync(cfgPath)).toBe(true);
     const cfg = JSON.parse(readFileSync(cfgPath, "utf-8"));
-    expect(cfg.mcpServers.agentmemory.command).toBe("npx");
-    expect(cfg.mcpServers.agentmemory.args).toContain("@agentmemory/mcp");
+    expect(cfg.mcpServers.agentmemory).toMatchObject(expectedStdioLauncher);
     expect(cfg.mcpServers.agentmemory.env.AGENTMEMORY_URL).toMatch(
       /\$\{AGENTMEMORY_URL:-/,
     );
@@ -202,6 +206,7 @@ describe("connect: Cline", () => {
   beforeEach(() => {
     home = freshHome();
     vi.resetModules();
+    vi.stubEnv("CLINE_MCP_SETTINGS_PATH", undefined);
     process.env["HOME"] = home;
     // os.homedir() on win32 reads USERPROFILE, not HOME — without this,
     // adapter.detect()/install() resolve the real user's home directory
@@ -209,6 +214,7 @@ describe("connect: Cline", () => {
     process.env["USERPROFILE"] = home;
   });
   afterEach(() => {
+    vi.unstubAllEnvs();
     process.env["HOME"] = ORIG;
     if (ORIG_USERPROFILE === undefined) delete process.env["USERPROFILE"];
     else process.env["USERPROFILE"] = ORIG_USERPROFILE;
@@ -220,17 +226,67 @@ describe("connect: Cline", () => {
     expect(adapter.detect()).toBe(false);
   });
 
-  it("writes mcpServers.agentmemory to ~/.cline/mcp.json", async () => {
+  it("writes to the native Cline CLI settings path", async () => {
     mkdirSync(join(home, ".cline"), { recursive: true });
     const { adapter } = await import("../src/cli/connect/cline.js");
     expect(adapter.detect()).toBe(true);
     const result = await adapter.install({ dryRun: false, force: false });
     expect(result.kind).toBe("installed");
     const cfg = JSON.parse(
-      readFileSync(join(home, ".cline", "mcp.json"), "utf-8"),
+      readFileSync(join(home, ".cline", "data", "settings", "cline_mcp_settings.json"), "utf-8"),
     );
-    expect(cfg.mcpServers.agentmemory.command).toBe("npx");
-    expect(cfg.mcpServers.agentmemory.args).toContain("@agentmemory/mcp");
+    expect(cfg.mcpServers.agentmemory).toMatchObject(expectedStdioLauncher);
+    expect(existsSync(join(home, ".cline", "mcp.json"))).toBe(false);
+  });
+
+  it("uses an explicit settings path without a default Cline directory", async () => {
+    const configPath = join(home, "custom-cline", "nested", "mcp.json");
+    vi.stubEnv("CLINE_MCP_SETTINGS_PATH", configPath);
+    const { adapter } = await import("../src/cli/connect/cline.js");
+    expect(adapter.detect()).toBe(true);
+    const result = await adapter.install({ dryRun: false, force: false });
+    expect(result).toMatchObject({ kind: "installed", mutatedPath: configPath });
+    expect(JSON.parse(readFileSync(configPath, "utf-8")).mcpServers.agentmemory.args).toContain("@agentmemory/mcp");
+    expect(existsSync(join(home, ".cline"))).toBe(false);
+  });
+
+  it("falls back to native settings when the override is empty", async () => {
+    vi.stubEnv("CLINE_MCP_SETTINGS_PATH", "");
+    mkdirSync(join(home, ".cline"));
+    const { adapter } = await import("../src/cli/connect/cline.js");
+    expect(adapter.detect()).toBe(true);
+    const result = await adapter.install({ dryRun: false, force: false });
+    expect(result).toMatchObject({
+      kind: "installed",
+      mutatedPath: join(home, ".cline", "data", "settings", "cline_mcp_settings.json"),
+    });
+  });
+
+  it.each(["default", "override"])("preserves existing servers and settings at the %s path", async (location) => {
+    const dir = location === "default" ? join(home, ".cline", "data", "settings") : join(home, "custom-cline");
+    const configPath = join(dir, "cline_mcp_settings.json");
+    mkdirSync(dir, { recursive: true });
+    if (location === "override") vi.stubEnv("CLINE_MCP_SETTINGS_PATH", configPath);
+    const existing = { mcpServers: { other: { command: "custom", args: ["server"], disabled: true, autoApprove: ["read"] } }, customSetting: true };
+    const before = JSON.stringify(existing);
+    writeFileSync(configPath, before);
+    const { adapter } = await import("../src/cli/connect/cline.js");
+    const result = await adapter.install({ dryRun: false, force: false });
+    expect(result.kind).toBe("installed");
+    if (result.kind !== "installed") throw new Error("installation failed");
+    expect(readFileSync(result.backupPath!, "utf-8")).toBe(before);
+    expect(JSON.parse(readFileSync(configPath, "utf-8"))).toMatchObject(existing);
+    const installed = readFileSync(configPath, "utf-8");
+    expect((await adapter.install({ dryRun: false, force: false })).kind).toBe("already-wired");
+    expect(readFileSync(configPath, "utf-8")).toBe(installed);
+  });
+
+  it("does not create an override directory during dry-run", async () => {
+    const configPath = join(home, "custom-cline", "mcp.json");
+    vi.stubEnv("CLINE_MCP_SETTINGS_PATH", configPath);
+    const { adapter } = await import("../src/cli/connect/cline.js");
+    expect(await adapter.install({ dryRun: true, force: false })).toMatchObject({ kind: "installed", mutatedPath: configPath });
+    expect(existsSync(join(home, "custom-cline"))).toBe(false);
   });
 });
 
@@ -268,8 +324,7 @@ describe("connect: Droid (Factory.ai)", () => {
     const cfg = JSON.parse(
       readFileSync(join(home, ".factory", "mcp.json"), "utf-8"),
     );
-    expect(cfg.mcpServers.agentmemory.command).toBe("npx");
-    expect(cfg.mcpServers.agentmemory.args).toContain("@agentmemory/mcp");
+    expect(cfg.mcpServers.agentmemory).toMatchObject(expectedStdioLauncher);
     // Droid requires `type` per its documented schema
     expect(cfg.mcpServers.agentmemory.type).toBe("stdio");
   });
@@ -338,22 +393,22 @@ describe("connect: Zed", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  it("does not detect when ~/.config/zed/ is absent", async () => {
+  it("does not detect when the Zed config directory is absent", async () => {
     const { adapter } = await import("../src/cli/connect/zed.js");
     expect(adapter.detect()).toBe(false);
   });
 
-  it("writes context_servers.agentmemory to ~/.config/zed/settings.json", async () => {
-    mkdirSync(join(home, ".config", "zed"), { recursive: true });
+  it("writes context_servers.agentmemory to the host Zed settings file", async () => {
+    const zedDir = process.platform === "win32" ? join(home, "AppData", "Roaming", "Zed") : join(home, ".config", "zed");
+    mkdirSync(zedDir, { recursive: true });
     const { adapter } = await import("../src/cli/connect/zed.js");
     expect(adapter.detect()).toBe(true);
     const result = await adapter.install({ dryRun: false, force: false });
     expect(result.kind).toBe("installed");
     const cfg = JSON.parse(
-      readFileSync(join(home, ".config", "zed", "settings.json"), "utf-8"),
+      readFileSync(join(zedDir, "settings.json"), "utf-8"),
     );
-    expect(cfg.context_servers.agentmemory.command).toBe("npx");
-    expect(cfg.context_servers.agentmemory.args).toContain("@agentmemory/mcp");
+    expect(cfg.context_servers.agentmemory).toMatchObject(expectedStdioLauncher);
     expect(cfg.mcpServers).toBeUndefined();
   });
 });
@@ -416,8 +471,7 @@ describe("connect: Continue.dev", () => {
     const entry = cfg.mcpServers.find(
       (s: { name: string }) => s.name === "agentmemory",
     );
-    expect(entry.command).toBe("npx");
-    expect(entry.args).toContain("@agentmemory/mcp");
+    expect(entry).toMatchObject(expectedStdioLauncher);
   });
 
   it("returns stub when config.yaml already exists (refuses silent yaml mutation)", async () => {

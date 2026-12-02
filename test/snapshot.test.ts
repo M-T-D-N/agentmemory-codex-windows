@@ -3,6 +3,7 @@ import { mockKV as createMockKV } from "./helpers/mocks.js";
 import { queryAudit } from "../src/functions/audit.js";
 
 const gitOutput = vi.hoisted(() => ({ state: "" }));
+const gitCalls = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -23,8 +24,10 @@ vi.mock("node:util", async () => {
   >;
   return {
     ...actual,
-    promisify: () => async (_command: string, args: string[]) => ({ stdout: args[0] === "show" ? gitOutput.state :
-      args[0] === "cat-file" ? String(Buffer.byteLength(gitOutput.state)) : "abc1234\n", stderr: "" }),
+    promisify: () => async (_file: string, args: string[]) => {
+      gitCalls(args);
+      return { stdout: args[0] === "show" ? gitOutput.state : args[0] === "cat-file" ? String(Buffer.byteLength(gitOutput.state)) : "abc1234\n", stderr: "" };
+    },
   };
 });
 
@@ -123,6 +126,49 @@ describe("Snapshot Functions", () => {
     expect(result.snapshot.message).toBe("Test snapshot");
     expect(result.snapshot.stats.sessions).toBe(1);
     expect(result.snapshot.stats.memories).toBe(1);
+    expect(result.snapshot.stats.observations).toBe(0);
+    const archive = JSON.parse(vi.mocked(writeFileSync).mock.calls[0][1] as string);
+    expect(archive.observations).toEqual({});
+    expect(archive.accessLogs).toEqual([]);
+  });
+
+  it.each([
+    ["observations", KV.observations("ses_1")],
+    ["access logs", KV.accessLog],
+  ])("snapshot-create fails without publishing when %s cannot be read", async (_name, failedScope) => {
+    const observation: CompressedObservation = {
+      id: "obs_1", sessionId: "ses_1", project: "test", title: "Keep this observation",
+      timestamp: "2026-02-01T00:01:00Z", type: "discovery", narrative: "Preserve the original observation.",
+      facts: [], concepts: [], files: [], importance: 5,
+    };
+    const accessLog = { memoryId: "mem_1", accessCount: 1 };
+    await kv.set(KV.observations("ses_1"), observation.id, observation);
+    await kv.set(KV.accessLog, accessLog.memoryId, accessLog);
+    const list = kv.list.bind(kv);
+    let readFails = true;
+    vi.spyOn(kv, "list").mockImplementation(async <T>(scope: string): Promise<T[]> => {
+      if (readFails && scope === failedScope) throw new Error("State read failed");
+      return list<T>(scope);
+    });
+
+    const result = await sdk.trigger("mem::snapshot-create", {});
+
+    expect(result).toEqual({ success: false, error: "State read failed" });
+    expect(writeFileSync).not.toHaveBeenCalled();
+    expect(gitCalls).not.toHaveBeenCalledWith(["add", "."]);
+    expect(gitCalls).not.toHaveBeenCalledWith(expect.arrayContaining(["commit"]));
+    expect(await kv.get(KV.observations("ses_1"), observation.id)).toEqual(observation);
+
+    readFails = false;
+    const retry = await sdk.trigger("mem::snapshot-create", {}) as {
+      success: boolean;
+      snapshot: SnapshotMeta;
+    };
+    expect(retry.success).toBe(true);
+    expect(retry.snapshot.stats.observations).toBe(1);
+    const archive = JSON.parse(vi.mocked(writeFileSync).mock.calls[0][1] as string);
+    expect(archive.observations.ses_1).toEqual([observation]);
+    expect(archive.accessLogs).toEqual([accessLog]);
   });
 
   it("snapshot-list returns snapshots from git log", async () => {
@@ -242,21 +288,12 @@ describe("snapshot-create reentrancy guard", () => {
       releaseFirst = resolve;
     });
     let listCalls = 0;
-    const store = new Map<string, Map<string, unknown>>();
+    const kv = mockKV();
     const gatedKv = {
-      get: async () => null,
-      set: async <T>(scope: string, key: string, data: T): Promise<T> => {
-        if (!store.has(scope)) store.set(scope, new Map());
-        store.get(scope)!.set(key, data);
-        return data;
-      },
-      delete: async () => {},
+      ...kv,
       list: async <T>(scope: string): Promise<T[]> => {
-        listCalls++;
-        // Park the first snapshot inside its initial list() so a second
-        // snapshot-create observes the in-flight guard.
-        if (listCalls === 1) await firstListGate;
-        return (Array.from(store.get(scope)?.values() ?? []) as T[]) ?? [];
+        if (++listCalls === 1) await firstListGate;
+        return kv.list<T>(scope);
       },
     };
     const localSdk = mockSdk();

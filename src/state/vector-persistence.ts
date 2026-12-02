@@ -20,6 +20,11 @@ const PENDING_LOG_SAVE_THRESHOLD = 500;
 const EARLY_SAVE_MIN_GAP_MS = 5_000;
 const BACKFILL_MARKER_KEY = "vectors:backfill";
 const MEMORY_ID_PREFIX = "mem_";
+const LEGACY_SHARD_SCOPE_PREFIXES = [`${KV.bm25Index}:bm25:`, `${KV.bm25Index}:vectors:`];
+const LEGACY_SHARD_KEY = "data";
+const LEGACY_SHARD_SUFFIX = /^((?:[0-9a-z]+-[0-9a-f]{32})|(?:idx_[0-9a-z]+_[0-9a-f]{12})):\d{5}$/;
+const ORPHAN_SWEEP_KEY = "legacy:sweep";
+const LEGACY_BM25_MANIFEST_KEY = "data:manifest";
 
 function auditIndexPersistEnabled(): boolean {
   const raw = process.env.AGENTMEMORY_AUDIT_INDEX_PERSIST;
@@ -41,6 +46,7 @@ type VectorMeta = {
   bucketCount: number;
   savedAt: string;
   count: number;
+  backfillSince?: string | null;
 };
 
 type PersistedVector = {
@@ -60,8 +66,8 @@ type PendingVectorRow = {
 };
 
 type BackfillMarker = {
-  v: 1;
-  since: string;
+  v: 1 | 2;
+  since: string | null;
 };
 
 export interface PendingReplayResult {
@@ -72,10 +78,19 @@ export interface PendingReplayResult {
   skipped: number;
 }
 
-type IndexPersistenceOptions = {
+export type ManagedIndexCheckpoint =
+  | Readonly<{ kind: "no_local_index_work" | "index_kv_acks_complete" }>
+  | Readonly<{ kind: "hold" | "unknown"; reason:
+      "not_managed" | "invalid_deadline" | "not_quiesced" | "recovery_paused" | "prior_uncertainty" |
+      "checkpoint_failed" | "interference" | "deadline" }>;
+
+
+export type VectorPersistenceOptions = {
+  managedClose?: true;
   saveIntervalMs?: number;
   bucketSize?: number;
   now?: () => number;
+  requireRecoveryPlan?: boolean;
 };
 
 export interface IndexLegStatus {
@@ -100,6 +115,7 @@ export interface IndexPersistenceStatus {
   vector: IndexLegStatus | null;
   vectorCountShortfall: VectorCountShortfall | null;
   pendingLog?: number;
+  pendingLogAcknowledged?: number;
   pendingLogError?: string | null;
 }
 
@@ -110,6 +126,7 @@ export interface VectorLoadResult {
   state: VectorLoadState;
   savedAt: string | null;
   expectedCount?: number;
+  backfillSince?: string | null;
 }
 
 export function vectorBucketScope(bucket: number): string {
@@ -127,6 +144,15 @@ function errorMessage(err: unknown): string {
 function vectorFingerprint(entry: VectorEntry): string {
   return createHash("sha256").update(entry.sessionId).update("\0")
     .update(Buffer.from(entry.embedding.buffer, entry.embedding.byteOffset, entry.embedding.byteLength)).digest("hex");
+}
+
+function earliestBackfillSince(...cutoffs: Array<string | null | undefined>): string | null | undefined {
+  let earliest: string | undefined;
+  for (const cutoff of cutoffs) {
+    if (cutoff === null) return null;
+    if (cutoff !== undefined && (earliest === undefined || Date.parse(cutoff) < Date.parse(earliest))) earliest = cutoff;
+  }
+  return earliest;
 }
 
 function generationTime(generation: string | undefined): string | null {
@@ -149,6 +175,12 @@ function isValidShardDescriptor(
     Number.isInteger(candidate.chars) &&
     (candidate.chars as number) >= 0
   );
+}
+
+function legacyShardGeneration(scope: string): string | null | undefined {
+  const prefix = LEGACY_SHARD_SCOPE_PREFIXES.find((candidate) => scope.startsWith(candidate));
+  if (!prefix) return undefined;
+  return LEGACY_SHARD_SUFFIX.exec(scope.slice(prefix.length))?.[1] ?? null;
 }
 
 function isPersistedVector(row: unknown): row is PersistedVector {
@@ -204,18 +236,36 @@ export class VectorPersistence {
   private vectorCountShortfall: VectorCountShortfall | null = null;
   private seq = 0;
   private pendingLog: Map<string, number> = new Map();
+  private acknowledgedLog = new Map<string, number>();
   private logChains: Map<string, Promise<void>> = new Map();
   private logSuppressed = false;
   private pendingLogUnknown = false;
   private pendingLogError: string | null = null;
-  private earlySaveQueued = false;
+  private readonly managedCloseEnabled: boolean;
+  private earlySaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private managedCloseSealed = false;
+  private managedCloseInterference = false;
+  private managedPriorUncertainty = false;
+  private managedCloseResult: Promise<ManagedIndexCheckpoint> | null = null;
+  private backfillPending = 0;
+  private backfillCompletions = 0;
+  private bootPersistenceWork = 0;
+  private backfillQueue: Promise<void> = Promise.resolve();
+  private recoveryError: string | null = null;
+  private backfillRevision = 0;
+  private recoveryReady: boolean;
+  private backfillSince: string | null | undefined;
+  private checkpointBackfillSince: string | null | undefined;
+  private completingBackfill = false;
   private persistedFingerprints = new Map<string, string>();
 
   constructor(
     private kv: StateKV,
     private vector: VectorIndex | null,
-    options: IndexPersistenceOptions = {},
+    options: VectorPersistenceOptions = {},
   ) {
+    this.managedCloseEnabled = options.managedClose === true;
+    this.recoveryReady = !options.requireRecoveryPlan || !vector;
     this.vector?.setChangeListener((id, entry) => this.logChange(id, entry));
     this.now = options.now ?? Date.now;
     const interval = options.saveIntervalMs;
@@ -232,7 +282,7 @@ export class VectorPersistence {
   }
 
   scheduleSave(): void {
-    if (this.stopped || !this.vector?.pendingChanges) return;
+    if (this.stopped || this.isRecoveryPaused() || !this.vector?.pendingChanges) return;
     const now = this.now();
     this.dirtyEpoch++;
     if (this.running && this.markedDuringRunAt === null) this.markedDuringRunAt = now;
@@ -240,16 +290,30 @@ export class VectorPersistence {
     this.queueSave();
   }
 
-  private detectMutations(): void {
-    if (!this.vector) return;
+  private detectMutations(deadline?: number): boolean {
+    if (!this.vector) return true;
     for (const [id, entry] of this.vector.entries()) {
+      if (deadline !== undefined && performance.now() >= deadline) return false;
       if (!this.vector.hasPendingChange(id) && this.persistedFingerprints.get(id) !== vectorFingerprint(entry)) {
         this.vector.markChanged(id);
       }
     }
+    return deadline === undefined || performance.now() < deadline;
+  }
+
+  private detectCheckpointMutations(deadline: number): boolean {
+    // Fingerprints are scanned synchronously. Mark local dirty entries for the
+    // checkpoint without starting another journal RPC after the writer was sealed.
+    this.logSuppressed = true;
+    try { return this.detectMutations(deadline); }
+    finally { this.logSuppressed = false; }
   }
 
   save(options: { requireSuccess?: boolean; detectMutations?: boolean } = {}): Promise<void> {
+    if (this.managedCloseSealed) {
+      this.managedCloseInterference = true;
+      return Promise.reject(new Error("Managed index checkpoint is sealed"));
+    }
     this.clearTimer();
     if (options.detectMutations !== false && !this.running) this.detectMutations();
     const checked = (run: Promise<void>) => options.requireSuccess
@@ -259,6 +323,7 @@ export class VectorPersistence {
     if (this.running) {
       const queued = this.running.then(() => {
         this.queued = null;
+        if (this.managedCloseSealed) return;
         if (options.detectMutations !== false) this.detectMutations();
         return this.startRun();
       });
@@ -267,6 +332,68 @@ export class VectorPersistence {
     }
     return checked(this.startRun());
   }
+
+  /**
+   * Isolated local index close primitive. The future owner must first prove
+   * other app producers and SDK callbacks are drained; this method cannot.
+   * Completion means only that the expected app-level KV calls acknowledged;
+   * it does not attest State persistence, process exit, or a global app stop. No caller reaches this in stock startup/shutdown.
+   */
+  checkpointForManagedClose(deadline: number): Promise<ManagedIndexCheckpoint> {
+    if (!this.managedCloseEnabled) return Promise.resolve({ kind: "hold", reason: "not_managed" });
+    if (this.managedCloseResult) return this.managedCloseResult;
+    this.managedCloseSealed = true;
+    this.stop();
+    this.managedCloseResult = Promise.resolve().then(() => this.runManagedCloseCheckpoint(deadline));
+    return this.managedCloseResult;
+  }
+
+  private async runManagedCloseCheckpoint(deadline: number): Promise<ManagedIndexCheckpoint> {
+    const remaining = deadline - performance.now();
+    if (!Number.isFinite(remaining) || remaining > 60_000) return { kind: "hold", reason: "invalid_deadline" };
+    if (remaining <= 0) return { kind: "unknown", reason: "deadline" };
+    if (this.running || this.queued || this.logChains.size || this.backfillPending || this.backfillCompletions || this.bootPersistenceWork) {
+      return { kind: "unknown", reason: "not_quiesced" };
+    }
+    if (this.managedCloseInterference) return { kind: "unknown", reason: "interference" };
+    if (this.isRecoveryPaused()) return { kind: "hold", reason: "recovery_paused" };
+    if (this.managedPriorUncertainty || this.pendingLogUnknown || this.pendingLogError) {
+      return { kind: "unknown", reason: "prior_uncertainty" };
+    }
+    // Retained Float32Array views can change without firing the index listener.
+    if (!this.detectCheckpointMutations(deadline)) return { kind: "unknown", reason: "deadline" };
+    if (!this.vector || (!this.vector.pendingChanges && !this.needsRecoveryCheckpoint() && !this.pendingLog.size)) {
+      return { kind: "no_local_index_work" };
+    }
+    if (!this.vector.pendingChanges && !this.needsRecoveryCheckpoint()) {
+      // No store write can prove the pending-only state is covered.
+      return { kind: "unknown", reason: "prior_uncertainty" };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const expired = new Promise<false>(resolve => {
+        timer = setTimeout(() => resolve(false), Math.max(0, Math.ceil(deadline - performance.now())));
+      });
+      if (!(performance.now() < deadline)) return { kind: "unknown", reason: "deadline" };
+      // Check again at every outgoing index KV mutation. Already-issued RPCs
+      // cannot be canceled or undone by the deadline.
+      const finished = await Promise.race([this.runSave(deadline).then(() => true), expired]);
+      if (!finished || !(performance.now() < deadline)) return { kind: "unknown", reason: "deadline" };
+      if (!this.detectCheckpointMutations(deadline)) return { kind: "unknown", reason: "deadline" };
+      if (this.managedCloseInterference || this.vector.pendingChanges) return { kind: "unknown", reason: "interference" };
+      if (this.managedPriorUncertainty || this.leg.lastError || this.pendingLogError ||
+          this.pendingLogUnknown || this.logChains.size || this.backfillPending || this.backfillCompletions || this.bootPersistenceWork || this.vector.pendingChanges ||
+          this.pendingLog.size || this.needsRecoveryCheckpoint()) {
+        return { kind: "unknown", reason: "checkpoint_failed" };
+      }
+      return { kind: "index_kv_acks_complete" };
+    } catch {
+      return { kind: "unknown", reason: "checkpoint_failed" };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
 
   status(): IndexPersistenceStatus {
     return {
@@ -279,30 +406,44 @@ export class VectorPersistence {
       vector: this.vector ? { ...this.leg } : null,
       vectorCountShortfall: this.vectorCountShortfall,
       pendingLog: this.vector ? this.pendingLog.size : 0,
+      pendingLogAcknowledged: this.vector ? this.acknowledgedLog.size : 0,
       pendingLogError: this.pendingLogError,
     };
   }
 
   async replayPendingLog(expectedDimensions = 0): Promise<PendingReplayResult> {
+    if (this.managedCloseSealed) {
+      this.managedCloseInterference = true;
+      throw new Error("Managed index checkpoint is sealed");
+    }
+    this.bootPersistenceWork++;
+    try { return await this.replayPendingLogWork(expectedDimensions); }
+    finally { this.bootPersistenceWork--; }
+  }
+
+  private async replayPendingLogWork(expectedDimensions: number): Promise<PendingReplayResult> {
     const result: PendingReplayResult = { entries: 0, added: 0, removed: 0, cleared: false, skipped: 0 };
     const vector = this.vector;
-    if (!vector) return result;
+    if (!vector || this.recoveryError) return result;
     let rows: unknown[];
     try {
       rows = await this.kv.list<unknown>(KV.vectorPendingLog);
     } catch (err) {
+      if (this.managedCloseEnabled) this.managedPriorUncertainty = true;
       this.pendingLogUnknown = true;
       this.pendingLogError = errorMessage(err);
       logger.warn("index persistence: could not read the pending vector log", { message: this.pendingLogError });
       return result;
     }
     const valid = (Array.isArray(rows) ? rows : []).filter(isPendingVectorRow).sort((a, b) => a.q - b.q);
+    if (this.managedCloseEnabled && (!Array.isArray(rows) || valid.length !== rows.length)) this.managedPriorUncertainty = true;
     this.logSuppressed = true;
     try {
       for (const row of valid) {
         result.entries++;
         const key = row.c === 1 ? PENDING_CLEAR_KEY : row.id!;
         if ((this.pendingLog.get(key) ?? -Infinity) < row.q) this.pendingLog.set(key, row.q);
+        if (this.pendingLog.get(key) === row.q) this.acknowledgedLog.set(key, row.q);
         if (row.q > this.seq) this.seq = row.q;
         if (row.c === 1) {
           vector.clear();
@@ -334,31 +475,153 @@ export class VectorPersistence {
     } finally {
       this.logSuppressed = false;
     }
+    if (result.skipped > 0) {
+      if (this.managedCloseEnabled) this.managedPriorUncertainty = true;
+      try { await this.markBackfillSince(null); } catch (err) { this.pauseRecovery(err); }
+    }
     if (result.added + result.removed > 0 || result.cleared) this.scheduleSave();
     return result;
   }
 
-  async readBackfillMarker(): Promise<string | null> {
-    if (!this.vector) return null;
+  async readBackfillMarker(): Promise<string | null | undefined> {
+    if (!this.vector) return undefined;
+    const marker = await this.kv.get<BackfillMarker>(KV.bm25Index, BACKFILL_MARKER_KEY);
+    if (marker == null) return undefined;
+    if (marker.v === 2 && marker.since === null) return null;
+    if ((marker.v === 1 || marker.v === 2) && typeof marker.since === "string" && Number.isFinite(Date.parse(marker.since))) return marker.since;
+    throw new Error("Invalid persisted vector backfill marker");
+  }
+
+  markBackfillSince(since: string | null): Promise<void> {
+    this.backfillRevision++;
+    return this.queueBackfillChange(async () => {
+      if (!this.vector || (since !== null && !Number.isFinite(Date.parse(since)))) return;
+      const current = await this.readBackfillMarker();
+      const next = earliestBackfillSince(current, this.backfillSince, since)!;
+      if (current !== next) await this.kv.set<BackfillMarker>(KV.bm25Index, BACKFILL_MARKER_KEY, { v: 2, since: next });
+      this.backfillSince = next;
+    });
+  }
+
+  private queueBackfillChange(change: () => Promise<void>): Promise<void> {
+    if (!this.managedCloseEnabled) {
+      const run = this.backfillQueue.then(change);
+      this.backfillQueue = run.catch(() => {});
+      return run;
+    }
+    if (this.managedCloseSealed) {
+      this.managedCloseInterference = true;
+      return Promise.reject(new Error("Managed index checkpoint is sealed"));
+    }
+    this.backfillPending++;
+    const run = this.backfillQueue.then(change).finally(() => { this.backfillPending--; });
+    this.backfillQueue = run.catch(() => { if (this.managedCloseEnabled) this.managedPriorUncertainty = true; });
+    return run;
+  }
+
+  isRecoveryPaused(): boolean {
+    return this.recoveryError !== null || !this.recoveryReady;
+  }
+
+  recoveryPauseReason(): string | null {
+    if (this.recoveryError) return this.recoveryError;
+    return this.recoveryReady ? null : "Vector recovery did not start for this run.";
+  }
+
+  private pauseRecovery(error: unknown): void {
+    this.recoveryReady = false;
+    this.recoveryError = `Vector recovery paused until restart: ${errorMessage(error)}`;
+    this.leg.lastError = this.recoveryError;
+    this.leg.lastErrorAt = new Date(this.now()).toISOString();
+    this.clearTimer();
+    logger.warn(this.recoveryError);
+  }
+
+  async prepareBackfill(loaded: VectorLoadResult | null, forceFull = false): Promise<string | null | undefined> {
+    if (!this.vector || this.recoveryError) return undefined;
+    if (!loaded || loaded.state === "unavailable") {
+      this.pauseRecovery(new Error("Persisted vector checkpoint is unavailable"));
+      return undefined;
+    }
+    const shortfall = loaded.expectedCount !== undefined && (loaded.vector?.size ?? 0) < loaded.expectedCount;
+    const since = forceFull || loaded.state === "none" || shortfall || !Number.isFinite(Date.parse(loaded.savedAt ?? "")) ? null : loaded.savedAt;
     try {
-      const marker = await this.kv.get<BackfillMarker>(KV.bm25Index, BACKFILL_MARKER_KEY);
-      return marker && typeof marker.since === "string" && !Number.isNaN(Date.parse(marker.since)) ? marker.since : null;
+      const fallback = loaded.backfillSince;
+      if (fallback !== undefined && fallback !== null && (typeof fallback !== "string" || !Number.isFinite(Date.parse(fallback)))) {
+        throw new Error("Invalid persisted vector recovery cutoff");
+      }
+      await this.markBackfillSince(earliestBackfillSince(since, fallback)!);
+      const marker = await this.readBackfillMarker();
+      this.recoveryReady = true;
+      this.scheduleSave();
+      return marker;
     } catch (err) {
-      logger.warn("index persistence: vector backfill marker read failed", { message: errorMessage(err) });
-      return null;
+      this.pauseRecovery(err);
+      return undefined;
     }
   }
 
-  async markBackfillSince(since: string): Promise<void> {
-    if (!this.vector || Number.isNaN(Date.parse(since))) return;
-    const current = await this.readBackfillMarker();
-    if (current !== null && Date.parse(current) <= Date.parse(since)) return;
-    await this.kv.set<BackfillMarker>(KV.bm25Index, BACKFILL_MARKER_KEY, { v: 1, since });
+  async beginBackfill(): Promise<boolean> {
+    if (this.isRecoveryPaused()) return false;
+    try {
+      await this.markBackfillSince(null);
+      return true;
+    } catch (err) {
+      this.pauseRecovery(err);
+      return false;
+    }
   }
 
-  async clearBackfillMarker(): Promise<void> {
-    if (!this.vector) return;
-    await this.kv.delete(KV.bm25Index, BACKFILL_MARKER_KEY);
+  private checkpointRecoveryCutoff(): string | null | undefined {
+    return this.completingBackfill ? null : this.backfillSince;
+  }
+
+  private needsRecoveryCheckpoint(): boolean {
+    const cutoff = this.checkpointRecoveryCutoff();
+    return cutoff !== undefined && cutoff !== this.checkpointBackfillSince;
+  }
+
+  async completeBackfill(isCovered: () => boolean = () => true): Promise<boolean> {
+    if (this.managedCloseSealed) { this.managedCloseInterference = true; return false; }
+    this.backfillCompletions++;
+    try { return await this.completeBackfillWork(isCovered); }
+    finally { this.backfillCompletions--; }
+  }
+
+  private async completeBackfillWork(isCovered: () => boolean): Promise<boolean> {
+    if (this.isRecoveryPaused()) return false;
+    const revision = this.backfillRevision;
+    const since = this.backfillSince;
+    this.completingBackfill = since !== undefined;
+    await this.save();
+    if (this.leg.lastError || this.vector?.pendingChanges || !isCovered()) return false;
+    let cleared = false;
+    try {
+      await this.queueBackfillChange(async () => {
+        if (this.recoveryError || this.backfillRevision !== revision || !isCovered()) return;
+        await this.kv.delete(KV.bm25Index, BACKFILL_MARKER_KEY);
+        cleared = true;
+      });
+      if (!cleared) return false;
+      if (this.backfillRevision !== revision || !isCovered()) {
+        if (since !== undefined) await this.markBackfillSince(since);
+        return false;
+      }
+      // The checkpoint retains the cutoff through the delete/crash window. A later
+      // ordinary checkpoint can remove it once this recovery has completed.
+      this.backfillSince = undefined;
+      this.completingBackfill = false;
+      return true;
+    } catch (err) {
+      this.pauseRecovery(err);
+      return false;
+    }
+  }
+
+  clearBackfillMarker(): Promise<void> {
+    return this.queueBackfillChange(async () => {
+      if (this.vector) await this.kv.delete(KV.bm25Index, BACKFILL_MARKER_KEY);
+    });
   }
 
   async flushPendingLog(): Promise<void> {
@@ -372,6 +635,8 @@ export class VectorPersistence {
 
   private logChange(id: string | null, entry: VectorEntry | null): void {
     if (this.logSuppressed) return;
+    if (this.managedCloseSealed) { this.managedCloseInterference = true; return; }
+    if (!this.recoveryReady || this.recoveryError) return;
     const key = id ?? PENDING_CLEAR_KEY;
     const q = this.nextSeq();
     let row: PendingVectorRow;
@@ -389,13 +654,16 @@ export class VectorPersistence {
       row = { q, id, t: 1 };
     }
     this.pendingLog.set(key, q);
+    this.acknowledgedLog.delete(key);
     this.enqueueLog(key, async () => {
       await this.kv.set<PendingVectorRow>(KV.vectorPendingLog, key, row);
+      if (this.pendingLog.get(key) === q) this.acknowledgedLog.set(key, q);
     }).then(
       () => {
         this.pendingLogError = null;
       },
       (err) => {
+        if (this.managedCloseEnabled) this.managedPriorUncertainty = true;
         this.pendingLogError = errorMessage(err);
         this.logFailure(err);
       },
@@ -417,31 +685,33 @@ export class VectorPersistence {
   }
 
   private maybeEarlySave(): void {
-    if (this.stopped || this.running || this.earlySaveQueued) return;
-    if (this.pendingLog.size < PENDING_LOG_SAVE_THRESHOLD) return;
-    if (this.now() - this.lastSaveAt < EARLY_SAVE_MIN_GAP_MS) return;
-    this.earlySaveQueued = true;
-    setTimeout(() => {
-      this.earlySaveQueued = false;
-      this.save().catch((err) => this.logFailure(err));
+    if (this.stopped || this.isRecoveryPaused() || this.running || this.earlySaveTimer !== null) return;
+    if (this.pendingLog.size < PENDING_LOG_SAVE_THRESHOLD || this.now() - this.lastSaveAt < EARLY_SAVE_MIN_GAP_MS) return;
+    this.earlySaveTimer = setTimeout(() => {
+      this.earlySaveTimer = null;
+      if (!this.stopped) this.save().catch((err) => this.logFailure(err));
     }, 0);
   }
 
-  private deletePendingKey(key: string, q: number | undefined): Promise<void> {
+  private deletePendingKey(key: string, q: number | undefined, deadline?: number): Promise<void> {
     return this.enqueueLog(key, async () => {
       if (this.pendingLog.get(key) !== q) return;
+      this.checkManagedWrite(deadline);
       await this.kv.delete(KV.vectorPendingLog, key);
-      if (this.pendingLog.get(key) === q) this.pendingLog.delete(key);
+      if (this.pendingLog.get(key) === q) {
+        this.pendingLog.delete(key);
+        this.acknowledgedLog.delete(key);
+      }
     });
   }
 
-  private async clearCoveredPendingLog(coveredSeq: number): Promise<void> {
+  private async clearCoveredPendingLog(coveredSeq: number, deadline?: number): Promise<void> {
     const clearSeq = this.pendingLog.get(PENDING_CLEAR_KEY);
     if (clearSeq !== undefined ? clearSeq <= coveredSeq : this.pendingLogUnknown) {
-      await this.deletePendingKey(PENDING_CLEAR_KEY, clearSeq);
+      await this.deletePendingKey(PENDING_CLEAR_KEY, clearSeq, deadline);
     }
     const covered = [...this.pendingLog].filter(([key, q]) => key !== PENDING_CLEAR_KEY && q <= coveredSeq);
-    const failures = await inBatches(covered, WRITE_CONCURRENCY, ([key, q]) => this.deletePendingKey(key, q));
+    const failures = await inBatches(covered, WRITE_CONCURRENCY, ([key, q]) => this.deletePendingKey(key, q, deadline));
     if (failures.length > 0) {
       throw new Error(`${failures.length} of ${covered.length} pending vector log deletes failed: ${errorMessage(failures[0])}`);
     }
@@ -451,9 +721,28 @@ export class VectorPersistence {
   stop(): void {
     this.stopped = true;
     this.clearTimer();
+    if (this.earlySaveTimer !== null) clearTimeout(this.earlySaveTimer);
+    this.earlySaveTimer = null;
   }
 
   async load(): Promise<VectorLoadResult> {
+    if (this.managedCloseSealed) {
+      this.managedCloseInterference = true;
+      throw new Error("Managed index checkpoint is sealed");
+    }
+    this.bootPersistenceWork++;
+    try {
+      const loaded = await this.loadWork();
+      if (loaded.state !== "unavailable") await this.sweepOrphanedGenerations();
+      if (this.managedCloseEnabled && loaded.state === "unavailable") this.managedPriorUncertainty = true;
+      return loaded;
+    } catch (error) {
+      if (this.managedCloseEnabled) this.managedPriorUncertainty = true;
+      throw error;
+    } finally { this.bootPersistenceWork--; }
+  }
+
+  private async loadWork(): Promise<VectorLoadResult> {
     if (!this.vector) {
       return { vector: null, state: "none", savedAt: null };
     }
@@ -469,7 +758,8 @@ export class VectorPersistence {
     if (meta && meta.v === 3 && Number.isInteger(meta.bucketCount) && meta.bucketCount >= 0) {
       const loaded = await this.loadBuckets(meta.bucketCount);
       if (!loaded) return { vector: null, state: "unavailable", savedAt: null };
-      this.metaWritten = true;
+      this.metaWritten = loaded.size > 0;
+      this.checkpointBackfillSince = meta.backfillSince;
       const expectedCount = Number.isInteger(meta.count) ? meta.count : undefined;
       this.vectorCountShortfall =
         expectedCount !== undefined && loaded.size < expectedCount
@@ -481,7 +771,7 @@ export class VectorPersistence {
         });
       }
       if (!this.vectorCountShortfall) await this.removeLegacyVectorSnapshotIfPresent();
-      return { vector: loaded, state: "buckets", savedAt: meta.savedAt ?? null, expectedCount };
+      return { vector: loaded, state: "buckets", savedAt: meta.savedAt ?? null, expectedCount, backfillSince: meta.backfillSince };
     }
 
     return this.migrateLegacy();
@@ -523,7 +813,7 @@ export class VectorPersistence {
   }
 
   private queueSave(): void {
-    if (this.stopped || this.timer || !this.vector?.pendingChanges) return;
+    if (this.stopped || this.isRecoveryPaused() || this.timer || !this.vector?.pendingChanges) return;
     const now = this.now();
     const remaining = Math.max(0, this.lastSaveAt + this.saveIntervalMs - now);
     const delay = !this.metaWritten && !this.firstSaveAttempted
@@ -546,18 +836,29 @@ export class VectorPersistence {
     return run;
   }
 
-  private async runSave(): Promise<void> {
+  private checkManagedWrite(deadline?: number): void {
+    if (deadline !== undefined && (!(performance.now() < deadline) || this.managedCloseInterference)) {
+      throw new Error("Managed index checkpoint no longer admitted");
+    }
+  }
+
+  private async runSave(deadline?: number): Promise<void> {
     if (this.logChains.size > 0) await this.flushPendingLog();
     const vector = this.vector;
-    if (!vector?.pendingChanges) return;
+    if (!vector || this.isRecoveryPaused()) return;
+    if (!vector.pendingChanges && !this.needsRecoveryCheckpoint()) return;
+    const hasVectorChanges = vector.pendingChanges > 0;
     const epoch = this.dirtyEpoch;
     this.markedDuringRunAt = null;
-    this.lastSaveAt = this.now();
-    this.firstSaveAttempted = true;
+    if (hasVectorChanges) {
+      this.lastSaveAt = this.now();
+      this.firstSaveAttempted = true;
+    }
     const coveredSeq = this.seq;
     try {
-      await this.writeChanges(vector);
-      await this.clearCoveredPendingLog(coveredSeq).catch((err) => {
+      await this.writeChanges(vector, deadline);
+      await this.clearCoveredPendingLog(coveredSeq, deadline).catch((err) => {
+        if (this.managedCloseEnabled) this.managedPriorUncertainty = true;
         this.pendingLogError = errorMessage(err);
         this.logFailure(err);
       });
@@ -570,22 +871,24 @@ export class VectorPersistence {
         this.leg.dirtySince = new Date(this.markedDuringRunAt).toISOString();
       }
     } catch (err) {
+      if (this.managedCloseEnabled) this.managedPriorUncertainty = true;
       this.leg.lastError = errorMessage(err);
       this.leg.lastErrorAt = new Date(this.now()).toISOString();
       if (this.leg.dirtySince === null) this.leg.dirtySince = this.leg.lastErrorAt;
-      this.lastSaveAt = this.now();
+      if (hasVectorChanges) this.lastSaveAt = this.now();
       this.clearTimer();
       this.logFailure(err);
     }
   }
 
-  private async writeChanges(vector: VectorIndex): Promise<void> {
+  private async writeChanges(vector: VectorIndex, deadline?: number): Promise<void> {
     const changes = vector.takeChanges();
-    if (changes.size === 0) return;
+    if (changes.size === 0 && !this.needsRecoveryCheckpoint()) return;
     const failed = new Map<string, boolean>();
     const failures = await inBatches([...changes], WRITE_CONCURRENCY, async ([id, present]) => {
       const entry = present ? vector.get(id) : undefined;
       try {
+        this.checkManagedWrite(deadline);
         if (entry) {
           const bucket = this.assignBucket(id);
           const fingerprint = vectorFingerprint(entry);
@@ -614,19 +917,24 @@ export class VectorPersistence {
         `${failures.length} of ${changes.size} vector writes failed: ${errorMessage(failures[0])}`,
       );
     }
+    const backfillSince = this.checkpointRecoveryCutoff();
     try {
+      this.checkManagedWrite(deadline);
       await this.kv.set<VectorMeta>(KV.bm25Index, VECTOR_META_KEY, {
         v: 3,
         bucketCount: this.bucketCountInUse(),
         savedAt: new Date(this.now()).toISOString(),
         count: vector.size,
+        ...(backfillSince !== undefined ? { backfillSince } : {}),
       });
+      this.checkpointBackfillSince = backfillSince;
     } catch (err) {
       vector.returnChanges(changes);
       throw err;
     }
-    this.metaWritten = true;
-    await this.removeLegacyVectorSnapshotIfPresent();
+    this.metaWritten = this.bucketOfId.size > 0;
+    if (!this.metaWritten) this.firstSaveAttempted = false;
+    if (deadline === undefined && changes.size > 0 && !this.vectorCountShortfall) await this.removeLegacyVectorSnapshotIfPresent();
   }
 
   private async loadBuckets(bucketCount: number): Promise<VectorIndex | null> {
@@ -737,6 +1045,72 @@ export class VectorPersistence {
     await this.removeLegacyVectorSnapshot(manifest.value ?? null);
   }
 
+
+  private async sweepOrphanedGenerations(): Promise<void> {
+    try {
+      if ((await this.kv.get(KV.bm25Index, ORPHAN_SWEEP_KEY)) != null) return;
+      const candidates = new Map<string, string>();
+      for (const scope of await this.kv.listGroups()) {
+        const generation = legacyShardGeneration(scope);
+        if (generation === undefined) continue;
+        if (generation === null) {
+          logger.warn("index persistence: orphan sweep skipped, unrecognized legacy shard scope", { scope });
+          return;
+        }
+        candidates.set(scope, generation);
+      }
+      const named = await this.namedLegacyGenerations();
+      if (!named) return;
+      const orphans = [...candidates].filter(([, generation]) => !named.has(generation));
+      const failures = await inBatches(orphans, WRITE_CONCURRENCY, async ([scope]) => {
+        if (!(await this.deleteKey(scope, LEGACY_SHARD_KEY, "orphan_generation_sweep"))) throw new Error(scope);
+      });
+      const summary = {
+        generations: new Set(orphans.map(([, generation]) => generation)).size,
+        shards: orphans.length,
+        failed: failures.length,
+      };
+      if (failures.length > 0) {
+        logger.warn("index persistence: orphan sweep left shards behind; the next boot retries", summary);
+        return;
+      }
+      if (candidates.size > orphans.length) {
+        if (orphans.length > 0) logger.info("index persistence: swept orphaned legacy index generations", summary);
+        return;
+      }
+      await this.kv.set(KV.bm25Index, ORPHAN_SWEEP_KEY, { v: 1, at: new Date(this.now()).toISOString(), ...summary });
+      await this.auditIndexPersistence("sweep", [statePath(KV.bm25Index, ORPHAN_SWEEP_KEY)], summary);
+      logger.info("index persistence: swept orphaned legacy index generations", summary);
+    } catch (err) {
+      logger.warn("index persistence: orphan sweep failed; the next boot retries", { message: errorMessage(err) });
+    }
+  }
+
+  private async namedLegacyGenerations(): Promise<Set<string> | null> {
+    const named = new Set<string>();
+    for (const [key, label] of [[LEGACY_BM25_MANIFEST_KEY, "bm25"], [LEGACY_VECTOR_MANIFEST_KEY, "vector"]] as const) {
+      const read = await this.readIndexValue<IndexShardManifest>(KV.bm25Index, key, label, "manifest");
+      if (!read.ok) return null;
+      const manifest = read.value;
+      if (manifest == null) continue;
+      if (manifest.v !== 1 || !Array.isArray(manifest.shards) ||
+          (manifest.obsoleteShards !== undefined && !Array.isArray(manifest.obsoleteShards))) return null;
+      const descriptors = [...manifest.shards, ...(manifest.obsoleteShards ?? [])];
+      const allowedPrefix = key === LEGACY_BM25_MANIFEST_KEY ? KV.bm25Index + ":bm25:" : KV.bm25Index + ":vectors:";
+      for (const shard of descriptors) {
+        if (!isValidShardDescriptor(shard) || shard.key !== LEGACY_SHARD_KEY || !shard.scope.startsWith(allowedPrefix)) return null;
+        const generation = legacyShardGeneration(shard.scope);
+        if (!generation) return null;
+        named.add(generation);
+      }
+      if (typeof manifest.generation === "string" && manifest.generation.length) named.add(manifest.generation);
+      else if (descriptors.length === 0) {
+        logger.warn("index persistence: orphan sweep skipped, a legacy manifest names no generation", { key });
+        return null;
+      }
+    }
+    return named;
+  }
 
   private logFailure(err: unknown): void {
     const now = this.now();

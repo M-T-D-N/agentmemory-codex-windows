@@ -5,13 +5,15 @@ import { withObservationWrite, registerObservationWriter } from "../state/observ
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import type { Memory, RawObservation, Session } from "../types.js";
 import { KV, generateId, jaccardSimilarity } from "../state/schema.js";
-import { StateKV } from "../state/kv.js";
+import { StateKV, collectAll } from "../state/kv.js";
 import { withKeyedLock, withKeyedLocks } from "../state/keyed-mutex.js";
-import { currentMemoryHeads, memoryToObservation } from "../state/memory-utils.js";
+import { currentMemoryHeads, memoryToObservation, observationEmbedText, writeSuccessor } from "../state/memory-utils.js";
+import { deleteFacetsForTargets } from "./facets.js";
 import { deleteAccessLog } from "./access-tracker.js";
 import { safeAudit } from "./audit.js";
 import {
   getSearchIndex,
+  getVectorIndex,
   isMemoryIndexReady,
   vectorIndexAddGuarded,
   vectorIndexRemove,
@@ -20,7 +22,7 @@ import {
 } from "./search.js";
 import { resolveReadAgentId } from "./read-agent-scope.js";
 import { readArchiveVisibility } from "./archive.js";
-import { getAgentId } from "../config.js";
+import { getAgentId, isAgentScopeIsolated } from "../config.js";
 import { logger } from "../logger.js";
 import {
   validateObservationProvenance,
@@ -34,6 +36,8 @@ import {
   detachForgottenGraphProvenance,
   type GraphForgetProvenanceResult,
 } from "./graph.js";
+
+import { TTL_TOO_LARGE, ttlExpiry } from "../mcp/remember-arguments.js";
 
 type ForgetObservation = RawObservation & { imageRef?: string };
 
@@ -59,6 +63,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
       sourceObservationIds?: string[];
       sources?: ObservationSourceInput[];
       agentId?: string;
+      callerAgentId?: string;
       project?: string;
     }) => {
       if (
@@ -76,6 +81,9 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
       }
       if (data.sourceObservationIds !== undefined && !Array.isArray(data.sourceObservationIds)) {
         return { success: false, error: "sourceObservationIds must be an array" };
+      }
+      if (typeof data.ttlDays === "number" && data.ttlDays > 0 && ttlExpiry(data.ttlDays) === null) {
+        return { success: false, error: TTL_TOO_LARGE };
       }
       if (data.sources !== undefined && !Array.isArray(data.sources)) {
         return { success: false, error: "sources must be an array" };
@@ -110,7 +118,11 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
       if (data.agentId !== undefined && (typeof data.agentId !== "string" || data.agentId.length > 512 || data.agentId.trim() === "*")) {
         return { success: false, error: "agentId must be an exact non-empty owner of at most 512 characters" };
       }
-      const callAgentId = data.agentId?.trim() || getAgentId();
+      if (data.callerAgentId !== undefined && (typeof data.callerAgentId !== "string" ||
+        !data.callerAgentId.trim() || data.callerAgentId.length > 512 || data.callerAgentId.trim() === "*")) {
+        return { success: false, error: "callerAgentId must identify one agent" };
+      }
+      const callAgentId = data.agentId?.trim() || (!isAgentScopeIsolated() ? data.callerAgentId?.trim() : undefined) || getAgentId();
 
       const result = await withKeyedLock("mem:remember", async () => {
         let provenance = {
@@ -163,7 +175,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
             }
             candidateMemories = candidateMemories.slice(0, 50);
           } else {
-            candidateMemories = currentMemoryHeads(await kv.list<Memory>(KV.memories)).filter(owns);
+            candidateMemories = currentMemoryHeads(await collectAll<Memory>(kv, KV.memories)).filter(owns);
           }
         } catch (err) {
           // Candidate generation is an optimization; a failure here must
@@ -171,7 +183,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           logger.warn("supersession candidate lookup failed, using full scan", {
             error: err instanceof Error ? err.message : JSON.stringify(err),
           });
-          candidateMemories = currentMemoryHeads(await kv.list<Memory>(KV.memories)).filter(owns);
+          candidateMemories = currentMemoryHeads(await collectAll<Memory>(kv, KV.memories)).filter(owns);
         }
         let supersededId: string | undefined;
         let supersededVersion = 1;
@@ -219,6 +231,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           ],
           strength: 7,
           version: supersededId ? supersededVersion + 1 : 1,
+          ...(supersededMemory ? { recurrence: (supersededMemory.recurrence ?? 1) + 1 } : {}),
           parentId: supersededId,
           supersedes: supersededId ? [supersededId] : [],
           sourceObservationIds: [
@@ -237,13 +250,11 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           ...(project !== undefined && { project }),
         };
 
-        if (data.ttlDays && typeof data.ttlDays === "number" && data.ttlDays > 0) {
-          memory.forgetAfter = new Date(Date.now() + data.ttlDays * 86400000).toISOString();
-        }
+        const forgetAfter = typeof data.ttlDays === "number" && data.ttlDays > 0 ? ttlExpiry(data.ttlDays) : null;
+        if (forgetAfter) memory.forgetAfter = forgetAfter;
 
-        await kv.set(KV.memories, memory.id, memory);
         if (supersededMemory) {
-          await kv.set(KV.memories, supersededMemory.id, { ...supersededMemory, isLatest: false });
+          await writeSuccessor(kv, memory, supersededMemory, now);
           // The superseded version stays in KV (the viewer's version
           // chain reads it there) but leaves both search indexes:
           // recall returning an outdated fact as if current is worse
@@ -252,6 +263,8 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
             getSearchIndex().remove(supersededMemory.id);
           } catch {}
           vectorIndexRemove(supersededMemory.id);
+        } else {
+          await kv.set(KV.memories, memory.id, memory);
         }
 
         // Without this, mem::remember persists the row but the BM25
@@ -260,7 +273,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         // an indexing failure doesn't block the save itself — the
         // restart-time rebuild will pick the memory up either way.
         try {
-          getSearchIndex().add(memoryToObservation(memory));
+          getSearchIndex().add(memoryToObservation(memory), "memory");
         } catch (err) {
           logger.warn("Failed to index saved memory into BM25", {
             memId: memory.id,
@@ -310,12 +323,14 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
       if (result.success && "memory" in result && result.memory) {
         const memory = result.memory;
         await vectorIndexAddGuarded(memory.id, memory.sessionIds?.[0] ?? "memory",
-          memory.title + " " + memory.content, { kind: "memory", logId: memory.id },
-          write => withKeyedLock("mem:remember", async () => {
+          observationEmbedText(memoryToObservation(memory)), { kind: "memory", logId: memory.id },
+          (embedding, isCurrent) => withKeyedLock("mem:remember", async () => {
             const current = await kv.get<Memory>(KV.memories, memory.id);
             if (!current || current.isLatest === false || current.content !== memory.content ||
                 current.title !== memory.title || current.project !== memory.project) return false;
-            write();
+            const vector = getVectorIndex();
+            if (!isCurrent() || !vector || current.agentId !== memory.agentId) return false;
+            vector.add(memory.id, memory.sessionIds?.[0] ?? "memory", embedding);
             return true;
           }));
       }
@@ -456,6 +471,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
                   if (obs.imageRef && obs.imageRef !== obs.imageData) {
                     await cleanup(obs.id, "image", () => decrementImageRef(kv, sdk, obs.imageRef!));
                   }
+                  await cleanup(obs.id, "facets", () => deleteFacetsForTargets(kv, [obs.id], { targetTypes: ["memory", "observation"] }));
                   await cleanup(obs.id, "keyword-index", () => getSearchIndex().remove(obs.id));
                   await cleanup(obs.id, "vector-index", () => vectorIndexRemove(obs.id));
                 }
@@ -463,6 +479,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
                 if (wholeSession) {
                   await kv.delete(KV.sessions, sessionId);
                   await removeSessionFromProjectIndex(kv, session.project, sessionId);
+                  await kv.delete(KV.summaryRepairs, sessionId);
                   deletedSession = true;
                   deleted++;
                   if (summary) {
@@ -513,7 +530,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         const mem = await kv.get<Memory>(KV.memories, memoryId);
         if (mem) {
           assertOwner(mem);
-          const ancestors = new Map((await kv.list<Memory>(KV.memories)).map(row => [row.id, row]));
+          const ancestors = new Map((await collectAll<Memory>(kv, KV.memories)).map(row => [row.id, row]));
           const pending = [...(mem.supersedes ?? []), ...(mem.parentId ? [mem.parentId] : [])];
           const visited = new Set<string>();
           const retired: string[] = [];
@@ -542,6 +559,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         } else if (!sessionId || deleted === 0) {
           alreadyAbsent = true;
         }
+        await cleanup(memoryId!, "facets", () => deleteFacetsForTargets(kv, [memoryId!], { targetTypes: ["memory", "observation"] }));
         memoryArchiveStatesRemoved += await finishMemoryArchive();
       });
 

@@ -3,13 +3,23 @@ import {win32} from 'node:path';
 import {hash} from '../../verification/distribution-qualification.mjs';
 import {createPreStartCopyFailureInstaller,fixedCopyFailure} from '../../verification/windows-fixed-copy-failure.mjs';
 
-export function fixture(korean=false,isolationRoot=null,rollbackOutcome='rollback_failed') {
+export const syntheticCutoverInstaller = String.raw`throw 'Inert qualification fixture; never run as an installer.'
+    . (Join-Path $PSScriptRoot 'payload\scripts\agentmemory-evidence.ps1')
+    $cutoverPhase = 'copy-adapter'
+    foreach ($file in $releaseManifest.immutable_files) {
+        Copy-CutoverAdapterFile -Root $root -Payload $payload -File $file -Before $generatedBackupFiles -Added $addedAdapterFiles
+    }
+    $cutoverPhase = 'write-install-config'
+`;
+
+export function fixture(korean=false,isolationRoot=null,rollbackOutcome='rollback_failed', externalWorkers=false) {
   const files=new Map();let index=0,pid=1000;
   const raw=bytes=>{const path='in-memory-'+index++;const data=Buffer.from(bytes);files.set(path,data);return {path,sha256:hash(data)};};
   const bind=value=>raw(JSON.stringify(value));
   const read=ref=>JSON.parse(files.get(ref.path));
   const revise=(ref,change)=>{const x=read(ref);change(x);return bind(x);};
-  const tool=raw('inert synthetic tool bytes'),installer=raw("# inert synthetic fixture; never execute\n# Join-Path $PSScriptRoot 'payload\\scripts\\agentmemory-evidence.ps1'\n    $cutoverPhase = 'copy-adapter'\n");
+  const tool=raw('inert synthetic tool bytes');
+  const installer=raw(syntheticCutoverInstaller);
   const stop=raw('inert stop script bytes'),start=raw('inert start script bytes');
   const releaseRoot=isolationRoot?win32.join(isolationRoot,'candidate'):korean?'D:\\synthetic-\uD6C4\uBCF4':'D:\\synthetic-candidate',shell='C:\\synthetic-tools\\powershell.exe';
   const launcher=raw('inert candidate compiler output'),launcherSource=raw('class Launcher {}\n'),bootstrap=raw('inert evidence bootstrap');
@@ -19,6 +29,8 @@ export function fixture(korean=false,isolationRoot=null,rollbackOutcome='rollbac
     immutable_files:[{path:'scripts/agentmemory-stop.ps1',sha256:stop.sha256},{path:'scripts/agentmemory-mcp.ps1',sha256:start.sha256},
       {path:'scripts/agentmemory-evidence.ps1',sha256:bootstrap.sha256},{path:'bin/agentmemory-hidden-launcher.exe',sha256:launcher.sha256},{path:'src/AgentMemoryHiddenLauncher.cs',sha256:launcherSource.sha256}]};
   files.set(win32.join(releaseRoot,'payload','src/AgentMemoryHiddenLauncher.cs'),files.get(launcherSource.path));
+  const binaries=['bin/iii-state.exe','bin/iii-http.exe','bin/agentmemory-native-worker.exe'];
+  if(externalWorkers) for(const path of binaries) manifest.immutable_files.push({path,sha256:hash(Buffer.from(path))});
   const manifestBytes=Buffer.from(JSON.stringify(manifest));
   const identity={source_commit:manifest.source_commit,source_input_digest:manifest.source_input_digest,manifest_sha256:hash(manifestBytes)};
   const targets={
@@ -26,6 +38,14 @@ export function fixture(korean=false,isolationRoot=null,rollbackOutcome='rollbac
     b:{root:isolationRoot?win32.join(isolationRoot,'b'):korean?'D:\\synthetic-\uC124\uCE58-b':'D:\\synthetic-install-b',install_nonce:'synthetic-b',project:'synthetic-project-b',rest_origin:'http://127.0.0.1:12141',predecessor_manifest_sha256:'e'.repeat(64)}
   };
   files.set(win32.join(releaseRoot,'payload/scripts/agentmemory-evidence.ps1'),files.get(bootstrap.path));
+  let priorRef;
+  if(externalWorkers){
+    const priorRoot=win32.join(releaseRoot,'..','predecessor');
+    const priorBytes=Buffer.from(JSON.stringify({...manifest,immutable_files:manifest.immutable_files.filter(x=>!binaries.includes(x.path))}));
+    priorRef=raw(priorBytes);
+    files.set(win32.join(priorRoot,'release-manifest.json'),priorBytes);
+    for(const target of Object.values(targets))Object.assign(target,{predecessor_release_root:priorRoot,predecessor_manifest_sha256:hash(priorBytes)});
+  }
   for(const t of Object.values(targets))files.set(win32.join(t.root,'scripts/agentmemory-evidence.ps1'),files.get(bootstrap.path));
   const qualification={...identity,windows_e2e:{installations:targets,powershell:{path:shell,sha256:tool.sha256},failure_fixture:{...fixedCopyFailure},raw_root:'D:\\synthetic-captures'}};
   const result={...identity,schema_version:2,evidence_kind:'synthetic_contract',synthetic:true,production_qualified:false,execution_id:'11111111-1111-4111-8111-111111111111',scenarios:{}};
@@ -33,16 +53,22 @@ export function fixture(korean=false,isolationRoot=null,rollbackOutcome='rollbac
   const installed=(target,candidate=true,prepared=false)=>({
     install_root:target.root,install_nonce:target.install_nonce,release_manifest_sha256:candidate?identity.manifest_sha256:target.predecessor_manifest_sha256,
     release_revision:candidate?manifest.release_revision:'predecessor',package_relative_path:manifest.package_relative_path,installation_status:prepared?'prepared':'activated',
-    source_hashes:Object.fromEntries(manifest.immutable_files.map(x=>[x.path.replaceAll('/','\\'),x.sha256]))
+    source_hashes:Object.fromEntries(manifest.immutable_files.filter(x=>candidate||!binaries.includes(x.path)).map(x=>[x.path.replaceAll('/','\\'),x.sha256]))
   });
-  const runtime=(target,status,runId,second)=>({root:target.root,status,run_id:runId,updated_at_utc:time(second),terminal_reason:status==='inactive'?'authenticated_external_stop':null,
-    ...Object.fromEntries(['daemon','worker','engine'].map(role=>[role,{pid:++pid,creation_date:time(second-1)}]))});
+  const runtime=(target,candidate,status,runId,second)=>{
+    const daemon=++pid;
+    const children=candidate&&externalWorkers?Object.fromEntries(['state','http'].map(name=>[name+'_worker',{
+      pid:++pid,parent_pid:daemon,executable_path:win32.join(target.root,'bin','iii-'+name+'.exe'),creation_date:time(second-1)
+    }])):{};
+    return {root:target.root,status,run_id:runId,updated_at_utc:time(second),terminal_reason:status==='inactive'?'authenticated_external_stop':null,
+    daemon:{pid:daemon,creation_date:time(second-1)},...children,
+    ...Object.fromEntries(['worker','engine'].map(role=>[role,{pid:++pid,creation_date:time(second-1)}]))};};
   let caseIndex=0;
   for(const [name,phases] of Object.entries({fresh_install:['prepare','activate'],restart:['stop','start'],managed_update:['update'],failure_recovery:['inject','recover']})) {
     const id=['fresh_install','restart'].includes(name)?'a':'b',target=targets[id],base=caseIndex++*100;
     const common={execution_id:result.execution_id,installation_id:id,install_root:target.root};
-    const snapshot=(second,candidate,status,runId='running',prepared=false)=>bind({...common,observed_at_utc:time(second),manifest:bind(installed(target,candidate,prepared)),
-      ...(status?{runtime:bind(runtime(target,status,runId,second))}:{})});
+    const snapshot=(second,candidate,status,runId='running',prepared=false)=>bind({...common,observed_at_utc:time(second),manifest:bind(installed(target,candidate,prepared)),...(!candidate&&priorRef?{predecessor_manifest:priorRef}:{}),
+      ...(status?{runtime:bind(runtime(target,candidate,status,runId,second))}:{})});
     const scenario={success:true,installation_id:id,start_utc:time(base),end_utc:time(base+80),steps:[]};
     let failed;
     const failureDetails={original_error:'synthetic original copy error',original_error_id:'System.IO.IOException,Microsoft.PowerShell.Commands.CopyItemCommand',original_error_hresult:-2147024864,phase:'copy-adapter',outcome:rollbackOutcome,restoration_completed:rollbackOutcome==='automatic_rollback',runtime_ready:rollbackOutcome==='automatic_rollback',runtime_stopped:rollbackOutcome!=='automatic_rollback',...(rollbackOutcome==='rollback_failed'?{restore_error:'synthetic restore failure'}:{})};
@@ -67,7 +93,7 @@ export function fixture(korean=false,isolationRoot=null,rollbackOutcome='rollbac
         run.script={path,sha256:hash(bytes)};command[4]=path;
       }
       const step={phase,process:bind(run),after:snapshot(at+2,phase!=='inject',phase==='prepare'||phase==='inject'?null:phase==='stop'?'inactive':'active',phase==='stop'?'old-run':'new-run',phase==='prepare')};
-      if(phase==='inject')step.after=revise(step.after,a=>{a.manifest=revise(a.manifest,m=>{m.cutover_failure=failureDetails;});if(rollbackOutcome==='automatic_rollback')a.runtime=bind(runtime(target,'active','restored-run',at+2));});
+      if(phase==='inject')step.after=revise(step.after,a=>{a.manifest=revise(a.manifest,m=>{m.cutover_failure=failureDetails;});if(rollbackOutcome==='automatic_rollback')a.runtime=bind(runtime(target,false,'active','restored-run',at+2));});
       if(phase==='start')step.before=snapshot(at-1,true,'inactive','old-run');
       if(phase==='update')step.before=snapshot(at-1,false,null);
       scenario.steps.push(step);if(phase==='inject')failed=run;

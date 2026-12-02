@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile,lstat,realpath} from 'node:fs/promises';
 import {win32} from 'node:path';
-import {hash} from './distribution-qualification.mjs';
+import {hash,windowsRuntimeRoles,verifyNativeWorkerIdentity} from './distribution-qualification.mjs';
 import {assertPreparedResumeProof,assertConfigureContinuationOrdinal} from './windows-prepared-resume.mjs';
 
 const parse=b=>JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(b),(k,v,c)=>k==='creation_filetime'&&typeof v==='number'?(assert(c&&/^\d+$/.test(c.source)),c.source):v);
@@ -48,7 +48,10 @@ export async function verifyActiveTimeoutEvidence(spec,{preparedProof,plan,synth
   const expectedCommand=[plan.windows_e2e.powershell.path,'-NoProfile','-NonInteractive','-File',win32.join(plan.release_root,'Install-WindowsCodex.ps1'),'-ReleaseRoot',plan.release_root,'-InstallRoot',t.root,'-WorkspaceRoot',t.workspace_root,'-ProjectRegistry',t.project_registry,'-NodePath',plan.node_path,'-ManagedRequirementsPath',t.requirements_path,'-RestPort',String(new URL(t.rest_origin).port),'-Execute','-ActivatePrepared','-EvidenceUtf8','-EvidenceIdentityPath',spec.activation_identity.path];assert.deepEqual(timeout.command,expectedCommand,'Timed-out command differs');await raw(timeout.stdout);await raw(timeout.stderr);
   const anchor=await json(spec.active_anchor,win32.dirname(spec.active_anchor.path)),projection=anchor.supported_readonly_projection,roles=anchor.live_owned_role_observations;
   assert(projection&&projection.current_owner_sid===t.owner_sid&&projection.manifest?.installation_status==='activated'&&projection.manifest.status==='active'&&projection.manifest.owner_sid===t.owner_sid&&projection.manifest.install_nonce===preparedProof.install_nonce&&projection.manifest.release_manifest_sha256.toLowerCase()===plan.manifest_sha256&&projection.runtime?.status==='active'&&at(projection.observed_at_utc)>=at(controller.end_utc),'Active anchor is foreign or stale');
-  assert(Array.isArray(roles)&&roles.length===3&&new Set(roles.map(x=>x.role)).size===3&&['daemon','worker','engine'].every(role=>roles.some(x=>x.role===role)),'Exact runtime role anchor required');
+  const required=windowsRuntimeRoles(Object.keys(preparedProof.installed.source_hashes));
+  assert(Array.isArray(roles)&&roles.length===required.length&&new Set(roles.map(r=>r.pid)).size===required.length&&required.every(role=>roles.some(r=>r.role===role)),'Exact runtime role anchor required');
+  const daemon=roles.find(r=>r.role==='daemon');
+  for(const record of roles)verifyNativeWorkerIdentity(record.role,record,daemon,t.root);
   for(const r of roles){pid(r.pid);pid(r.parent_pid);assert(r.state==='present'&&r.command_contains_exact_slot===true&&/^[a-f0-9]{64}$/.test(r.command_sha256)&&r.process_creation_filetime===preciseFiletime(r.recorded_creation)&&r.process_creation_filetime===preciseFiletime(r.process_start_utc)&&at(r.observed_at_utc)>=at(controller.end_utc),'Runtime anchor birth/command mismatch');key(r.executable_path);}
   const result=freeze({plan:structuredClone(plan),synthetic,installation_id:id,install_nonce:preparedProof.install_nonce,config_sha256:configured.config_sha256,original_activation_exit:'unknown',closed_at_utc:controller.end_utc,closed_writers:[{pid:controller.pid,creation_filetime:String(controller.creation_filetime),executable:plan.node_path},{pid:timeout.pid,creation_filetime:identity.creation_filetime,executable:identity.executable}],process_anchor:roles.map(r=>({role:r.role,pid:r.pid,parent_pid:r.parent_pid,creation_date:r.recorded_creation,executable_path:r.executable_path,command_sha256:r.command_sha256})),claim_path:spec.claim.path+'.active-after-timeout.json',claim_ref:spec.claim,ordinal_ref:spec.ordinal,timeout_ref:spec.timeout,spec:structuredClone(spec),original_refs:[...preparedProof.original_refs,...refs],admitted_after_utc:roles.reduce((s,r)=>at(r.observed_at_utc)>at(s)?r.observed_at_utc:s,projection.observed_at_utc)});verified.add(result);return result;
 }

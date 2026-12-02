@@ -1,3 +1,4 @@
+import { listenForFetch } from "./helpers/http-port.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import { spawn, execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -14,6 +15,7 @@ const requests: Array<{ path: string; method: string; body: any }> = [];
 let server: Server;
 let url: string;
 let extracted: string;
+let pluginOut = "";
 let mode: "ok" | "unauthorized" | "invalid-json" | "redirect" = "ok";
 let child: ChildProcessWithoutNullStreams;
 let request: (method: string, params?: Record<string, unknown>) => Promise<any>;
@@ -73,17 +75,20 @@ function startBridge() {
 }
 
 beforeAll(async () => {
+  const packageScript = join(root, "scripts/plugins/package-codex.mjs");
+  if (!existsSync(packageScript)) throw new Error("Missing Codex packaging entry point: " + packageScript);
+  pluginOut = mkdtempSync(join(tmpdir(), "agentmemory-codex-package-"));
   execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
     import { build } from "tsdown";
     import configs from "./tsdown.config.ts";
     const config = configs.find((config) => config.entry.includes("src/mcp/plugin-bridge.ts"));
     if (!config) throw new Error("Missing plugin bridge build configuration");
-    await build({ ...config, config: false });
-  `], { cwd: root });
-  execFileSync(process.execPath, ["scripts/plugins/package-codex.mjs"], { cwd: root });
+    await build({ ...config, config: false, outDir: process.env.AGENTMEMORY_BRIDGE_TEST_OUT });
+  `], { cwd: root, env: { ...process.env, AGENTMEMORY_BRIDGE_TEST_OUT: join(pluginOut, "bridge-build") } });
+  execFileSync(process.execPath, [packageScript], { cwd: root, env: { ...process.env, AGENTMEMORY_PLUGIN_OUT_DIR: pluginOut } });
   const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
   extracted = mkdtempSync(join(tmpdir(), "agentmemory plugin with spaces "));
-  const archive = join(root, `dist/plugins/agentmemory-codex-local-${version}.zip`);
+  const archive = join(pluginOut, `agentmemory-codex-local-${version}.zip`);
   if (process.platform === "win32") {
     execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
       "Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory($env:AGENTMEMORY_TEST_ARCHIVE, $env:AGENTMEMORY_TEST_DIRECTORY)"], {
@@ -118,7 +123,7 @@ beforeAll(async () => {
       default: res.writeHead(404).end("{}");
     }
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await listenForFetch(server);
   url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   startBridge();
 }, 20_000);
@@ -132,6 +137,7 @@ afterAll(async () => {
   }
   if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
   if (extracted) rmSync(extracted, { recursive: true, force: true });
+  if (pluginOut) rmSync(pluginOut, { recursive: true, force: true });
 });
 
 describe("packaged local Codex MCP over real stdio and HTTP", () => {
@@ -251,7 +257,7 @@ describe("packaged local Codex MCP over real stdio and HTTP", () => {
 describe("Codex release packaging", () => {
   it("ships the rebuilt bridge without references to an unshipped source map", () => {
     const bundled = readFileSync(join(extracted, "scripts/plugin-bridge.mjs"), "utf8");
-    expect(bundled).toBe(readFileSync(join(root, "plugin/scripts/plugin-bridge.mjs"), "utf8"));
+    expect(bundled).toBe(readFileSync(join(pluginOut, "bridge-build", "plugin-bridge.mjs"), "utf8"));
     expect(bundled).not.toContain("sourceMappingURL");
   });
 
@@ -274,7 +280,7 @@ describe("Codex release packaging", () => {
 
   it("excludes lifecycle hooks from the review ZIP but retains MCP and skills", () => {
     const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
-    const archive = join(root, `dist/plugins/agentmemory-codex-review-${version}.zip`);
+    const archive = join(pluginOut, `agentmemory-codex-review-${version}.zip`);
     const listing = readZip(archive);
     expect(listing).not.toMatch(/^hooks\//m);
     expect(listing).not.toContain("scripts/session-start.mjs");
@@ -284,6 +290,27 @@ describe("Codex release packaging", () => {
     const manifest = JSON.parse(readZip(archive, ".codex-plugin/plugin.json"));
     expect(manifest.hooks).toBeUndefined();
     expect(manifest.mcpServers).toBe("./.mcp.json");
+  });
+
+  it("builds a skills-only ZIP with no MCP server, hooks, or scripts for the directory's skills path", () => {
+    const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
+    const archive = join(pluginOut, `agentmemory-codex-skills-${version}.zip`);
+    const listing = readZip(archive);
+    expect(listing).not.toContain(".mcp.json");
+    expect(listing).not.toMatch(/^(hooks|scripts)\//m);
+    expect(listing).toContain("skills/agentmemory-config/SKILL.md");
+    expect(listing).toContain("README.md");
+    const manifest = JSON.parse(readZip(archive, ".codex-plugin/plugin.json"));
+    expect(manifest.mcpServers).toBeUndefined();
+    expect(manifest.hooks).toBeUndefined();
+    expect(manifest.author.name).toBe(manifest.interface.developerName);
+    expect(manifest.interface.longDescription).toContain("agentmemory connect codex");
+    const agents = readZip(archive, "skills/agentmemory-agents/SKILL.md");
+    expect(agents).toContain("default to `codex`");
+    expect(agents).not.toContain("default to `claude-code`");
+    const shared = readFileSync(join(root, "plugin/skills/agentmemory-agents/SKILL.md"), "utf8");
+    expect(shared).toContain("If unknown, ask which host to configure before changing files.");
+    expect(shared).not.toContain("default to `codex`");
   });
 });
 

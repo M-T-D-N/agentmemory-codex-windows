@@ -14,7 +14,7 @@ import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
 import { recordAudit } from "./audit.js";
 import { readCodexWindow } from "../replay/codex-window.js";
 import { initialCodexParseState } from "../replay/codex-record.js";
-import type { CodexThreadCandidate } from "./codex-source-index.js";
+import { readCodexThreadIndex, type CodexThreadCandidate } from "./codex-source-index.js";
 import { readArchiveVisibility } from "./archive.js";
 import { initializeCodexSourceCapture } from "./codex-source-capture.js";
 
@@ -36,6 +36,7 @@ export function existingCodexDiscoveryStatus(session: Session, candidate: CodexT
   try { if (!matchesCaptureScope(session, candidate)) return "reconcile_required" as const; }
   catch { return "reconcile_required" as const; }
   if (!session.codexNativeCapture) return "inspect" as const;
+  if (session.codexNativeCapture.metadataIntent !== undefined) return "reconcile_required" as const;
   if (session.codexNativeCapture.source?.sessionId !== session.id || session.codexNativeCapture.source?.source !== candidate.source) return "reconcile_required" as const;
   return session.semanticGraphCompletionVersion === 1 &&
     [1, 2].includes(session.codexNativeCapture?.version ?? 0) && session.codexNativeCapture.cursor &&
@@ -116,7 +117,8 @@ export async function discoverCodexSession(kv: StateKV, candidate: CodexThreadCa
   if (existing) {
     const status = existingCodexDiscoveryStatus(existing, candidate, managed.agentId);
     if (status !== "excluded" && existing.agentId === managed.agentId && existing.codexNativeCapture &&
-        ["native_source_missing", "native_source_cursor_invalid"].includes(existing.codexNativeCapture.issue ?? "") &&
+        (["native_source_missing", "native_source_cursor_invalid"].includes(existing.codexNativeCapture.issue ?? "") ||
+          status === "relocate" && existing.codexNativeCapture.cursor?.fileIdentity.startsWith("zstd:")) &&
         existing.codexNativeCapture.cursor) {
       const plain = await lstat(join(managed.sourceRoot, candidate.sourcePath)).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
@@ -129,6 +131,22 @@ export async function discoverCodexSession(kv: StateKV, candidate: CodexThreadCa
         }) : null;
       const continuation = existing.codexNativeCapture.source.continuation;
       const basePath = continuation ? validateCodexContinuation(continuation).sourcePath : undefined;
+      if (status === "relocate" && candidate.archived && candidate.sourcePath.startsWith("archived_sessions/") &&
+          previousCompressed && !basePath && !plain && compressed?.isFile() && !compressed.isSymbolicLink()) {
+        const scope = { sessionId: candidate.sessionId, project: existing.project, sourcePath: candidate.sourcePath, metadataOnly: true as const };
+        const readArchivedIndex: typeof readCodexThreadIndex = async (...args) => {
+          const page = await readCodexThreadIndex(...args);
+          if (page.entries.length !== 1 || page.entries[0]?.status !== "candidate" || page.entries[0].archived !== true) {
+            throw Error("Indexed compressed relocation is no longer archived");
+          }
+          return page;
+        };
+        const preview = await initializeCodexSourceCapture(kv, { ...scope, dryRun: true }, managed, undefined, readArchivedIndex);
+        if (!("expectedVersion" in preview)) throw Error("Archived compressed relocation did not produce a correspondence preview");
+        await initializeCodexSourceCapture(kv, { ...scope, dryRun: false, expectedVersion: preview.expectedVersion,
+          reason: "Archived compressed source relocation after strict full correspondence verification" }, managed, undefined, readArchivedIndex);
+        return { status: "relocated" as const, project: existing.project };
+      }
       let compressedBase = false;
       if (basePath && existing.codexNativeCapture.cursorDiagnostic?.reason === "file_identity") {
         const stat = (path: string) => lstat(join(managed.sourceRoot, path)).catch((error: NodeJS.ErrnoException) => {

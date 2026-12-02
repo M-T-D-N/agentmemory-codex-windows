@@ -8,9 +8,11 @@ import { registerWorker, TriggerAction } from "iii-sdk";
 import {
   hydrateProcessEnvFromFile,
   loadConfig,
+  isLocalQwenProfile,
   getEnvVar,
   loadEmbeddingConfig,
   loadFallbackConfig,
+  embeddingOptInHint,
   loadClaudeBridgeConfig,
   loadTeamConfig,
   loadSnapshotConfig,
@@ -21,11 +23,14 @@ import {
   isContextInjectionEnabled,
   isDropStaleIndexEnabled,
   getVectorBackfillMax,
+  isVectorBackfillAllEnabled,
   getAuditRetentionMonths,
   getStateBackend,
   isSessionSweepEnabled,
   isGraphCompactOnBootEnabled,
   getSessionSweepStaleHours,
+  getFinalizeIdleMs,
+  getAutoForgetIntervalMs,
 } from "./config.js";
 import {
   createProvider,
@@ -34,14 +39,16 @@ import {
   createImageEmbeddingProvider,
 } from "./providers/index.js";
 import { StateKV } from "./state/kv.js";
+import { assertStateReady, waitForStateReady } from "./state/state-readiness.js";
 import { VectorIndex } from "./state/vector-index.js";
 import { HybridSearch } from "./state/hybrid-search.js";
 import { IndexPersistence } from "./state/index-persistence.js";
-import { NativeSourceLifecycle, createWorkerShutdown, SHUTDOWN_FLUSH_TIMEOUT_MS, settleWithin } from "./shutdown.js";
+import { NativeSourceLifecycle, runStartupCleanup, SHUTDOWN_FLUSH_TIMEOUT_MS, settleWithin } from "./shutdown.js";
 import { registerPrivacyFunction, withWriteScrubbing } from "./functions/privacy.js";
+import { withRegistrationDefaults } from "./runtime/registration.js";
+
 import { registerObserveFunction } from "./functions/observe.js";
 import { registerCaptureFunctions } from "./functions/capture.js";
-import { seedViewerStreamTracker } from "./state/viewer-stream.js";
 import { registerImageQuotaCleanup } from "./functions/image-quota-cleanup.js";
 import { registerVisionSearchFunctions } from "./functions/vision-search.js";
 import { registerSlotsFunctions, isSlotsEnabled, isReflectEnabled } from "./functions/slots.js";
@@ -49,10 +56,11 @@ import { registerDiskSizeManager } from "./functions/disk-size-manager.js";
 import { registerCompressFunction } from "./functions/compress.js";
 import {
   registerSearchFunction,
-  backfillVectors,
   backfillVectorBacklog,
   isBm25RebuildIncomplete,
+  isMemoryIndexReady,
   rebuildKeywordIndex,
+  stopKeywordRebuildRetry,
   markKeywordRebuildPending,
   getSearchIndex,
   setVectorIndex,
@@ -61,6 +69,7 @@ import {
   setHybridRanker,
   setPendingVectorBackfillCount,
   setVectorBackfillState,
+  vectorBacklogPauseReason,
 } from "./functions/search.js";
 import { registerContextFunction } from "./functions/context.js";
 import { registerSessionIndexMaintenanceFunction } from "./functions/session-index-maintenance.js";
@@ -77,12 +86,15 @@ import { registerTimelineFunction } from "./functions/timeline.js";
 import { registerSmartSearchFunction } from "./functions/smart-search.js";
 import { registerRecentSearchesSweepFunction } from "./functions/recent-searches-sweep.js";
 import { registerSessionSweepFunction } from "./functions/session-sweep.js";
+import { FINALIZE_TICK_MS, registerSessionFinalizeFunction } from "./functions/session-finalize.js";
 import { registerProfileFunction } from "./functions/profile.js";
 import { registerAutoForgetFunction } from "./functions/auto-forget.js";
 import { registerExportImportFunction } from "./functions/export-import.js";
 import { registerEnrichFunction } from "./functions/enrich.js";
 import { registerClaudeBridgeFunction } from "./functions/claude-bridge.js";
 import { registerGraphFunction } from "./functions/graph.js";
+import { bindExplicitLocalQwenGraph } from "./functions/local-qwen-graph-registration.js";
+import { registerGraphIndexMigrationFunctions } from "./state/graph-index-migration.js";
 import { GRAPH_COMPACT_BOOT_DELAY_MS, runGraphCompactOnBoot, setGraphCompactBootDisabled } from "./functions/graph-compact-boot.js";
 import { registerGraphImportFunction } from "./functions/graph-import.js";
 import { createLocalQwenLifecycle } from "./providers/local-qwen-lifecycle.js";
@@ -102,6 +114,7 @@ import { registerSignalsFunction } from "./functions/signals.js";
 import { registerCheckpointsFunction } from "./functions/checkpoints.js";
 import { registerFlowCompressFunction } from "./functions/flow-compress.js";
 import { registerMeshFunction } from "./functions/mesh.js";
+import { singleFlight } from "./functions/status.js";
 import { registerBranchAwareFunction } from "./functions/branch-aware.js";
 import { registerSentinelsFunction } from "./functions/sentinels.js";
 import { registerSketchesFunction } from "./functions/sketches.js";
@@ -125,6 +138,7 @@ import { registerReplayFunctions } from "./functions/replay.js";
 import { registerApiTriggers } from "./triggers/api.js";
 import { registerEventTriggers } from "./triggers/events.js";
 import { registerViewerStreamTriggers } from "./triggers/viewer-streams.js";
+import { registerViewerSse } from "./triggers/viewer-sse.js";
 import { registerMcpEndpoints } from "./mcp/server.js";
 import { getAllTools } from "./mcp/tools-registry.js";
 import { getBoundViewerPort, startViewerServer } from "./viewer/server.js";
@@ -132,7 +146,6 @@ import { setHttpOriginPorts } from "./http.js";
 import { MetricsStore } from "./eval/metrics-store.js";
 import { DedupMap } from "./functions/dedup.js";
 import { registerHealthMonitor } from "./health/monitor.js";
-import { createStreamRelayProbe } from "./health/stream-relay-probe.js";
 import { initMetrics, OTEL_CONFIG } from "./telemetry/setup.js";
 import { VERSION } from "./version.js";
 import type { ProviderRuntimeInfo } from "./types.js";
@@ -183,6 +196,10 @@ function resolveWorkerSecret(): string {
   }
 }
 
+// Revisions whose release failed while superseding an incremental backfill.
+// Shutdown retries; failures stay owned here instead of being dropped.
+const unreleasedSupersededRevisions: Array<{ id: string; revision: { release(): void } }> = [];
+
 async function main() {
   // Fold ~/.agentmemory/.env into process.env before anything reads config
   // or raw process.env. Only-if-unset, so real process.env still wins.
@@ -199,43 +216,28 @@ async function main() {
   const embeddingConfig = loadEmbeddingConfig();
   const fallbackConfig = loadFallbackConfig();
 
-  const localQwenGraphOnly = config.provider.provider === "local-qwen";
-  if (localQwenGraphOnly) {
-    const capabilities = new Set(
-      (getEnvVar("AGENTMEMORY_PROVIDER_CAPABILITIES") || "graph")
-        .split(",")
-        .map((value) => value.trim().toLowerCase())
-        .filter(Boolean),
-    );
-    if (capabilities.size !== 1 || !capabilities.has("graph")) {
-      throw new Error(
-        "local-qwen supports exactly AGENTMEMORY_PROVIDER_CAPABILITIES=graph",
-      );
-    }
-  }
+  const localQwenGraphOnly = isLocalQwenProfile();
+  const capabilities = (getEnvVar("AGENTMEMORY_PROVIDER_CAPABILITIES") ?? "")
+    .split(",").map(value => value.trim().toLowerCase());
   const generalProviderConfig = localQwenGraphOnly
     ? { provider: "noop" as const, model: "noop", maxTokens: 0 }
     : config.provider;
   const provider =
-    !localQwenGraphOnly && fallbackConfig.providers.length > 0
+    !localQwenGraphOnly && generalProviderConfig.provider !== "noop" && fallbackConfig.providers.length > 0
       ? createFallbackProvider(generalProviderConfig, fallbackConfig)
       : createProvider(generalProviderConfig);
   const graphShutdown = new AbortController();
   const nativeSourceLifecycle = new NativeSourceLifecycle();
   const graphProvider = localQwenGraphOnly
-    ? createProvider(config.provider, graphShutdown.signal)
+    ? createProvider({
+        provider: "local-qwen",
+        model: getEnvVar("AGENTMEMORY_LOCAL_QWEN_MODEL") || "auto",
+        maxTokens: 2048,
+      }, graphShutdown.signal)
     : provider;
-
-  let graphProviderRuntime: ProviderRuntimeInfo | null = null;
-  if (localQwenGraphOnly && graphProvider.probe) {
-    try {
-      graphProviderRuntime = await graphProvider.probe();
-    } catch (error) {
-      bootLog(
-        `Local Qwen capability probe deferred: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
+  const graphPolicy = localQwenGraphOnly
+    ? bindExplicitLocalQwenGraph({ provider: "local-qwen", capabilities }, graphProvider)
+    : undefined;
 
   const embeddingProvider = createEmbeddingProvider();
   const imageEmbeddingProvider = createImageEmbeddingProvider();
@@ -245,11 +247,6 @@ async function main() {
   bootLog(`Provider: ${config.provider.provider} (${config.provider.model})`);
   if (localQwenGraphOnly) {
     bootLog("Provider capabilities: graph=local-qwen; all other LLM features=noop");
-    if (graphProviderRuntime) {
-      bootLog(
-        `Local Qwen runtime: model=${graphProviderRuntime.model}, context=${graphProviderRuntime.contextTokens}, input-cap=${graphProviderRuntime.maxInputTokens}`,
-      );
-    }
   }
   if (embeddingProvider) {
     bootLog(
@@ -257,6 +254,8 @@ async function main() {
     );
   } else {
     bootLog(`Embedding provider: none (BM25-only mode)`);
+    const embeddingHint = embeddingOptInHint();
+    if (embeddingHint) bootLog(embeddingHint);
   }
   if (imageEmbeddingProvider) {
     bootLog(
@@ -264,11 +263,10 @@ async function main() {
     );
   }
   bootLog(
-    `REST API: http://localhost:${config.restPort}/agentmemory/*`,
+    `REST API: 153 endpoints declared at http://localhost:${config.restPort}/agentmemory/*`,
   );
-  bootLog(`Streams: ws://localhost:${config.streamsPort}`);
 
-  const rawSdk = withWriteScrubbing(registerWorker(config.engineUrl, {
+  const rawSdk = withWriteScrubbing(withRegistrationDefaults(registerWorker(config.engineUrl, {
     workerName: "agentmemory",
     // The adapter's 32K output ceiling is an emergency runaway fuse, not a
     // normal generation target. Keep the invocation layer above Qwen's 20m
@@ -291,7 +289,7 @@ async function main() {
       language: "node",
       framework: "iii-sdk",
     },
-  }));
+  })));
 
   const runtimeDiagnostics = attachRuntimeDiagnostics(rawSdk, {
     file: process.env.AGENTMEMORY_DIAGNOSTICS_FILE,
@@ -300,8 +298,18 @@ async function main() {
   });
   const sdk = workerLifecycle.wrap(rawSdk);
   bindWorkerMutationLifecycle(sdk, workerLifecycle);
-  writeWorkerPidfile();
+  if (!process.env["III_COMPOSE_FILE"]) writeWorkerPidfile();
 
+  const stateReadiness = await waitForStateReady(sdk, {
+    onWaiting: (error) =>
+      bootWarn(`Waiting for the state worker to register state::get and state::list (${error})`),
+  });
+  assertStateReady(stateReadiness);
+  if (stateReadiness.attempts > 1) {
+    bootLog(
+      `State worker ready after ${stateReadiness.waitedMs}ms (${stateReadiness.attempts} attempts)`,
+    );
+  }
   const kv = new StateKV(sdk, { backend: getStateBackend(), requireDurability: stateDurability === "file-flush-v1" });
   bindWorkerMutationLifecycle(kv, workerLifecycle);
   await kv.flush();
@@ -323,9 +331,108 @@ async function main() {
   initMetrics(meterAccessor as Parameters<typeof initMetrics>[0]);
 
   registerPrivacyFunction(sdk);
-  registerObserveFunction(sdk, kv, dedupMap, config.maxObservationsPerSession,
-    () => semanticGraphBacklogScheduler?.wake());
-  const capture = registerCaptureFunctions(sdk, kv, { lifecycle: workerLifecycle, restPort: config.restPort });
+  const captureLocal = registerObserveFunction(
+    sdk, kv, dedupMap, config.maxObservationsPerSession,
+    () => semanticGraphBacklogScheduler?.wake(),
+  );
+  const capture = registerCaptureFunctions(sdk, kv, {
+    lifecycle: workerLifecycle,
+    restPort: config.restPort,
+    captureLocal,
+  });
+  const bm25Index = getSearchIndex();
+  const indexPersistence = new IndexPersistence(kv, bm25Index, vectorIndex, { requireRecoveryPlan: true });
+  setIndexPersistence(indexPersistence);
+
+  const loaded = await indexPersistence.load().catch((err) => {
+    console.warn(`[agentmemory] Failed to load persisted vector index:`, err);
+    return null;
+  });
+  if (loaded?.bm25) bm25Index.restoreFrom(loaded.bm25);
+  let vectorBackfillSince = await indexPersistence.prepareBackfill(loaded, isVectorBackfillAllEnabled());
+  if (loaded?.vector && vectorIndex && loaded.vector.size > 0) {
+    // Persisted vectors carry whatever dimension the provider had when
+    // they were written. If the active provider declares a different
+    // dimension — or if the on-disk index contains a mix of dimensions
+    // (legacy indexes written before the live-API guard in this PR) —
+    // restoring would silently corrupt search: cosineSimilarity returns
+    // 0 on cross-dim pairs, so affected observations stop matching
+    // anything and recall degrades without an error. Walk every stored
+    // vector instead of trusting the first; refuse to load if anything
+    // is off.
+    const activeDim = embeddingProvider?.dimensions ?? 0;
+    const { mismatches, seenDimensions } =
+      activeDim > 0
+        ? loaded.vector.validateDimensions(activeDim)
+        : { mismatches: [], seenDimensions: new Set<number>() };
+
+    if (mismatches.length > 0) {
+      const sample = mismatches
+        .slice(0, 5)
+        .map((m) => `${m.obsId} (dim=${m.dim})`)
+        .join(", ");
+      const distinct = Array.from(seenDimensions).sort((a, b) => a - b).join(", ");
+      const dropStale = isDropStaleIndexEnabled();
+      if (dropStale) {
+        vectorBackfillSince = await indexPersistence.prepareBackfill(loaded, true);
+        for (const [obsId] of loaded.vector.entries()) vectorIndex.markRemoved(obsId);
+        if (kv.usesManagedState) await indexPersistence.save({ requireSuccess: true });
+        console.warn(
+          `[agentmemory] Persisted vector index has ${mismatches.length} of ` +
+            `${loaded.vector.size} vectors with the wrong dimension. Active ` +
+            `provider (${embeddingProvider?.name}) declares ${activeDim}; ` +
+            `dimensions seen on disk: ${distinct}. ` +
+            `AGENTMEMORY_DROP_STALE_INDEX=true is set — discarding the persisted ` +
+            `vectors. Live observations will rebuild the index over time.`,
+        );
+      } else {
+        throw new Error(
+          `[agentmemory] Refusing to start: persisted vector index has ` +
+            `${mismatches.length} of ${loaded.vector.size} vectors with the ` +
+            `wrong dimension. Active provider (${embeddingProvider?.name}) ` +
+            `declares ${activeDim}; dimensions seen on disk: ${distinct}. ` +
+            `First mismatched obsIds: ${sample}. Loading would silently corrupt ` +
+            `search (cross-dimension cosine returns 0). Choose one:\n` +
+            `  - Re-embed the existing index against the new provider, then start.\n` +
+            `  - Set AGENTMEMORY_DROP_STALE_INDEX=true to discard the persisted ` +
+            `vectors and rebuild from live observations.\n` +
+            `  - Switch the embedding provider back to the one that wrote the index.`,
+        );
+      }
+    } else {
+      vectorIndex.restoreFrom(loaded.vector, { persisted: true });
+      bootLog(
+        `Loaded persisted vector index (${vectorIndex.size} vectors)`,
+      );
+    }
+  }
+
+  if (vectorIndex && loaded && loaded.state !== "unavailable") {
+    const replay = await indexPersistence.replayPendingLog(embeddingProvider?.dimensions ?? 0);
+    if (replay.skipped > 0) vectorBackfillSince = null;
+    if (indexPersistence.isRecoveryPaused()) vectorBackfillSince = undefined;
+    if (replay.entries > 0) {
+      bootLog(
+        `Recovered ${replay.added} vectors and ${replay.removed} removals written after the last index save, without calling the embedding provider` +
+          (replay.skipped > 0 ? ` (${replay.skipped} entries skipped)` : ""),
+      );
+    }
+  }
+
+  let graphProviderRuntime: ProviderRuntimeInfo | null = null;
+  if (localQwenGraphOnly && graphProvider.probe) {
+    try {
+      graphProviderRuntime = await graphProvider.probe();
+      bootLog(
+        `Local Qwen runtime: model=${graphProviderRuntime.model}, context=${graphProviderRuntime.contextTokens}, input-cap=${graphProviderRuntime.maxInputTokens}`,
+      );
+    } catch (error) {
+      bootLog(
+        `Local Qwen capability probe deferred: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
   registerImageQuotaCleanup(sdk, kv);
   registerVisionSearchFunctions(sdk, kv, imageEmbeddingProvider);
   if (isSlotsEnabled()) {
@@ -333,7 +440,7 @@ async function main() {
   }
   registerDiskSizeManager(sdk, kv);
   registerCompressFunction(sdk, kv, provider, metricsStore);
-  registerSearchFunction(sdk, kv);
+  registerSearchFunction(sdk, kv, graphShutdown.signal);
   const readContext = registerContextFunction(sdk, kv, config.tokenBudget);
   registerSessionIndexMaintenanceFunction(sdk, kv);
   workerLifecycle.spawn(() => rebuildSessionIndexIfStale(kv).catch(error => bootWarn(`Session index rebuild failed: ${error instanceof Error ? error.message : String(error)}`)));
@@ -345,13 +452,17 @@ async function main() {
   registerRememberFunction(sdk, kv);
   registerEvictFunction(sdk, kv);
   registerSessionSweepFunction(sdk, kv);
+  registerSessionFinalizeFunction(sdk, kv);
 
   registerRelationsFunction(sdk, kv);
   registerTimelineFunction(sdk, kv);
   registerProfileFunction(sdk, kv);
   registerAutoForgetFunction(sdk, kv);
-  registerExportImportFunction(sdk, kv,
-    () => semanticGraphBacklogScheduler?.wake());
+  registerExportImportFunction(sdk, kv, {
+    transfer: process.platform === "win32" ? "windows-lifecycle" : "portable",
+    blockReplace: process.platform === "win32",
+    onObservationsImported: () => semanticGraphBacklogScheduler?.wake(),
+  });
   registerEnrichFunction(sdk, kv);
 
   const claudeBridgeConfig = loadClaudeBridgeConfig();
@@ -362,7 +473,8 @@ async function main() {
     );
   }
 
-  registerGraphFunction(sdk, kv, graphProvider);
+  registerGraphFunction(sdk, kv, graphProvider, graphPolicy);
+  const graphIndexMigration = registerGraphIndexMigrationFunctions(sdk, kv);
   registerSemanticGraphBacklogFunction(sdk, kv, graphProvider);
   const semanticGraphBacklogScheduler = localQwenGraphOnly
     ? startSemanticGraphBacklogScheduler(sdk, graphProvider, graphProviderRuntime, {
@@ -416,7 +528,7 @@ async function main() {
   registerRoutinesFunction(sdk, kv);
   registerSignalsFunction(sdk, kv);
   registerCheckpointsFunction(sdk, kv);
-  registerMeshFunction(sdk, kv, explicitSecret() || undefined);
+  registerMeshFunction(sdk, kv, explicitSecret() || undefined, process.platform === "win32" ? "windows" : "portable");
   registerBranchAwareFunction(sdk, kv);
   registerFlowCompressFunction(sdk, kv, provider);
   registerSentinelsFunction(sdk, kv);
@@ -431,7 +543,7 @@ async function main() {
   registerReflectFunctions(sdk, kv, provider);
   registerWorkingMemoryFunctions(sdk, kv, config.tokenBudget);
   registerSkillExtractFunctions(sdk, kv, provider);
-  registerCascadeFunction(sdk, kv);
+  registerCascadeFunction(sdk, kv, process.platform === "win32");
 
   registerSlidingWindowFunction(sdk, kv, provider);
   registerQueryExpansionFunction(sdk, provider);
@@ -475,7 +587,6 @@ async function main() {
     );
   }
 
-  const bm25Index = getSearchIndex();
   const graphWeight = parseFloat(getEnvVar("AGENTMEMORY_GRAPH_WEIGHT") || "0.3");
   const hybridSearch = new HybridSearch(
     bm25Index,
@@ -487,176 +598,123 @@ async function main() {
     graphWeight,
   );
 
-  const hybridRanker = (query: string, limit: number, selection?: import("./functions/search-candidates.js").SearchCandidateSelection, policy?: import("./state/hybrid-search.js").AutomaticRetrievalPolicy) =>
-    hybridSearch.search(query, limit, selection, policy);
+  const hybridRanker = hybridSearch.search.bind(hybridSearch);
   registerSmartSearchFunction(sdk, kv, hybridRanker, id => bm25Index.getSessionId(id));
   setHybridRanker(hybridRanker);
   registerRecentSearchesSweepFunction(sdk, kv);
 
   const nativeSourceScheduler = process.env.AGENTMEMORY_CODEX_SOURCE_ROOT
     ? startCodexSourceScheduler(sdk, { deferStart: true }) : null;
-  let shutdownController: ReturnType<typeof createWorkerShutdown> | undefined;
+  let shutdownController: ReturnType<typeof createWorkerRuntimeShutdown> | undefined;
   registerApiTriggers(sdk, kv, readContext, secret, metricsStore, provider, () => semanticGraphBacklogScheduler?.wake(),
     process.env.AGENTMEMORY_CODEX_SOURCE_ROOT ? page => nativeSourceScheduler?.status(page) ?? { status: "starting" } : undefined, nativeSourceLifecycle, () => shutdownController?.status(), input => nativeSourceScheduler?.requestPromptCapture(input) ?? false);
   registerEventTriggers(sdk, kv, readContext);
   markKeywordRebuildPending();
   registerViewerStreamTriggers(sdk, kv, { secret, metricsStore,
     provider: "circuitState" in provider ? provider : undefined });
+  registerViewerSse(sdk);
   registerMcpEndpoints(sdk, kv, secret, process.env.AGENTMEMORY_CODEX_SOURCE_ROOT ? page => nativeSourceScheduler?.status(page) : undefined);
 
-  const healthMonitor = registerHealthMonitor(sdk, kv, { lifecycle: workerLifecycle,
+  const healthMonitor = registerHealthMonitor(sdk, kv, {
+    lifecycle: workerLifecycle,
     maintainGraphQueryIndex: true,
-    streamRelayProbe: kv.backend === "redis" ? createStreamRelayProbe(sdk, { url: `ws://localhost:${config.streamsPort}` }) : undefined,
   });
-
-  const indexPersistence = new IndexPersistence(kv, bm25Index, vectorIndex);
-  setIndexPersistence(indexPersistence);
-
-  const loaded = await indexPersistence.load().catch((err) => {
-    console.warn(`[agentmemory] Failed to load persisted vector index:`, err);
-    return null;
-  });
-  if (loaded?.bm25) bm25Index.restoreFrom(loaded.bm25);
-  if (loaded?.vector && vectorIndex && loaded.vector.size > 0) {
-    // Persisted vectors carry whatever dimension the provider had when
-    // they were written. If the active provider declares a different
-    // dimension — or if the on-disk index contains a mix of dimensions
-    // (legacy indexes written before the live-API guard in this PR) —
-    // restoring would silently corrupt search: cosineSimilarity returns
-    // 0 on cross-dim pairs, so affected observations stop matching
-    // anything and recall degrades without an error. Walk every stored
-    // vector instead of trusting the first; refuse to load if anything
-    // is off.
-    const activeDim = embeddingProvider?.dimensions ?? 0;
-    const { mismatches, seenDimensions } =
-      activeDim > 0
-        ? loaded.vector.validateDimensions(activeDim)
-        : { mismatches: [], seenDimensions: new Set<number>() };
-
-    if (mismatches.length > 0) {
-      const sample = mismatches
-        .slice(0, 5)
-        .map((m) => `${m.obsId} (dim=${m.dim})`)
-        .join(", ");
-      const distinct = Array.from(seenDimensions).sort((a, b) => a - b).join(", ");
-      const dropStale = isDropStaleIndexEnabled();
-      if (dropStale) {
-        for (const [id] of loaded.vector.entries()) vectorIndex.markRemoved(id);
-        await indexPersistence.save({ requireSuccess: true });
-        for (const [obsId] of loaded.vector.entries()) vectorIndex.markRemoved(obsId);
-        console.warn(
-          `[agentmemory] Persisted vector index has ${mismatches.length} of ` +
-            `${loaded.vector.size} vectors with the wrong dimension. Active ` +
-            `provider (${embeddingProvider?.name}) declares ${activeDim}; ` +
-            `dimensions seen on disk: ${distinct}. ` +
-            `AGENTMEMORY_DROP_STALE_INDEX=true is set — discarding the persisted ` +
-            `vectors. Live observations will rebuild the index over time.`,
-        );
-      } else {
-        throw new Error(
-          `[agentmemory] Refusing to start: persisted vector index has ` +
-            `${mismatches.length} of ${loaded.vector.size} vectors with the ` +
-            `wrong dimension. Active provider (${embeddingProvider?.name}) ` +
-            `declares ${activeDim}; dimensions seen on disk: ${distinct}. ` +
-            `First mismatched obsIds: ${sample}. Loading would silently corrupt ` +
-            `search (cross-dimension cosine returns 0). Choose one:\n` +
-            `  - Re-embed the existing index against the new provider, then start.\n` +
-            `  - Set AGENTMEMORY_DROP_STALE_INDEX=true to discard the persisted ` +
-            `vectors and rebuild from live observations.\n` +
-            `  - Switch the embedding provider back to the one that wrote the index.`,
-        );
-      }
-    } else {
-      vectorIndex.restoreFrom(loaded.vector, { persisted: true });
-      bootLog(
-        `Loaded persisted vector index (${vectorIndex.size} vectors)`,
-      );
-    }
-  }
-
-  if (vectorIndex && loaded && loaded.state !== "unavailable") {
-    const replay = await indexPersistence.replayPendingLog(embeddingProvider?.dimensions ?? 0);
-    if (replay.entries > 0) {
-      bootLog(
-        `Recovered ${replay.added} vectors and ${replay.removed} removals written after the last index save, without calling the embedding provider` +
-          (replay.skipped > 0 ? ` (${replay.skipped} entries skipped)` : ""),
-      );
-    }
-  }
 
   const auditMigration = workerLifecycle.run(() => startAuditMigration(kv)).catch(() => {});
 
-  const vectorCountShortfall =
-    Boolean(loaded?.vector) &&
-    loaded?.expectedCount !== undefined &&
-    loaded.vector!.size < loaded.expectedCount;
-  let vectorBackfillSince =
-    !loaded || loaded.state === "unavailable"
-      ? undefined
-      : loaded.state === "none" || vectorCountShortfall
-        ? null
-        : loaded.savedAt;
-  const incrementalBackfill = typeof vectorBackfillSince === "string" && Boolean(vectorIndex && embeddingProvider);
-  if (incrementalBackfill) {
-    const since = vectorBackfillSince as string;
-    const marker = await indexPersistence.readBackfillMarker();
-    if (marker !== null && Date.parse(marker) < Date.parse(since)) vectorBackfillSince = marker;
-    await indexPersistence.markBackfillSince(vectorBackfillSince as string);
-  }
   const keywordStart = Date.now();
   try {
-    const keyword = await rebuildKeywordIndex(kv, vectorBackfillSince);
-    bootLog(
-      `Rebuilt BM25 index from stored content (${keyword.documents} docs in ${Date.now() - keywordStart} ms)`,
-    );
-    setPendingVectorBackfillCount(keyword.vectorJobs.length + keyword.fullBackfillPending);
-    setVectorBackfillState(keyword.fullBackfillPending > 0 ? "waiting-for-opt-in" : "idle");
+    let keyword = await rebuildKeywordIndex(kv, vectorBackfillSince, graphShutdown.signal);
+    let supersededReleaseFailed = false;
+    if (typeof vectorBackfillSince === "string" && !indexPersistence.isRecoveryPaused() && keyword.historicalVectorGaps > 0) {
+      for (const job of keyword.vectorJobs) {
+        const revision = job.revision;
+        if (!revision) continue;
+        try {
+          revision.release();
+        } catch (err) {
+          supersededReleaseFailed = true;
+          unreleasedSupersededRevisions.push({ id: job.id, revision });
+          bootWarn(`Failed to release superseded vector revision ${job.id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      // Jobs are superseded only after every watch is released. A failed release
+      // stays in unreleasedSupersededRevisions; do not rebuild or embed over it.
+      keyword.vectorJobs = [];
+      if (!supersededReleaseFailed) {
+        vectorBackfillSince = await indexPersistence.prepareBackfill(loaded, true);
+        if (vectorBackfillSince === null) keyword = await rebuildKeywordIndex(kv, vectorBackfillSince, graphShutdown.signal);
+      }
+    }
+    if (isBm25RebuildIncomplete()) {
+      bootWarn(`BM25 rebuild incomplete; kept the previous index (${keyword.documents} searchable documents).`);
+    } else {
+      bootLog(`Rebuilt BM25 index from stored content (${keyword.documents} docs in ${Date.now() - keywordStart} ms)`);
+    }
+    const pending = keyword.vectorJobs.length + keyword.fullBackfillPending;
+    const backlogScanComplete = !isBm25RebuildIncomplete() && isMemoryIndexReady();
+    const optedIn = isVectorBackfillAllEnabled();
+    const activeIds = new Set(keyword.vectorJobs.map((job) => job.id));
+    const hasVector = (id: string) => Boolean(vectorIndex?.has(id));
+    const countRemaining = () => bm25Index.countMissingDocuments(hasVector, vectorBackfillSince, activeIds);
+    setPendingVectorBackfillCount(indexPersistence.isRecoveryPaused() || supersededReleaseFailed ? countRemaining() : pending);
+    const scanIncomplete = "The keyword index rebuild did not finish, so the list of documents that need vectors is incomplete.";
+    if (supersededReleaseFailed || indexPersistence.isRecoveryPaused()) {
+      setVectorBackfillState("paused", supersededReleaseFailed
+        ? "A superseded vector revision could not be released."
+        : indexPersistence.recoveryPauseReason() ?? undefined);
+    } else if (vectorBackfillSince !== undefined) {
+      if (!backlogScanComplete) setVectorBackfillState("paused", scanIncomplete);
+      else setVectorBackfillState(keyword.fullBackfillPending > 0 && !optedIn ? "waiting-for-opt-in" : "idle");
+    }
     if (keyword.fullBackfillPending > 0) {
-      bootLog(
-        `Vector backfill needs ${keyword.fullBackfillPending} embeddings but a full backfill was not started ` +
-          `(set AGENTMEMORY_VECTOR_BACKFILL=all to opt in). See /agentmemory/status.`,
-      );
+      bootLog(optedIn
+        ? `Vector backfill has ${keyword.fullBackfillPending} additional documents beyond this start's limit; run agentmemory stop, then start it again, to resume.`
+        : `Vector backfill needs ${keyword.fullBackfillPending} embeddings (set AGENTMEMORY_VECTOR_BACKFILL=all to opt in). See /agentmemory/status.`);
     }
-    const backlogScanComplete = !isBm25RebuildIncomplete();
-    if (incrementalBackfill && backlogScanComplete && keyword.vectorJobs.length === 0) {
-      await indexPersistence.clearBackfillMarker();
+    if (!supersededReleaseFailed && vectorBackfillSince !== undefined && backlogScanComplete && pending === 0) {
+      if (!(await indexPersistence.completeBackfill(() => countRemaining() === 0))) {
+        setPendingVectorBackfillCount(countRemaining());
+        setVectorBackfillState("paused", indexPersistence.recoveryPauseReason() ?? "The finished backfill could not be saved to the vector checkpoint.");
+      }
     }
-    if (incrementalBackfill && keyword.vectorJobs.length > 0) {
-      setVectorBackfillState("running");
-      bootLog(
-        `Re-embedding ${keyword.vectorJobs.length} vectors missing since the last index save, ${getVectorBackfillMax()} per batch in the background`,
-      );
-      workerLifecycle.spawn(() => backfillVectorBacklog(keyword.vectorJobs)
-        .then(async (result) => {
-          if (result.complete && backlogScanComplete) await indexPersistence.clearBackfillMarker();
-          setVectorBackfillState(result.complete ? "idle" : "paused");
-          if (result.added > 0) bootLog(`Vector index backfilled: ${result.added} entries`);
-          if (!result.complete) {
-            bootWarn(
-              `Vector backfill stopped with ${result.remaining} documents still missing a vector. They are retried on the next start.`,
-            );
-          }
-        })
-        .catch((err) => {
-          setVectorBackfillState("paused");
-          console.warn(`[agentmemory] Failed to backfill vectors:`, err);
-        }));
+    if (keyword.vectorJobs.length > 0 && (!backlogScanComplete || !(await indexPersistence.beginBackfill()))) {
+      setVectorBackfillState("paused", !backlogScanComplete
+        ? scanIncomplete
+        : indexPersistence.recoveryPauseReason() ?? "The backfill could not be marked as started.");
+      activeIds.clear();
+      for (const job of keyword.vectorJobs) job.revision?.release();
     } else if (keyword.vectorJobs.length > 0) {
       setVectorBackfillState("running");
-      bootLog(`Backfilling ${keyword.vectorJobs.length} missing vectors in the background`);
-      workerLifecycle.spawn(() => backfillVectors(keyword.vectorJobs)
-        .then((count) => {
-          const remaining = Math.max(0, keyword.vectorJobs.length - count);
-          setPendingVectorBackfillCount(keyword.fullBackfillPending + remaining);
-          setVectorBackfillState(remaining > 0 ? "paused" : keyword.fullBackfillPending > 0 ? "waiting-for-opt-in" : "idle");
-          if (count > 0) bootLog(`Vector index backfilled: ${count} entries`);
+      bootLog(`Backfilling ${keyword.vectorJobs.length} missing vectors, ${getVectorBackfillMax()} per batch in the background`);
+      workerLifecycle.spawn(() => backfillVectorBacklog(keyword.vectorJobs, {
+        remainingAfter: keyword.fullBackfillPending,
+        remainingCount: countRemaining,
+      })
+        .then(async (result) => {
+          const complete = result.complete && backlogScanComplete && await indexPersistence.completeBackfill(() => countRemaining() === 0);
+          const remaining = countRemaining();
+          setPendingVectorBackfillCount(remaining);
+          if (result.added > 0) bootLog(`Vector index backfilled: ${result.added} entries`);
+          if (complete) {
+            setVectorBackfillState("idle");
+            return;
+          }
+          const reason = indexPersistence.recoveryPauseReason() ?? vectorBacklogPauseReason({ ...result, remaining }, keyword.fullBackfillPending);
+          setVectorBackfillState("paused", reason);
+          bootWarn(`Vector recovery remains incomplete (${remaining} documents pending). ${reason}`);
         })
         .catch((err) => {
-          setVectorBackfillState("paused");
+          setVectorBackfillState("paused", `The backfill run failed: ${err instanceof Error ? err.message : String(err)}`);
           console.warn(`[agentmemory] Failed to backfill vectors:`, err);
+        })
+        .finally(() => {
+          activeIds.clear();
+          for (const job of keyword.vectorJobs) job.revision?.release();
         }));
     }
   } catch (err) {
+    setVectorBackfillState("paused", `The keyword index rebuild failed: ${err instanceof Error ? err.message : String(err)}`);
     console.warn(`[agentmemory] Failed to rebuild the BM25 index:`, err);
   }
 
@@ -668,7 +726,7 @@ async function main() {
     `Ready. ${embeddingProvider ? "Triple-stream (BM25+Vector+Graph)" : "BM25+Graph"} search active.`,
   );
   bootLog(
-    `REST API: 143 endpoints at http://localhost:${config.restPort}/agentmemory/*`,
+    `REST API registered at http://localhost:${config.restPort}/agentmemory/*`,
   );
   bootLog(
     `MCP surface (opt-in via \`npx @agentmemory/mcp\`): ${getAllTools().length} tools · 6 resources · 3 prompts`,
@@ -703,20 +761,30 @@ async function main() {
   );
 
   nativeSourceScheduler?.start();
+  workerLifecycle.spawn(() => graphIndexMigration.resumeOnBoot().catch(() => {
+    bootWarn("Graph index migration could not resume. Run agentmemory graph-index status for recovery instructions.");
+  }));
   if (isGraphCompactOnBootEnabled()) {
     const timer = workerLifecycle.timeout(() => {
       return runGraphCompactOnBoot(kv, { log: bootLog, warn: bootWarn }).catch(error =>
         bootWarn(`Graph compaction failed: ${error instanceof Error ? error.message : String(error)}`));
     }, GRAPH_COMPACT_BOOT_DELAY_MS);
     timer.unref();
-  } else setGraphCompactBootDisabled();
-  const autoForgetIntervalMs = parseInt(process.env.AUTO_FORGET_INTERVAL_MS || "3600000", 10);
+  } else {
+    setGraphCompactBootDisabled();
+  }
+
+  const autoForgetIntervalMs = getAutoForgetIntervalMs();
   const consolidationIntervalMs = getConsolidationIntervalMs();
 
   if (process.env.AUTO_FORGET_ENABLED !== "false") {
+    const runAutoForget = singleFlight(
+      () => sdk.trigger({ function_id: "mem::auto-forget", payload: { dryRun: false } }),
+      0,
+    );
     const autoForgetTimer = workerLifecycle.interval(async () => {
       try {
-        await sdk.trigger({ function_id: "mem::auto-forget", payload: { dryRun: false } });
+        await runAutoForget();
       } catch {}
     }, autoForgetIntervalMs);
     autoForgetTimer.unref();
@@ -798,7 +866,6 @@ async function main() {
   }, 60 * 60 * 1000);
   recentSearchesSweepTimer.unref();
 
-  workerLifecycle.spawn(() => seedViewerStreamTracker(sdk, { unorderedListing: kv.backend === "redis", managedState: kv.usesManagedState }));
 
   if (isSessionSweepEnabled()) {
     const sessionSweepTimer = workerLifecycle.interval(async () => {
@@ -811,6 +878,24 @@ async function main() {
     sessionSweepTimer.unref();
     bootLog(`Session sweep: enabled (hourly, stale after ${getSessionSweepStaleHours()}h)`);
   }
+
+  const finalizeIdleMs = getFinalizeIdleMs();
+  let finalizeRunning = false;
+  const runSessionFinalize = async () => {
+    if (finalizeRunning) return;
+    finalizeRunning = true;
+    try {
+      await sdk.trigger({ function_id: "mem::session-finalize", payload: {} });
+    } catch (err) {
+      bootLog(`Session finalize failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      finalizeRunning = false;
+    }
+  };
+  const sessionFinalizeTimer = workerLifecycle.interval(runSessionFinalize, FINALIZE_TICK_MS);
+  sessionFinalizeTimer.unref();
+  workerLifecycle.spawn(runSessionFinalize);
+  bootLog(`Session finalize: ${finalizeIdleMs > 0 ? `idle sessions complete after ${Math.round(finalizeIdleMs / 1000)}s` : "idle finalization disabled"}; pending summaries recover at startup and every ${FINALIZE_TICK_MS / 1000}s`);
 
   if (isConsolidationEnabled()) {
     const consolidationTimer = workerLifecycle.interval(async () => {
@@ -826,23 +911,45 @@ async function main() {
   shutdownController = createWorkerRuntimeShutdown({
     lifecycle: workerLifecycle,
     managed: managedShutdown,
-    stopTimers: () => { graphShutdown.abort(); dedupMap.stop(); indexPersistence.stop(); },
-    stopProducers: [() => capture.stop(), () => healthMonitor.stop(), () => nativeSourceLifecycle.stop(), () => nativeSourceScheduler?.stop(), () => semanticGraphBacklogScheduler?.stop()],
+    stopTimers: () => { graphShutdown.abort(); stopKeywordRebuildRetry(); dedupMap.stop(); indexPersistence.stop(); },
+    stopProducers: [
+      () => capture.stop(),
+      () => healthMonitor.stop(),
+      () => nativeSourceLifecycle.stop(),
+      () => nativeSourceScheduler?.stop(),
+      () => semanticGraphBacklogScheduler?.stop(),
+      () => graphIndexMigration.stop(),
+    ],
     persistIndexes: async () => {
-      if (managedShutdown) await indexPersistence.save({ requireSuccess: true });
-      else if (!await settleWithin(indexPersistence.save(), SHUTDOWN_FLUSH_TIMEOUT_MS)) {
-        console.warn(`[agentmemory] Search index flush did not finish within ${SHUTDOWN_FLUSH_TIMEOUT_MS}ms; the index reconciles canonical observations on the next boot.`);
+      for (let i = 0; i < unreleasedSupersededRevisions.length;) {
+        const held = unreleasedSupersededRevisions[i];
+        try {
+          held.revision.release();
+          unreleasedSupersededRevisions.splice(i, 1);
+        } catch (error) {
+          bootWarn(`Failed to release superseded vector revision ${held.id}: ${String(error)}`);
+          i++;
+        }
+      }
+      if (managedShutdown) {
+        await indexPersistence.save({ requireSuccess: true });
+        if (unreleasedSupersededRevisions.length) throw new Error("Vector revision release remains incomplete");
+      } else if (!await settleWithin(indexPersistence.save(), SHUTDOWN_FLUSH_TIMEOUT_MS)) {
+        console.warn("[agentmemory] Search index flush did not finish. The index reconciles canonical observations on the next boot.");
       }
     },
     flushWrites: async () => { if (managedShutdown) await kv.closeWrites(); },
     closeTransports: async () => {
       const viewerClosed = new Promise<void>(resolve => viewerServer.close(() => resolve()));
-      viewerServer.closeAllConnections(); await viewerClosed;
+      viewerServer.closeAllConnections();
+      await viewerClosed;
       if (managedShutdown) await sdk.shutdown();
-      else await settleWithin(sdk.shutdown(), SHUTDOWN_FLUSH_TIMEOUT_MS).catch(() => console.warn("[agentmemory] SDK shutdown failed"));
+      else await settleWithin(sdk.shutdown(), SHUTDOWN_FLUSH_TIMEOUT_MS)
+        .catch(() => console.warn("[agentmemory] SDK shutdown failed"));
       await runtimeDiagnostics?.stop();
     },
-    clearPidfile: clearWorkerPidfile,
+    clearPidfile: () => { if (!process.env["III_COMPOSE_FILE"]) clearWorkerPidfile(); },
+    exit: code => { void runStartupCleanup(code).then(result => process.exit(result), () => process.exit(1)); },
     report: status => console.warn("[agentmemory] shutdown " + JSON.stringify(status)),
   });
   process.on("SIGINT", shutdownController.request);
@@ -850,7 +957,7 @@ async function main() {
   });
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
   console.error(`[agentmemory] Fatal:`, err);
-  process.exit(1);
+  process.exit(await runStartupCleanup(1).catch(() => 1));
 });

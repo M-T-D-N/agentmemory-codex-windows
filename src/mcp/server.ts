@@ -1,11 +1,14 @@
+import { parseExportOptions } from "../functions/export-options.js";
 import { attachCodexCaptureBatch, readCodexSourceStatus } from "../functions/codex-source-status.js";
 import { currentMemoryHeads } from "../state/memory-utils.js";
 import { LESSON_SOURCE_IDS_MAX, normalizeLessonSourceIds } from "../functions/lessons.js";
 import type { IIIClient } from "iii-sdk";
 import type { HttpRequest as ApiRequest } from "@iii-dev/helpers/http";
 import type { StateKV } from "../state/kv.js";
+import { collectAll } from "../state/kv.js";
 import { KV } from "../state/schema.js";
-import { parseSessionQuery, selectSessionPage } from "../functions/session-query.js";
+import { parseSessionArguments } from "./session-arguments.js";
+import { selectSessionPage } from "../functions/session-query.js";
 import { readVisibleSessionSummary } from "../functions/summary-visibility.js";
 import { resolveReadAgentId } from "../functions/read-agent-scope.js";
 import { readArchiveVisibility } from "../functions/archive.js";
@@ -14,10 +17,14 @@ import type {
   SessionSummary,
   Memory,
   Session,
-  GraphNode,
-  GraphEdge,
 } from "../types.js";
-import { getVisibleTools } from "./tools-registry.js";
+import { getAllTools, getVisibleTools } from "./tools-registry.js";
+import { parseSearchExpansionIds } from "./search-arguments.js";
+import { normalizeRememberFields, normalizeStringList as parseCsvList, rememberFieldsError } from "./remember-arguments.js";
+import { isSearchLayer } from "../state/search-layer.js";
+import { insightHttpResponse } from "../state/insight-response.js";
+import { slotsDisabledResponse } from "../triggers/api.js";
+import { isSlotsEnabled } from "../functions/slots.js";
 import { getAgentId, isAgentScopeIsolated } from "../config.js";
 import { isExcludedCodexAmbientSession } from "../functions/observation-visibility.js";
 import {
@@ -25,23 +32,12 @@ import {
   checkBearerAuth as checkAuth,
   type HttpResponse as McpResponse,
 } from "../http.js";
+import { MCP_HTTP_PATH, createMcpHttpHandler } from "./http-endpoint.js";
 
 function asNumber(value: unknown, fallback?: number): number | undefined {
   const n = Number(value);
   if (Number.isFinite(n)) return n;
   return fallback;
-}
-
-function parseCsvList(value: unknown): string[] {
-  if (typeof value === "string") {
-    return value.split(",").map((v) => v.trim()).filter(Boolean);
-  }
-  if (Array.isArray(value)) {
-    return value
-      .map((v) => (typeof v === "string" ? v.trim() : ""))
-      .filter(Boolean);
-  }
-  return [];
 }
 
 function parseStrictCsvList(value: unknown): string[] | null {
@@ -157,28 +153,43 @@ function parseGraphProvenanceTargets(
   return targets;
 }
 
+const SLOT_TOOL_NAMES = new Set(
+  getAllTools().filter((t) => t.name.startsWith("memory_slot_")).map((t) => t.name),
+);
+
+function isSlotTool(name: string): boolean {
+  return SLOT_TOOL_NAMES.has(name);
+}
+
 export function registerMcpEndpoints(
   sdk: IIIClient,
   kv: StateKV,
   secret?: string,
   nativeSourceStatus?: (page?: { limit?: number; offset?: number }) => unknown,
 ): void {
-  sdk.registerFunction("mcp::tools::list", 
+  const slotsEnabled = isSlotsEnabled();
+  const listTools =
     async (req: ApiRequest): Promise<McpResponse> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
-      return { status_code: 200, body: { tools: getVisibleTools() } };
-    },
-  );
+      const tools = getVisibleTools().filter((t) => slotsEnabled || !isSlotTool(t.name));
+      return { status_code: 200, body: { tools } };
+    };
+  sdk.registerFunction("mcp::tools::list", listTools);
   sdk.registerTrigger({
     type: "http",
     function_id: "mcp::tools::list",
     config: { api_path: "/agentmemory/mcp/tools", http_method: "GET" },
   });
 
-  sdk.registerFunction("mcp::tools::call", 
+  const callTool =
     async (
-      req: ApiRequest<{ name: string; arguments: Record<string, unknown> }>,
+      req: ApiRequest<{
+        name: string;
+        arguments: Record<string, unknown>;
+        agentId?: string;
+        agentScope?: string;
+      }>,
     ): Promise<McpResponse> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
@@ -189,11 +200,30 @@ export function registerMcpEndpoints(
 
       const { name, arguments: args = {} } = req.body;
 
+      const bridgeAgent = parseAgentId(req.body.agentId);
+      if (!bridgeAgent.valid) return bridgeAgent.response;
+      const proxyAgentId = bridgeAgent.value;
+      const proxyIsolated = req.body.agentScope === "isolated";
+      if ((req.body.agentScope !== undefined && req.body.agentScope !== "shared" && !proxyIsolated)
+          || proxyAgentId === "*" || (proxyIsolated && !proxyAgentId)) {
+        return { status_code: 400, body: { error: "invalid MCP bridge agent identity" } };
+      }
+
+      if (isSlotTool(name) && !slotsEnabled) return slotsDisabledResponse();
+
       try {
         switch (name) {
           case "memory_recall": {
             if (args.sourceKind !== undefined && args.sourceKind !== "user" && args.sourceKind !== "assistant") {
               return { status_code: 400, body: { error: "sourceKind must be user or assistant" } };
+            }
+            if (args.targetLayer !== undefined && !isSearchLayer(args.targetLayer)) {
+              return { status_code: 400, body: { error: "targetLayer must be one of: all, memory, observation" } };
+            }
+            for (const field of ["project", "cwd", "agentId"] as const) {
+              if (args[field] !== undefined && typeof args[field] !== "string") {
+                return { status_code: 400, body: { error: `${field} must be a string` } };
+              }
             }
             if (typeof args.query !== "string" || !args.query.trim()) {
               return {
@@ -241,15 +271,11 @@ export function registerMcpEndpoints(
               agentId: agentId.value,
               project,
               trackAccess: trackAccess.value,
+              callerAgentId: proxyIsolated ? proxyAgentId : undefined,
+              cwd: asNonEmptyString(args.cwd),
+              targetLayer: args.targetLayer ?? "all",
             } });
-            const text =
-              format === "narrative" &&
-              result &&
-              typeof result === "object" &&
-              "text" in (result as Record<string, unknown>) &&
-              typeof (result as { text?: unknown }).text === "string"
-                ? (result as { text: string }).text
-                : JSON.stringify(result, null, 2);
+            const text = JSON.stringify(result, null, 2);
             return {
               status_code: 200,
               body: {
@@ -296,23 +322,9 @@ export function registerMcpEndpoints(
                 },
               };
             }
-            const sourceObservationIds = args.sourceObservationIds;
-            if (sourceObservationIds !== undefined && (
-              !Array.isArray(sourceObservationIds) ||
-              sourceObservationIds.length > 500 ||
-              sourceObservationIds.some((id) => typeof id !== "string" || !id.trim())
-            )) {
-              return { status_code: 400, body: { error: "sourceObservationIds must contain up to 500 non-empty strings" } };
-            }
+            const fieldError = rememberFieldsError(args);
+            if (fieldError) return { status_code: 400, body: { error: fieldError } };
             const type = (args.type as string) || "fact";
-            const concepts =
-              typeof args.concepts === "string"
-                ? args.concepts.split(",").map((c: string) => c.trim()).filter(Boolean)
-                : [];
-            const files =
-              typeof args.files === "string"
-                ? args.files.split(",").map((f: string) => f.trim()).filter(Boolean)
-                : [];
 
             const saveAgentId =
               typeof args.agentId === "string" && args.agentId.trim().length > 0
@@ -322,11 +334,10 @@ export function registerMcpEndpoints(
             const result = await sdk.trigger({ function_id: "mem::remember", payload: {
               content: args.content,
               type,
-              concepts,
-              files,
+              ...normalizeRememberFields(args),
               ...(project !== undefined && { project }),
               ...(saveAgentId !== undefined && { agentId: saveAgentId }),
-              ...(sourceObservationIds !== undefined && { sourceObservationIds }),
+              ...(proxyAgentId !== undefined && { callerAgentId: proxyAgentId }),
             } });
             if (
               result &&
@@ -398,9 +409,21 @@ export function registerMcpEndpoints(
           }
 
           case "memory_sessions": {
-            const query = parseSessionQuery(args);
-            if ("error" in query) return mcpToolResult(query, true);
-            return mcpToolResult(selectSessionPage(await kv.list<Session>(KV.sessions), query, await readArchiveVisibility(kv)));
+            let query: Record<string, string>;
+            try { query = parseSessionArguments(args); }
+            catch (error) {
+              const message = error instanceof Error ? error.message : "Invalid session query";
+              return { ...mcpToolResult({ error: message }, true), status_code: 400 };
+            }
+            const result = await sdk.trigger({
+              function_id: "api::sessions",
+              payload: {
+                headers: req.headers,
+                query_params: proxyIsolated ? { ...query, callerAgentId: proxyAgentId } : query,
+              },
+            }) as McpResponse;
+            if (result.status_code !== 200) return result;
+            return mcpToolResult(result.body);
           }
           case "memory_archive": {
             let payload;
@@ -413,11 +436,19 @@ export function registerMcpEndpoints(
           }
 
           case "memory_smart_search": {
-            const expandIds = parseCsvList(args.expandIds);
-            if (expandIds.length === 0 && (typeof args.query !== "string" || !args.query.trim())) {
+            if (args.targetLayer !== undefined && !isSearchLayer(args.targetLayer)) {
+              return { status_code: 400, body: { error: "targetLayer must be one of: all, memory, observation" } };
+            }
+            for (const field of ["project", "agentId", "sessionId", "source"] as const) {
+              if (args[field] !== undefined && typeof args[field] !== "string") {
+                return { status_code: 400, body: { error: `${field} must be a string` } };
+              }
+            }
+            const expandIds = parseSearchExpansionIds(args.expandIds);
+            if ((typeof args.query !== "string" || !args.query.trim()) && expandIds.length === 0) {
               return {
                 status_code: 400,
-                body: { error: "query is required for memory_smart_search" },
+                body: { error: "query or expandIds is required for memory_smart_search" },
               };
             }
             const project = asNonEmptyString(args.project);
@@ -435,12 +466,17 @@ export function registerMcpEndpoints(
             const result = await sdk.trigger({
               function_id: "mem::smart-search",
               payload: {
-                query: args.query,
+                query: asNonEmptyString(args.query),
                 expandIds,
                 limit,
                 project,
                 agentId: agentId.value,
                 trackAccess: trackAccess.value,
+                callerAgentId: proxyIsolated ? proxyAgentId : undefined,
+                sessionId: asNonEmptyString(args.sessionId),
+                source: asNonEmptyString(args.source),
+                includeLessons: typeof args.includeLessons === "boolean" ? args.includeLessons : undefined,
+                targetLayer: args.targetLayer ?? "all",
               },
             });
             return {
@@ -544,10 +580,14 @@ export function registerMcpEndpoints(
           }
 
           case "memory_export": {
-            const result = await sdk.trigger({ function_id: "mem::export", payload: {} });
+            const exportPayload = parseExportOptions(args, "json");
+            if ("error" in exportPayload) return { ...mcpToolResult(exportPayload, true), status_code: 400 };
+            const result = await sdk.trigger({ function_id: "mem::export", payload: exportPayload });
+            const outcome = result as {success?: boolean; code?: string} | null;
             return {
               status_code: 200,
               body: {
+                ...(outcome?.success === false ? { isError:true } : {}),
                 content: [
                   { type: "text", text: JSON.stringify(result, null, 2) },
                 ],
@@ -610,6 +650,7 @@ export function registerMcpEndpoints(
                       text: "Claude bridge not enabled. Set CLAUDE_MEMORY_BRIDGE=true",
                     },
                   ],
+                  isError: true,
                 },
               };
             }
@@ -845,6 +886,7 @@ export function registerMcpEndpoints(
                       text: "Team memory not enabled. Set TEAM_ID and USER_ID",
                     },
                   ],
+                  isError: true,
                 },
               };
             }
@@ -873,6 +915,7 @@ export function registerMcpEndpoints(
                       text: "Team memory not enabled. Set TEAM_ID and USER_ID",
                     },
                   ],
+                  isError: true,
                 },
               };
             }
@@ -962,6 +1005,7 @@ export function registerMcpEndpoints(
                       text: "Snapshots not enabled. Set SNAPSHOT_ENABLED=true",
                     },
                   ],
+                  isError: true,
                 },
               };
             }
@@ -973,6 +1017,13 @@ export function registerMcpEndpoints(
                 status_code: 400,
                 body: { error: "title is required" },
               };
+            }
+            if (args.agentId !== undefined && typeof args.agentId !== "string") {
+              return { status_code: 400, body: { error: "agentId must be a string" } };
+            }
+            const creatorId = typeof args.agentId === "string" ? args.agentId.trim() : "";
+            if (creatorId.length > 128) {
+              return { status_code: 400, body: { error: "agentId must be at most 128 characters" } };
             }
             const edges: Array<{ type: string; targetActionId: string }> = [];
             if (typeof args.requires === "string" && args.requires.trim()) {
@@ -991,6 +1042,7 @@ export function registerMcpEndpoints(
               tags,
               parentId: args.parentId,
               edges: edges.length > 0 ? edges : undefined,
+              createdBy: creatorId || proxyAgentId || getAgentId(),
             } });
             return {
               status_code: 200,
@@ -1496,7 +1548,7 @@ export function registerMcpEndpoints(
               project: args.project,
               maxClusters: args.maxClusters,
             } });
-            return { status_code: 200, body: { content: [{ type: "text", text: JSON.stringify(reflectResult, null, 2) }] } };
+            return insightHttpResponse(reflectResult, true);
           }
 
           case "memory_insight_list": {
@@ -1505,7 +1557,7 @@ export function registerMcpEndpoints(
               minConfidence: args.minConfidence,
               limit: args.limit,
             } });
-            return { status_code: 200, body: { content: [{ type: "text", text: JSON.stringify(insightListResult, null, 2) }] } };
+            return insightHttpResponse(insightListResult, true);
           }
 
           case "memory_obsidian_export": {
@@ -1671,8 +1723,8 @@ export function registerMcpEndpoints(
           },
         };
       }
-    },
-  );
+    };
+  sdk.registerFunction("mcp::tools::call", callTool);
   sdk.registerTrigger({
     type: "http",
     function_id: "mcp::tools::call",
@@ -1719,20 +1771,20 @@ export function registerMcpEndpoints(
     },
   ];
 
-  sdk.registerFunction("mcp::resources::list", 
+  const listResources =
     async (req: ApiRequest): Promise<McpResponse> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
       return { status_code: 200, body: { resources: MCP_RESOURCES } };
-    },
-  );
+    };
+  sdk.registerFunction("mcp::resources::list", listResources);
   sdk.registerTrigger({
     type: "http",
     function_id: "mcp::resources::list",
     config: { api_path: "/agentmemory/mcp/resources", http_method: "GET" },
   });
 
-  sdk.registerFunction("mcp::resources::read", 
+  const readResource =
     async (req: ApiRequest<{ uri: string; agentId?: string }>): Promise<McpResponse> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
@@ -1744,11 +1796,15 @@ export function registerMcpEndpoints(
 
       try {
         if (uri === "agentmemory://status") {
-          const sessions = (await kv.list<Session>(KV.sessions)).filter(
-            (session) => !isExcludedCodexAmbientSession(session),
-          );
-          const memories = await kv.list<Memory>(KV.memories);
-          const healthData = await kv.list(KV.health).catch(() => []);
+          const countScope = async (scope: string): Promise<number> =>
+            typeof kv.count === "function"
+              ? kv.count(scope)
+              : (await kv.list(scope)).length;
+          // Codex ambient and capture-excluded sessions cannot be identified from keys alone.
+          const sessions = await kv.list<Session>(KV.sessions);
+          const sessionCount = sessions.filter(session => session && !isExcludedCodexAmbientSession(session)).length;
+          const memoryCount = await countScope(KV.memories);
+          const healthCount = await countScope(KV.health).catch(() => 0);
           return {
             status_code: 200,
             body: {
@@ -1760,10 +1816,10 @@ export function registerMcpEndpoints(
                     ...(process.env.AGENTMEMORY_CODEX_SOURCE_ROOT ? {
                       nativeCapture: attachCodexCaptureBatch(await readCodexSourceStatus(kv, getAgentId() ?? ""), nativeSourceStatus?.()),
                     } : {}),
-                    sessionCount: sessions.length,
-                    memoryCount: memories.length,
+                    sessionCount,
+                    memoryCount,
                     healthStatus:
-                      healthData.length > 0 ? "available" : "no-data",
+                      healthCount > 0 ? "available" : "no-data",
                   }),
                 },
               ],
@@ -1847,7 +1903,7 @@ export function registerMcpEndpoints(
         if (uri === "agentmemory://memories/latest") {
           const archived = await readArchiveVisibility(kv);
           const agentId = resolveReadAgentId(req.body?.agentId, "memories/latest");
-          const memories = await kv.list<Memory>(KV.memories);
+          const memories = await collectAll<Memory>(kv, KV.memories);
           const latest = currentMemoryHeads(memories)
             .filter((m) => m.isLatest && !archived({ kind: "memory", id: m.id })
               && (agentId === undefined || m.agentId === agentId))
@@ -1879,14 +1935,10 @@ export function registerMcpEndpoints(
 
         if (uri === "agentmemory://graph/stats") {
           try {
-            const nodes = await kv.list<GraphNode>(KV.graphNodes);
-            const edges = await kv.list<GraphEdge>(KV.graphEdges);
-            const nodesByType: Record<string, number> = {};
-            for (const n of nodes)
-              nodesByType[n.type] = (nodesByType[n.type] || 0) + 1;
-            const edgesByType: Record<string, number> = {};
-            for (const e of edges)
-              edgesByType[e.type] = (edgesByType[e.type] || 0) + 1;
+            const stats = await sdk.trigger({
+              function_id: "mem::graph-stats",
+              payload: {},
+            });
             return {
               status_code: 200,
               body: {
@@ -1894,12 +1946,7 @@ export function registerMcpEndpoints(
                   {
                     uri,
                     mimeType: "application/json",
-                    text: JSON.stringify({
-                      totalNodes: nodes.length,
-                      totalEdges: edges.length,
-                      nodesByType,
-                      edgesByType,
-                    }),
+                    text: JSON.stringify(stats),
                   },
                 ],
               },
@@ -1913,8 +1960,15 @@ export function registerMcpEndpoints(
                     uri,
                     mimeType: "application/json",
                     text: JSON.stringify({
-                      totalNodes: 0,
-                      totalEdges: 0,
+                      totalNodes: null,
+                      totalEdges: null,
+                      nodesByType: {},
+                      edgesByType: {},
+                      fromSnapshot: false,
+                      fromIndex: false,
+                      available: false,
+                      coverage: "unknown",
+                      warning: "Graph stats are unavailable. Check agentmemory graph-index status.",
                     }),
                   },
                 ],
@@ -1971,8 +2025,8 @@ export function registerMcpEndpoints(
       } catch {
         return { status_code: 500, body: { error: "Internal error" } };
       }
-    },
-  );
+    };
+  sdk.registerFunction("mcp::resources::read", readResource);
   sdk.registerTrigger({
     type: "http",
     function_id: "mcp::resources::read",
@@ -2020,20 +2074,20 @@ export function registerMcpEndpoints(
     },
   ];
 
-  sdk.registerFunction("mcp::prompts::list", 
+  const listPrompts =
     async (req: ApiRequest): Promise<McpResponse> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
       return { status_code: 200, body: { prompts: MCP_PROMPTS } };
-    },
-  );
+    };
+  sdk.registerFunction("mcp::prompts::list", listPrompts);
   sdk.registerTrigger({
     type: "http",
     function_id: "mcp::prompts::list",
     config: { api_path: "/agentmemory/mcp/prompts", http_method: "GET" },
   });
 
-  sdk.registerFunction("mcp::prompts::get", 
+  const getPrompt =
     async (
       req: ApiRequest<{ name: string; arguments?: Record<string, string> }>,
     ): Promise<McpResponse> => {
@@ -2070,7 +2124,7 @@ export function registerMcpEndpoints(
               })
               .catch(() => ({ results: [] }));
             const archived = await readArchiveVisibility(kv);
-            const memories = await kv.list<Memory>(KV.memories);
+            const memories = await collectAll<Memory>(kv, KV.memories);
             // #817: also filter the memory list. recall_context's
             // second source is the latest-memory feed, which leaks
             // cross-agent rows when isolated mode is on. Mirror the
@@ -2189,11 +2243,28 @@ export function registerMcpEndpoints(
       } catch {
         return { status_code: 500, body: { error: "Internal error" } };
       }
-    },
-  );
+    };
+  sdk.registerFunction("mcp::prompts::get", getPrompt);
   sdk.registerTrigger({
     type: "http",
     function_id: "mcp::prompts::get",
     config: { api_path: "/agentmemory/mcp/prompts/get", http_method: "POST" },
   });
+
+  const knownTools = new Set(getAllTools().map((t) => t.name));
+  sdk.registerFunction(
+    "mcp::http",
+    createMcpHttpHandler({
+      secret,
+      isKnownTool: (name) => knownTools.has(name),
+      rest: { listTools, callTool, listResources, readResource, listPrompts, getPrompt },
+    }),
+  );
+  for (const http_method of ["POST", "GET", "DELETE"]) {
+    sdk.registerTrigger({
+      type: "http",
+      function_id: "mcp::http",
+      config: { api_path: MCP_HTTP_PATH, http_method },
+    });
+  }
 }

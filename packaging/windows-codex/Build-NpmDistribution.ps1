@@ -1,11 +1,39 @@
 param(
     [Parameter(Mandatory = $true)][string]$ReleaseRoot,
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
-    [Parameter(Mandatory = $true)][string]$QualificationPath
+    [Parameter(Mandatory = $true)][string]$QualificationPath,
+    [ValidateSet('full','bounded-operating-preview-v1','bounded-native-event-preview-v1')][string]$QualificationProfile = 'full'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function Write-BoundedPreviewScope([string]$Archive, [string]$OutputDirectory, [string]$PackageRoot, [string]$ScopeText) {
+    $name = 'PREVIEW-SCOPE.json'
+    $destinations = @((Join-Path $OutputDirectory $name), (Join-Path $PackageRoot $name))
+    foreach ($destination in $destinations) {
+        if (Test-Path -LiteralPath $destination) { throw 'Preview scope destination already exists.' }
+    }
+    $zip = [IO.Compression.ZipFile]::Open($Archive, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+        foreach ($item in $zip.Entries) {
+            $entryName = $item.FullName.Replace('\', '/')
+            if ($entryName.TrimEnd('/').Equals($name, [StringComparison]::OrdinalIgnoreCase) -or
+                $entryName.StartsWith($name + '/', [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Preview scope archive entry already exists.'
+            }
+        }
+        $entry = $zip.CreateEntry($name, [IO.Compression.CompressionLevel]::Optimal)
+        $stream = $entry.Open()
+        try {
+            $bytes = [Text.UTF8Encoding]::new($false).GetBytes($ScopeText)
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+    } finally { $zip.Dispose() }
+    foreach ($destination in $destinations) {
+        [IO.File]::WriteAllText($destination, $ScopeText, [Text.UTF8Encoding]::new($false))
+    }
+}
 $sourceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $release = [IO.Path]::GetFullPath($ReleaseRoot)
 $qualification = Get-Content -LiteralPath $QualificationPath -Raw | ConvertFrom-Json
@@ -32,8 +60,16 @@ foreach ($file in @($manifest.release_files) + @($manifest.immutable_files)) {
 $expectedCount = @($manifest.release_files).Count + @($manifest.immutable_files).Count + 1
 if (@(Get-ChildItem -Force -Recurse -File -LiteralPath $release).Count -ne $expectedCount) { throw 'Release contains unmanifested files.' }
 $node = [string](Get-Command node.exe -ErrorAction Stop).Source
+$previewAdmission = $null
+if ($QualificationProfile -eq 'full') {
 & $node (Join-Path $PSScriptRoot 'verification\distribution-qualification.mjs') verify $sourceRoot $release $QualificationPath $head
 if ($LASTEXITCODE -ne 0) { throw 'Distribution requires matching successful build, Windows and native operating qualification.' }
+} else {
+    $previewOutput = @(& $node (Join-Path $PSScriptRoot 'verification\preview-qualification.mjs') verify-bounded-preview $sourceRoot $release $QualificationPath $head)
+    if ($LASTEXITCODE -ne 0) { throw 'Bounded preview requires final build and original local operating/conversation evidence.' }
+    $previewAdmission = ($previewOutput -join "`n") | ConvertFrom-Json
+    if ($previewAdmission.validation -cne $QualificationProfile -or $previewAdmission.production_qualified -ne $false -or $previewAdmission.windows4 -cne 'not_run' -or $previewAdmission.full_native_e2e -cne 'not_run') { throw 'Bounded preview returned an invalid qualification scope.' }
+}
 [void][IO.Directory]::CreateDirectory($output)
 $asset = "agentmemory-codex-windows-$version-win32-x64.zip"
 $archive = Join-Path $output $asset
@@ -41,18 +77,36 @@ $archive = Join-Path $output $asset
 $packageRoot = Join-Path $output 'npm-package'
 [void][IO.Directory]::CreateDirectory($packageRoot)
 foreach ($name in @('cli.mjs', 'Expand-Release.ps1')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot "npm\$name") -Destination $packageRoot }
-foreach ($name in @('LICENSE', 'NOTICE', 'iii-LICENSE_ELv2', 'THIRD-PARTY-NOTICES.md')) { Copy-Item -LiteralPath (Join-Path $release $name) -Destination $packageRoot }
+$noticeFiles = @('LICENSE', 'NOTICE', 'iii-LICENSE_ELv2', 'iii-NOTICE', 'iii-PATENTS', 'iii-workers-LICENSE', 'THIRD-PARTY-NOTICES.md')
+foreach ($name in $noticeFiles) { Copy-Item -LiteralPath (Join-Path $release $name) -Destination $packageRoot }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'npm\README.md') -Destination $packageRoot
+# Finalize the ZIP scope before computing its descriptor hash.
+if ($QualificationProfile -ne 'full') {
+    $scope = [ordered]@{ schema_version = 1; profile = $QualificationProfile; source_commit = $head
+        manifest_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $manifestPath).Hash.ToLowerInvariant()
+        validation = $previewAdmission.validation; production_qualified = $false
+        windows4 = 'not_run'; full_native_e2e = 'not_run'
+        evidence_scope = 'Hash-bound build and local-PC operating/conversation records; operator review required'
+        conversation_scope = $previewAdmission.conversation_scope
+        whole_conversation_verified = $false
+        whole_database_or_original_equivalence_verified = $false }
+    $scopeText = $scope | ConvertTo-Json -Depth 5
+    Write-BoundedPreviewScope -Archive $archive -OutputDirectory $output -PackageRoot $packageRoot -ScopeText $scopeText
+}
 $descriptor = [ordered]@{ schema_version = 1; product_id = 'agentmemory-codex-windows'; version = $version; source_commit = $head
     url = "https://github.com/M-T-D-N/agentmemory-codex-windows/releases/download/v$version/$asset"
     archive_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
     archive_bytes = (Get-Item -LiteralPath $archive).Length
     manifest_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $manifestPath).Hash.ToLowerInvariant() }
-$package = [ordered]@{ name = 'agentmemory-codex-windows'; version = $version; description = 'Verified Windows/Codex installer for the independent AgentMemory downstream'
+$package = [ordered]@{ name = 'agentmemory-codex-windows'; version = $version; description = $(if ($QualificationProfile -eq 'full') { 'Verified Windows/Codex installer for the independent AgentMemory downstream' } else { 'Technical Preview installer with bounded local-PC evidence; Windows/native E2E not qualified' })
     type = 'module'; bin = @{ 'agentmemory-codex-windows' = 'cli.mjs' }; license = 'Apache-2.0'; os = @('win32'); cpu = @('x64'); engines = @{ node = '>=24' }
     repository = @{ type = 'git'; url = 'git+https://github.com/M-T-D-N/agentmemory-codex-windows.git' }
-    files = @('cli.mjs', 'Expand-Release.ps1', 'release.json', 'README.md', 'LICENSE', 'NOTICE', 'iii-LICENSE_ELv2', 'THIRD-PARTY-NOTICES.md') }
+    files = @('cli.mjs', 'Expand-Release.ps1', 'release.json', 'README.md') + $noticeFiles }
 $utf8 = New-Object Text.UTF8Encoding($false)
+if ($QualificationProfile -ne 'full') {
+    $package.files += 'PREVIEW-SCOPE.json'
+    $package.agentmemoryQualificationProfile = $QualificationProfile
+}
 [IO.File]::WriteAllText((Join-Path $packageRoot 'release.json'), ($descriptor | ConvertTo-Json), $utf8)
 [IO.File]::WriteAllText((Join-Path $packageRoot 'package.json'), ($package | ConvertTo-Json -Depth 5), $utf8)
 Push-Location $packageRoot
@@ -64,7 +118,9 @@ try {
 $tarball = Join-Path $output "agentmemory-codex-windows-$version.tgz"
 if (-not (Test-Path -LiteralPath $tarball -PathType Leaf) -or (Get-Item -LiteralPath $tarball).Length -lt 1) { throw 'Pack did not produce the expected npm tarball.' }
 Copy-Item -LiteralPath (Join-Path $packageRoot 'release.json') -Destination (Join-Path $output 'release.json')
-$checksumLines = foreach ($name in @($asset, "agentmemory-codex-windows-$version.tgz", 'release.json')) {
+$checksumAssets = @($asset, "agentmemory-codex-windows-$version.tgz", 'release.json')
+if ($QualificationProfile -ne 'full') { $checksumAssets += 'PREVIEW-SCOPE.json' }
+$checksumLines = foreach ($name in $checksumAssets) {
     $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $output $name)).Hash.ToLowerInvariant()
     "$digest  $name"
 }

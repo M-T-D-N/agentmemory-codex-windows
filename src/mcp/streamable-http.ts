@@ -408,6 +408,9 @@ export async function startStreamableHttpServer(
       }
 
       if (requestUrl.pathname === "/mcp") {
+        if (request.headers.origin !== undefined && request.headers.origin !== baseUrl) {
+          throw new HttpStatusError(403, "Origin not allowed");
+        }
         const unauthorized = () => json(response, 401, { error: "invalid_token" }, {
           "www-authenticate": `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`,
         });

@@ -14,12 +14,13 @@ export const fixedCopyFailureBlock = String.raw`
 export function createPreStartCopyFailureInstaller(bytes) {
   const source=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
   assert(Buffer.from(source).equals(bytes),'Candidate must round-trip without encoding changes');
-  const anchor="    $cutoverPhase = 'copy-adapter'";
+  // Inject after the adapter copy, while its pre-start rollback still owns the files it created.
+  const anchor="    $cutoverPhase = 'write-install-config'";
   const bootstrap="Join-Path $PSScriptRoot 'payload\\scripts\\agentmemory-evidence.ps1'";
   assert(source.split(anchor).length===2&&source.split(bootstrap).length===2,'Candidate does not have the unique reviewed copy/identity boundaries');
   assert(!source.includes('qualificationCopyLock'),'Candidate already contains a failure fixture');
   // Only the private fixture changes: the original candidate remains immutable.
-  return Buffer.from(source.replace(bootstrap,"Join-Path $ReleaseRoot 'payload\\scripts\\agentmemory-evidence.ps1'").replace(anchor,anchor+fixedCopyFailureBlock));
+  return Buffer.from(source.replace(bootstrap,"Join-Path $ReleaseRoot 'payload\\scripts\\agentmemory-evidence.ps1'").replace(anchor,fixedCopyFailureBlock+anchor));
 }
 
 export function verifyFixedCopyFailureOutcome(details) {

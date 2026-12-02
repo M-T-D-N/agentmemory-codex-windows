@@ -6,6 +6,21 @@ import {hash,verifySyntheticWindowsScenarioEvidence,verifyWindowsScenarioEvidenc
 import {fixture} from './fixtures/windows-evidence-synthetic.mjs';
 
 const synthetic=x=>verifySyntheticWindowsScenarioEvidence(x.result,x.qualification,x.context);
+test('external State and HTTP require distinct children of the installed daemon',async t=>{
+  const make=()=>fixture(false,null,'automatic_rollback',true);
+  assert.equal((await synthetic(make())).success,true);
+  for(const [reason,mutate] of Object.entries({
+    missingState:r=>{delete r.state_worker;},
+    missingHttp:r=>{delete r.http_worker;},
+    repeatedPid:r=>{r.http_worker.pid=r.state_worker.pid;},
+    foreignParent:r=>{r.state_worker.parent_pid++;},
+    wrongImage:r=>{r.http_worker.executable_path=r.state_worker.executable_path;}
+  }))await t.test(reason,async()=>{
+    const x=make(), activate=x.result.scenarios.fresh_install.steps.find(s=>s.phase==='activate');
+    activate.after=x.revise(activate.after,snapshot=>{snapshot.runtime=x.revise(snapshot.runtime,mutate);});
+    await assert.rejects(synthetic(x),/runtime process identity|daemon parent|image mismatch/);
+  });
+});
 test('fixed failure proof rejects changed private fixtures and unrelated failures',async t=>{
   const bad={
     changedBytes:x=>mutateRun(x,r=>{const bytes=Buffer.concat([x.files.get(r.script.path),Buffer.from('\n# unreviewed')]);x.files.set(r.script.path,bytes);r.script.sha256=hash(bytes);},'failure_recovery'),

@@ -72,6 +72,24 @@ describe("AgentMemory Streamable HTTP security", () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it("accepts its own Origin and rejects a foreign Origin even with its derived token", async () => {
+    const { server, handler } = await start();
+    const post = (origin: string) => fetch(server.resourceUrl, {
+      method: "POST",
+      headers: {
+        origin, authorization: `Bearer ${deriveMcpHttpAccessToken(secret)}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    });
+    const denied = await post("https://unrelated.invalid");
+    expect(denied.status).toBe(403);
+    expect(await denied.text()).not.toContain(secret);
+    expect(handler).not.toHaveBeenCalled();
+    expect((await post(server.baseUrl)).status).toBe(200);
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
   it("does not leave a loopback connection available for client reuse", async () => {
     const { server } = await start();
     const agent = new Agent({ keepAlive: true, maxSockets: 1 });

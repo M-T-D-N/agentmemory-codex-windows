@@ -3,11 +3,53 @@ import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { checkBearerAuth } from "../src/http.js";
 import { registerApiTriggers } from "../src/triggers/api.js";
+import { registerMcpEndpoints } from "../src/mcp/server.js";
 import { startViewerServer } from "../src/viewer/server.js";
 
 const token = "upstream-hardening-fixture";
 
 describe("managed upstream request hardening", () => {
+  it("rejects invalid export bounds before REST or MCP can request an unbounded backup", async () => {
+    const functions = new Map<string, (input: unknown) => any>();
+    const calls: unknown[] = [];
+    const sdk = {
+      registerFunction: (id: string, handler: (input: unknown) => any) => functions.set(id, handler),
+      registerTrigger: () => {},
+      trigger: async (call: unknown) => { calls.push(call); return { version: "synthetic" }; },
+    };
+    registerApiTriggers(sdk as never, {} as never, token);
+    registerMcpEndpoints(sdk as never, {} as never, token);
+    const headers = { authorization: "Bearer " + token, "content-type": "application/json" };
+    const http = (options: object) => functions.get("api::export")!({ headers, query_params: options });
+    const mcp = (options: object) => functions.get("mcp::tools::call")!({ headers, body: { name: "memory_export", arguments: options } });
+    for (const options of [{ maxSessions: 0 }, { offset: -1 }, { collectionLimit: 1.5 }, { collectionOffset: Number.MAX_SAFE_INTEGER + 1 }]) {
+      expect((await mcp(options)).status_code).toBe(400);
+      expect((await http(Object.fromEntries(Object.entries(options).map(([key, n]) => [key, String(n)])))).status_code).toBe(400);
+    }
+    expect((await mcp({ collections: null })).status_code).toBe(400);
+    expect(calls).toHaveLength(0);
+    expect((await http({ offset: "0", maxSessions: "2", collections: "" })).status_code).toBe(200);
+    expect((await mcp({ offset: 0, maxSessions: 2, collections: "" })).status_code).toBe(200);
+    expect(calls).toEqual(Array(2).fill({ function_id: "mem::export", payload: { offset: 0, maxSessions: 2, collections: "" } }));
+  });
+
+  it.each(["portable", "windows"])("retains the bearer in the %s API registration", async registration => {
+    const functions = new Map<string, (input: unknown) => unknown>();
+    const sdk = {
+      registerFunction: (id: string, handler: (input: unknown) => unknown) => functions.set(id, handler),
+      registerTrigger: () => {},
+    };
+    if (registration === "portable") registerApiTriggers(sdk as never, {} as never, token);
+    else registerApiTriggers(sdk as never, {} as never, async () => ({ context: "", blocks: 0, tokens: 0 }), token);
+    const middleware = functions.get("middleware::api-auth")!;
+    for (const authorization of [undefined, "Bearer wrong-fixture"]) {
+      expect(await middleware({ request: { method: "POST", headers: { authorization, "content-type": "application/json" } } }))
+        .toMatchObject({ action: "respond", response: { status_code: 401 } });
+    }
+    expect(await middleware({ request: { method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" } } }))
+      .toEqual({ action: "continue" });
+  });
+
   it.each([
     [{ authorization: "Bearer " + token, origin: "https://write-test.invalid", "content-type": "application/json" }, 403],
     [{ authorization: "Bearer " + token, "content-type": "text/plain" }, 415],

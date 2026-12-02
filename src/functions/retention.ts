@@ -7,6 +7,8 @@ import type {
 } from "../types.js";
 import { KV } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
+import { collectAll } from "../state/kv.js";
+import { deleteMemoryUnderLock } from "../state/memory-utils.js";
 import type { AccessLog } from "./access-tracker.js";
 import {
   emptyAccessLog,
@@ -14,6 +16,7 @@ import {
   normalizeAccessLog,
 } from "./access-tracker.js";
 import { safeAudit } from "./audit.js";
+import { deleteFacetsForTargets } from "./facets.js";
 import { getSearchIndex, vectorIndexRemove, flushIndexSave } from "./search.js";
 import { logger } from "../logger.js";
 import { readArchiveCleanupProtection } from "./archive.js";
@@ -140,8 +143,8 @@ export function registerRetentionFunctions(
       const { config } = resolved;
 
       const [memories, semanticMems, allLogs] = await Promise.all([
-        kv.list<Memory>(KV.memories),
-        kv.list<SemanticMemory>(KV.semantic),
+        collectAll<Memory>(kv, KV.memories),
+        collectAll<SemanticMemory>(kv, KV.semantic),
         kv.list<unknown>(KV.accessLog).catch(() => [] as unknown[]),
       ]);
       const logsById = new Map<string, AccessLog>();
@@ -217,7 +220,7 @@ export function registerRetentionFunctions(
       });
 
       // Audit the rescore as a single batched event per sweep. We
-      // intentionally pass an empty targetIds array — a mature store
+      // intentionally pass an empty targetIds array ??a mature store
       // can have 1000+ memory ids per rescore and flooding the audit
       // log with every memoryId on every cron tick is worse than
       // recording just the summary. The details payload has enough
@@ -249,7 +252,7 @@ export function registerRetentionFunctions(
           ? data.maxEvict
           : 50;
       const maxEvict = Math.min(1000, Math.max(0, maxEvictRaw));
-      const { decrementImageRef } = await import("./image-refs.js");
+      const { releaseImageRef } = await import("./image-refs.js");
 
       const allScores = await kv.list<RetentionScore>(KV.retentionScores);
       const protectedArchive = await readArchiveCleanupProtection(kv);
@@ -284,57 +287,87 @@ export function registerRetentionFunctions(
       let evictedEpisodic = 0;
       let evictedSemantic = 0;
       const evictedIds: string[] = [];
+      const missingIds: string[] = [];
       for (const candidate of candidates) {
         try {
           let scope: string | null = null;
           let resolvedSource: "episodic" | "semantic" | null = null;
+          let mem: Memory | null = null;
           if (candidate.source === "semantic") {
-            scope = KV.semantic;
-            resolvedSource = "semantic";
+            mem = await kv.get<Memory>(KV.semantic, candidate.memoryId);
+            if (mem) {
+              scope = KV.semantic;
+              resolvedSource = "semantic";
+            }
           } else if (candidate.source === "episodic") {
-            scope = KV.memories;
-            resolvedSource = "episodic";
-          } else {
-            const episodic = await kv.get(KV.memories, candidate.memoryId);
-            if (episodic !== null) {
+            mem = await kv.get<Memory>(KV.memories, candidate.memoryId);
+            if (mem) {
+              scope = KV.memories;
+              resolvedSource = "episodic";
+            }
+          }
+          if (!mem && !candidate.source) {
+            mem = await kv.get<Memory>(KV.memories, candidate.memoryId);
+            if (mem) {
               scope = KV.memories;
               resolvedSource = "episodic";
             } else {
-              const semantic = await kv.get(KV.semantic, candidate.memoryId);
-              if (semantic !== null) {
+              mem = await kv.get<Memory>(KV.semantic, candidate.memoryId);
+              if (mem) {
                 scope = KV.semantic;
                 resolvedSource = "semantic";
               }
             }
           }
 
-          if (!scope || !resolvedSource) {
+          if (!scope || !mem) {
+            if (candidate.source) {
+              const other =
+                candidate.source === "semantic" ? KV.memories : KV.semantic;
+              if (await kv.get(other, candidate.memoryId)) continue;
+            }
+            missingIds.push(candidate.memoryId);
             continue;
           }
 
-          const mem = await kv.get<Memory>(scope, candidate.memoryId);
-          if (mem && mem.imageRef) {
-            await decrementImageRef(kv, sdk, mem.imageRef);
+          const removed = await deleteMemoryUnderLock(kv, scope, candidate.memoryId);
+          if (!removed) {
+            missingIds.push(candidate.memoryId);
+            continue;
           }
-          await kv.delete(scope, candidate.memoryId);
+          if (removed.imageRef) await releaseImageRef(kv, sdk, candidate.memoryId, removed.imageRef);
+          evictedIds.push(candidate.memoryId);
+          evicted++;
+          if (resolvedSource === "semantic") evictedSemantic++;
+          else evictedEpisodic++;
           await kv.delete(KV.retentionScores, candidate.memoryId);
           await deleteAccessLog(kv, candidate.memoryId);
           getSearchIndex().remove(candidate.memoryId);
           vectorIndexRemove(candidate.memoryId);
-          evicted++;
-          evictedIds.push(candidate.memoryId);
-          if (resolvedSource === "semantic") evictedSemantic++;
-          else evictedEpisodic++;
-        } catch {
+        } catch (err) {
+          logger.warn("Retention delete failed", {
+            resource: "memory",
+            id: candidate.memoryId,
+            reason: "retention_eviction",
+            error: err instanceof Error ? err.message : String(err),
+          });
           continue;
         }
       }
+
+      const orphanScoreIds: string[] = [];
+      for (const id of missingIds) {
+        if (await kv.get(KV.memories, id) || await kv.get(KV.semantic, id)) continue;
+        await kv.delete(KV.retentionScores, id);
+        orphanScoreIds.push(id);
+      }
+      await deleteFacetsForTargets(kv, [...evictedIds, ...missingIds]);
 
       // Retention eviction is a structural delete path that removes
       // memories, retention scores, and access logs, so it needs to
       // emit an audit record per the repo's audit-coverage policy (see
       // mem::governance-delete for the reference pattern). Batched,
-      // one record per invocation — per-candidate audits would flood
+      // one record per invocation ??per-candidate audits would flood
       // the audit log during normal eviction sweeps.
       if (evicted > 0) {
         await flushIndexSave();
@@ -344,6 +377,13 @@ export function registerRetentionFunctions(
           evictedEpisodic,
           evictedSemantic,
           reason: "retention score below threshold",
+        });
+      }
+      if (orphanScoreIds.length > 0) {
+        await safeAudit(kv, "delete", "mem::retention-evict", orphanScoreIds, {
+          resource: "retention_score",
+          removed: orphanScoreIds.length,
+          reason: "retention score for a memory that no longer exists",
         });
       }
 

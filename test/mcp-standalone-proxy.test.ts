@@ -159,6 +159,35 @@ describe("@agentmemory/mcp standalone official proxy", () => {
     expect(authByPath.get("/agentmemory/mcp/call")).toBe("Bearer s3cret");
   });
 
+  it.each([401, 403])("propagates HTTP %i for every tool without reading or mutating local fallback", async (status) => {
+    installFetch((url) => url.endsWith("/agentmemory/livez")
+      ? new Response("ok")
+      : new Response(JSON.stringify({ error: "Authentication rejected", oversized: true }), { status }));
+    const localKv = new InMemoryKV(undefined);
+    const localMemory = { id: "mem_local", content: "local-only fixture", title: "local-only fixture", sessionIds: [] };
+    await localKv.set("mem:memories", localMemory.id, localMemory);
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["memory_save", { content: "must not save locally" }],
+      ["memory_recall", { query: "local-only" }],
+      ["memory_smart_search", { query: "local-only" }],
+      ["memory_sessions", {}],
+      ["memory_export", {}],
+      ["memory_audit", {}],
+      ["memory_governance_delete", { memoryIds: localMemory.id }],
+      ["memory_lesson_save", { title: "must not save", content: "fixture" }],
+    ];
+    for (const [name, args] of cases) {
+      await expect(handleToolCall(name, args, localKv), name).rejects.toMatchObject({ status });
+      expect(await localKv.list("mem:memories")).toEqual([localMemory]);
+    }
+  });
+
+  it.each([401, 403])("does not replace a rejected tool inventory with a successful fallback on HTTP %i", async (status) => {
+    installFetch((url) => url.endsWith("/agentmemory/livez")
+      ? new Response("ok") : new Response("Unauthorized", { status }));
+    await expect(handleToolsList()).rejects.toMatchObject({ status });
+  });
+
   it("uses local fallback only when no server was reachable", async () => {
     installFetch(() => {
       throw new Error("ECONNREFUSED");
@@ -166,7 +195,9 @@ describe("@agentmemory/mcp standalone official proxy", () => {
     const localKv = new InMemoryKV(undefined);
     await handleToolCall("memory_save", { content: "local only" }, localKv);
     const result = await handleToolCall("memory_recall", { query: "local" }, localKv);
-    expect(JSON.parse(result.content[0].text).results[0].content).toBe("local only");
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      format: "full", results: [{ observation: { narrative: "local only" } }],
+    });
   });
 
   it("rejects unsupported local tools when no server was reachable", async () => {
@@ -248,7 +279,7 @@ describe("@agentmemory/mcp standalone official proxy", () => {
 
     await handleToolCall("memory_sessions", {});
 
-    expect(timeoutSpy).toHaveBeenCalledWith(180_000);
+    expect(timeoutSpy).toHaveBeenCalledWith(190_000);
   });
 
   it("force-proxy refuses a local store when the server is unavailable", async () => {

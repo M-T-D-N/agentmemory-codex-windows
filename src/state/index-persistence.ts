@@ -1,5 +1,6 @@
-import { VectorPersistence, type IndexPersistenceStatus } from "./vector-persistence.js";
-export type { IndexLegStatus, IndexPersistenceStatus, VectorLoadState, VectorLoadResult, PendingReplayResult } from "./vector-persistence.js";
+import { VectorPersistence, type IndexPersistenceStatus, type VectorLoadResult, type VectorPersistenceOptions, type ManagedIndexCheckpoint } from "./vector-persistence.js";
+export { vectorBucketScope } from "./vector-persistence.js";
+export type { ManagedIndexCheckpoint, IndexLegStatus, IndexPersistenceStatus, VectorLoadState, VectorLoadResult, PendingReplayResult } from "./vector-persistence.js";
 import { createHash } from "node:crypto";
 import { SearchIndex } from "./search-index.js";
 import { VectorIndex } from "./vector-index.js";
@@ -26,7 +27,7 @@ type IndexShardManifest = {
   chars: number;
 };
 
-type IndexPersistenceOptions = {
+type IndexPersistenceOptions = VectorPersistenceOptions & {
   shardChars?: number;
   createGeneration?: () => string;
 };
@@ -79,23 +80,71 @@ export class IndexPersistence {
   private persistedContent = new Map<string, { fingerprint: string; manifest: IndexShardManifest }>();
   private persistedBm25Revision: number | undefined;
 
+  private readonly kv: StateKV;
+  private readonly bm25: SearchIndex | null;
+  private readonly options: IndexPersistenceOptions;
+  private closing = false;
+  private closeInterference = false;
+  private loading = 0;
+  private closingResult?: Promise<ManagedIndexCheckpoint>;
+
+  constructor(kv: StateKV, vectors: VectorIndex | null, options?: IndexPersistenceOptions);
+  constructor(kv: StateKV, keyword: SearchIndex, vectors: VectorIndex | null, options?: IndexPersistenceOptions);
   constructor(
-    private kv: StateKV,
-    private bm25: SearchIndex,
-    vector: VectorIndex | null,
-    private options: IndexPersistenceOptions = {},
-  ) { this.vectorPersistence = new VectorPersistence(kv, vector); }
+    kv: StateKV,
+    index: VectorIndex | SearchIndex | null,
+    vectorOrOptions: VectorIndex | IndexPersistenceOptions | null = null,
+    options: IndexPersistenceOptions = {},
+  ) {
+    this.kv = kv;
+    if (index instanceof SearchIndex) {
+      this.bm25 = index;
+      this.options = options;
+      this.vectorPersistence = new VectorPersistence(kv, vectorOrOptions as VectorIndex | null, options);
+    } else {
+      this.bm25 = null;
+      this.options = (vectorOrOptions as IndexPersistenceOptions | null) ?? {};
+      this.vectorPersistence = new VectorPersistence(kv, index, this.options);
+    }
+  }
+
+  isRecoveryPaused() { return this.vectorPersistence.isRecoveryPaused(); }
+  recoveryPauseReason() { return this.vectorPersistence.recoveryPauseReason(); }
+  prepareBackfill(loaded: VectorLoadResult | null, forceFull = false) { return this.vectorPersistence.prepareBackfill(loaded, forceFull); }
+  beginBackfill() { return this.vectorPersistence.beginBackfill(); }
+  completeBackfill(covered?: () => boolean) { return this.vectorPersistence.completeBackfill(covered); }
+
+  checkpointForManagedClose(deadline: number): Promise<ManagedIndexCheckpoint> {
+    if (!this.options.managedClose || !this.bm25) return this.vectorPersistence.checkpointForManagedClose(deadline);
+    if (this.closingResult) return this.closingResult;
+    this.closing = true;
+    this.stop();
+    const revision = this.bm25.revision;
+    // The owner flushes and drains the keyword writer before sealing. An unfinished
+    // keyword generation cannot be covered by the vector writer's acknowledgements.
+    const keywordPending = this.saving || !!this.pendingSave || this.loading > 0 ||
+      (this.persistedBm25Revision !== revision && (revision !== 0 || this.persistedContent.size > 0));
+    this.closingResult = this.vectorPersistence.checkpointForManagedClose(deadline).then(result => {
+      if (result.kind === "unknown" || result.kind === "hold") return result;
+      if (keywordPending) return { kind: "unknown", reason: "not_quiesced" } as const;
+      if (this.closeInterference || this.bm25?.revision !== revision) return { kind: "unknown", reason: "interference" } as const;
+      return result;
+    });
+    return this.closingResult;
+  }
 
   status(): IndexPersistenceStatus { return this.vectorPersistence.status(); }
   replayPendingLog(expectedDimensions = 0) { return this.vectorPersistence.replayPendingLog(expectedDimensions); }
   readBackfillMarker() { return this.vectorPersistence.readBackfillMarker(); }
-  markBackfillSince(since: string) { return this.vectorPersistence.markBackfillSince(since); }
+  markBackfillSince(since: string | null) { return this.vectorPersistence.markBackfillSince(since); }
   clearBackfillMarker() { return this.vectorPersistence.clearBackfillMarker(); }
   flushPendingLog() { return this.vectorPersistence.flushPendingLog(); }
 
   scheduleSave(): void {
+    if (this.closing) { this.closeInterference = true; return; }
     if (this.stopped) return;
     this.vectorPersistence.scheduleSave();
+    if (!this.bm25) return;
     this.retryAttempts = 0;
     this.reserveSave(DEBOUNCE_MS);
   }
@@ -110,6 +159,8 @@ export class IndexPersistence {
   }
 
   async save(options: { requireSuccess?: boolean } = {}): Promise<void> {
+    if (this.closing) { this.closeInterference = true; throw new Error("Managed index checkpoint is sealed"); }
+    if (!this.bm25) return this.vectorPersistence.save(options);
     if (this.timer) { clearTimeout(this.timer); this.timer = null; }
     this.retryAttempts = 0;
     const outcomes = await Promise.allSettled([
@@ -157,6 +208,7 @@ export class IndexPersistence {
   }
 
   private async saveCurrent(): Promise<void> {
+    if (!this.bm25) return;
     const persisted = this.persistedContent.get(BM25_MANIFEST_KEY);
     const revision = this.persistedBm25Revision;
     if (revision === undefined || revision !== this.bm25.revision || !persisted || persisted.manifest.obsoleteShards?.length ||
@@ -168,28 +220,22 @@ export class IndexPersistence {
     }
   }
 
-  async load(): Promise<{
-    bm25: SearchIndex | null;
-    vector: VectorIndex | null;
-    state: import("./vector-persistence.js").VectorLoadState;
-    savedAt: string | null;
-    expectedCount?: number;
-  }> {
+  async load(): Promise<VectorLoadResult & { bm25: SearchIndex | null }> {
+    if (this.closing) { this.closeInterference = true; throw new Error("Managed index checkpoint is sealed"); }
+    if (!this.bm25) return { ...await this.vectorPersistence.load(), bm25: null };
+    this.loading++;
     this.persistedBm25Revision = undefined;
     try {
       let bm25: SearchIndex | null = null;
-      let vector: VectorIndex | null = null;
-
       const bm25Data = await this.loadBm25Data();
       if (bm25Data && typeof bm25Data === "string") {
         bm25 = SearchIndex.deserialize(bm25Data);
       }
 
       const loaded = await this.vectorPersistence.load();
-      vector = loaded.vector;
-
-      return { ...loaded, bm25, vector };
+      return { ...loaded, bm25 };
     } finally {
+      this.loading--;
       this.persistedBm25Revision = undefined;
     }
   }

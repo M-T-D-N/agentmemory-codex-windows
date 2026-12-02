@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory = $true)][string]$ReleaseRoot,
     [Parameter(Mandatory = $true)][string]$InstallRoot,
     [Parameter(Mandatory = $true)][string]$WorkspaceRoot,
@@ -14,6 +14,7 @@
     [switch]$Fresh,
     [switch]$ActivatePrepared,
     [string]$MaintenancePlanPath = '',
+    [string]$RetirementScopePath = '',
     [switch]$EvidenceUtf8,
     [string]$EvidenceIdentityPath = ''
 )
@@ -398,8 +399,51 @@ function Get-NormalizedStringSha256 {
     }
 }
 
+function Get-CutoverProcessRoles {
+    param($ExpectedManifest)
+    $roles = @('daemon','engine','worker')
+    if (!$ExpectedManifest.PSObject.Properties['source_hashes']) { return $roles }
+    $hashes = $ExpectedManifest.source_hashes
+    $key = 'bin\agentmemory-native-worker.exe'
+    $split = if ($hashes -is [Collections.IDictionary]) { $hashes.Contains($key) } else { $null -ne $hashes.PSObject.Properties[$key] }
+    if ($split) { $roles += @('state_worker','http_worker') }
+    return $roles
+}
+
+function Test-OwnedCutoverCandidateRun {
+    param([string]$Root, $State, [string]$PreviousRunId, [DateTime]$StartedAfterUtc,
+          $ExpectedManifest, $InstalledManifest, [hashtable]$Processes)
+    try {
+        $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+        if (-not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFullPath([string]$State.root).TrimEnd('\'),$rootPath) -or
+            $State.status -cne 'active' -or $State.run_id -isnot [string] -or [string]::IsNullOrWhiteSpace($State.run_id) -or $State.run_id -ceq $PreviousRunId) { return $false }
+        foreach ($name in @('install_nonce','release_revision','package_relative_path','node_path')) {
+            if ([string]::IsNullOrWhiteSpace([string]$ExpectedManifest.$name) -or [string]$InstalledManifest.$name -cne [string]$ExpectedManifest.$name) { return $false }
+        }
+        if ($ExpectedManifest.PSObject.Properties['release_manifest_sha256'] -and
+            [string]$InstalledManifest.release_manifest_sha256 -ine [string]$ExpectedManifest.release_manifest_sha256) { return $false }
+        if (-not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFullPath([string]$State.daemon.script_path),(Join-Path $rootPath 'scripts\agentmemory-daemon.ps1'))) { return $false }
+        $paths=@{daemon=(Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe');engine=(Join-Path $rootPath 'bin\iii.exe');state_worker=(Join-Path $rootPath 'bin\iii-state.exe');http_worker=(Join-Path $rootPath 'bin\iii-http.exe');worker=[string]$ExpectedManifest.node_path}
+        foreach ($role in @(Get-CutoverProcessRoles $ExpectedManifest)) {
+            $recorded=$State.$role; $actual=$Processes[$role]
+            if ($null -eq $recorded -or $null -eq $actual -or [int]$recorded.pid -le 0 -or [int]$recorded.pid -ne [int]$actual.pid -or $actual.has_exited) { return $false }
+            $recordedTime=$recorded.creation_date
+            if ($recordedTime -is [DateTime] -or $recordedTime -is [DateTimeOffset]) { $recordedTime=$recordedTime.ToUniversalTime().ToString('o') }
+            $created=[DateTimeOffset]::MinValue; $liveCreated=[DateTimeOffset]::MinValue
+            if (-not [DateTimeOffset]::TryParseExact([string]$recordedTime,'o',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$created) -or
+                -not [DateTimeOffset]::TryParseExact([string]$actual.creation_date,'o',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$liveCreated) -or
+                $created.UtcDateTime.Ticks -ne $liveCreated.UtcDateTime.Ticks -or $created.UtcDateTime -lt $StartedAfterUtc.ToUniversalTime()) { return $false }
+            foreach ($path in @([string]$recorded.executable_path,[string]$actual.executable_path)) {
+                if (-not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFullPath($path),[IO.Path]::GetFullPath($paths[$role]))) { return $false }
+            }
+        }
+        return $true
+    } catch { return $false }
+}
+
 function Wait-OwnedCutoverReadiness {
-    param([string]$Root, [string]$RuntimeStatePath, [string]$PreviousRunId)
+    param([string]$Root, [string]$RuntimeStatePath, [string]$PreviousRunId,
+          [Parameter(Mandatory)][DateTime]$StartedAfterUtc, [Parameter(Mandatory)]$ExpectedManifest)
     $deadline = [DateTime]::UtcNow.AddSeconds(780)
     do {
         Start-Sleep -Milliseconds 500
@@ -407,14 +451,22 @@ function Wait-OwnedCutoverReadiness {
         try {
             $state = Get-Content -Encoding UTF8 -Raw -LiteralPath $RuntimeStatePath | ConvertFrom-Json
             $fresh = [IO.Path]::GetFullPath([string]$state.root) -eq $Root -and -not [string]::IsNullOrWhiteSpace([string]$state.run_id) -and [string]$state.run_id -ne $PreviousRunId
+            $created=[DateTimeOffset]::MinValue; $daemonCreated=$state.daemon.creation_date
+            if ($daemonCreated -is [DateTime] -or $daemonCreated -is [DateTimeOffset]) { $daemonCreated=$daemonCreated.ToUniversalTime().ToString('o') }
+            $fresh = $fresh -and [DateTimeOffset]::TryParseExact([string]$daemonCreated,'o',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$created) -and $created.UtcDateTime -ge $StartedAfterUtc.ToUniversalTime()
             if ($fresh -and [string]$state.status -eq 'failed') {
                 $startupFailure = [string]$state.error_message
                 if ([string]::IsNullOrWhiteSpace($startupFailure)) { $startupFailure = 'The owned runtime reported a failed startup.' }
             }
             elseif ($fresh -and [string]$state.status -eq 'active') {
-                $engine = Get-Process -Id ([int]$state.engine.pid) -ErrorAction Stop
-                $worker = Get-Process -Id ([int]$state.worker.pid) -ErrorAction Stop
-                $healthy = -not $engine.HasExited -and -not $worker.HasExited
+                $processes=@{}
+                foreach ($role in @(Get-CutoverProcessRoles $ExpectedManifest)) {
+                    $process=Get-Process -Id ([int]$state.$role.pid) -ErrorAction Stop
+                    try { $processes[$role]=[pscustomobject]@{pid=$process.Id;has_exited=$process.HasExited;creation_date=$process.StartTime.ToUniversalTime().ToString('o');executable_path=$process.Path} }
+                    finally { $process.Dispose() }
+                }
+                $installedNow=Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $Root 'config\install-manifest.json') | ConvertFrom-Json
+                $healthy=Test-OwnedCutoverCandidateRun -Root $Root -State $state -PreviousRunId $PreviousRunId -StartedAfterUtc $StartedAfterUtc -ExpectedManifest $ExpectedManifest -InstalledManifest $installedNow -Processes $processes
             }
         } catch { $healthy = $false }
         if ($startupFailure) { throw "AgentMemory failed during cutover startup: $startupFailure" }
@@ -472,6 +524,15 @@ function Set-ObjectProperty {
     }
 }
 
+function Set-InstalledNodeIdentity {
+    param([Parameter(Mandatory = $true)]$Manifest,
+          [Parameter(Mandatory = $true)]$Identity,
+          [Parameter(Mandatory = $true)][string]$NodePath)
+    Assert-AgentMemoryInstallNodeIdentity -Identity $Identity -NodePath $NodePath
+    Set-ObjectProperty -Object $Manifest -Name 'node_path' -Value $Identity.Path
+    Set-ObjectProperty -Object $Manifest -Name 'node_version' -Value $Identity.Version
+}
+
 function ConvertTo-WindowsManifestPath {
     param([Parameter(Mandatory = $true)][string]$Path)
     return $Path.Replace('/', '\')
@@ -500,6 +561,112 @@ function Test-ExistingPackageMatchesRelease {
         if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash -ne $expected[$relative]) { return $false }
     }
     return $true
+}
+
+function Initialize-CutoverAdapterFile {
+    if ('AgentMemoryCutoverAdapterFile' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class AgentMemoryCutoverAdapterFile {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Info {
+        public uint attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME creation, access, write;
+        public uint volume, sizeHigh, sizeLow, links, indexHigh, indexLow;
+    }
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle h, out Info info);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint GetFinalPathNameByHandle(SafeFileHandle h, StringBuilder path, uint size, uint flags);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle CreateFile(string path, uint rights, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle h, int kind, ref byte value, uint size);
+
+    static string Verify(FileStream file, string path, string sha) {
+        Info info;
+        if (!GetFileInformationByHandle(file.SafeFileHandle, out info)) throw new Win32Exception();
+        var final = new StringBuilder(32768);
+        uint n = GetFinalPathNameByHandle(file.SafeFileHandle, final, (uint)final.Capacity, 0);
+        if (n == 0 || n >= final.Capacity) throw new IOException("Adapter file physical path unavailable.");
+        string name = final.ToString();
+        if (name.StartsWith(@"\\?\UNC\")) name = @"\\" + name.Substring(8);
+        else if (name.StartsWith(@"\\?\")) name = name.Substring(4);
+        if (info.links != 1 || (info.indexLow == 0 && info.indexHigh == 0) || (info.attributes & (uint)(FileAttributes.ReparsePoint|FileAttributes.Directory)) != 0 ||
+            !string.Equals(name, Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Adapter file is shared or redirected: " + path);
+        file.Position = 0;
+        using (var digest = SHA256.Create()) {
+            if (!string.Equals(BitConverter.ToString(digest.ComputeHash(file)).Replace("-",""), sha, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Adapter file content changed: " + path);
+        }
+        return info.volume + ":" + info.indexHigh + ":" + info.indexLow + ":" + info.creation.dwHighDateTime + ":" + info.creation.dwLowDateTime;
+    }
+
+    public static string CopyNew(string source, string path, string sha) {
+        using (var input = File.OpenRead(source))
+        using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)) {
+            input.CopyTo(output);
+            output.Flush(true);
+            return Verify(output, path, sha);
+        }
+    }
+
+    public static void RemoveCreated(string path, string id, string sha) {
+        // OPEN_EXISTING, OPEN_REPARSE_POINT, GENERIC_READ | DELETE, share read only.
+        using (var h = CreateFile(path, 0x80010000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
+            if (h.IsInvalid) throw new Win32Exception();
+            using (var file = new FileStream(h, FileAccess.Read)) {
+                if (Verify(file, path, sha) != id) throw new IOException("Adapter file identity changed: " + path);
+                byte remove = 1;
+                if (!SetFileInformationByHandle(h, 4, ref remove, 1)) throw new Win32Exception();
+            }
+        }
+    }
+}
+'@
+}
+
+function Copy-CutoverAdapterFile {
+    param([string]$Root, [string]$Payload, $File, $Before, $Added)
+    $relative = [string]$File.path
+    if ($relative -cnotmatch '^(scripts|src|bin|licenses)/' -or $relative -match '[:\\]|(^|/)\.{1,2}(/|$)|[. ](/|$)|//') {
+        throw "Invalid adapter file path: $relative"
+    }
+    $destination = Join-Path $Root (ConvertTo-WindowsManifestPath $relative)
+    $source = Join-Path $Payload (ConvertTo-WindowsManifestPath $relative)
+    $parent = Split-Path -Parent $destination
+    $ancestor = $parent
+    while (-not [IO.Directory]::Exists($ancestor)) { $ancestor = Split-Path -Parent $ancestor }
+    Assert-AgentMemoryRetentionPath $ancestor
+    [void][IO.Directory]::CreateDirectory($parent)
+    Assert-AgentMemoryRetentionPath $parent
+    if ($Before.Contains($relative)) {
+        Assert-AgentMemoryRetentionPath $destination
+        Copy-FileWhenChanged -Source $source -Destination $destination
+        return
+    }
+    # Record attempted ownership before CreateNew. Unknown/partial/racing copies must be preserved.
+    $entry = [pscustomobject]@{ path = $destination; sha256 = [string]$File.sha256; id = $null }
+    $Added.Add($entry)
+    Initialize-CutoverAdapterFile
+    $entry.id = [AgentMemoryCutoverAdapterFile]::CopyNew($source, $destination, $entry.sha256)
+}
+
+function Undo-CutoverAdapterAdditions {
+    param($Added)
+    foreach ($entry in $Added) {
+        if (-not $entry.id) { throw "Candidate adapter file ownership was not established: $($entry.path)" }
+        Assert-AgentMemoryRetentionPath $entry.path
+        [AgentMemoryCutoverAdapterFile]::RemoveCreated($entry.path, $entry.id, $entry.sha256)
+        if (Test-Path -LiteralPath $entry.path) { throw "Candidate adapter path still exists: $($entry.path)" }
+    }
 }
 
 function Copy-FileWhenChanged {
@@ -576,59 +743,144 @@ function Get-OwnedTaskRegistrations {
     return @($registrations)
 }
 
+function Get-OwnedInstallSidForCutover {
+    param([Parameter(Mandatory)][string]$Root,
+          [Parameter(Mandatory)]$Installed,
+          [Parameter(Mandatory)][object[]]$Registrations)
+
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($sid -notmatch '^S-1-\d+(?:-\d+)+$' -or
+        ($Installed.schema_version -isnot [int] -and $Installed.schema_version -isnot [long]) -or $Installed.schema_version -ne 3) {
+        throw 'Installation owner identity is unproven.'
+    }
+    $recordedSid = $Installed.PSObject.Properties['owner_sid']
+    if ($recordedSid -and ($recordedSid.Value -isnot [string] -or $recordedSid.Value -cne $sid)) {
+        throw 'Recorded installation owner SID differs from the current user.'
+    }
+    $owner = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $Root '.agentmemory-install-owner.json') | ConvertFrom-Json
+    Assert-AgentMemorySnapshotIdentityObjects -InstallRoot $Root -Nonce $Installed.install_nonce -Live $Installed -Owner $owner -SnapshotManifest $Installed -SnapshotOwner $owner
+    if ($recordedSid) { return $sid }
+    if ($Registrations.Count -ne 2) { throw 'Both managed task registrations are required to establish the installation owner.' }
+    foreach ($name in @('task-registration.json', 'watchdog-task-registration.json')) {
+        $registration = @($Registrations | Where-Object Name -CEQ $name)
+        if ($registration.Count -ne 1) { throw 'Managed task registration identity is missing or ambiguous.' }
+        [void](Get-OwnedTaskForCutover -Root $Root -Registration $registration[0])
+    }
+    return $sid
+}
+
+function Open-OwnedWatchdogLockForCutover {
+    param([string]$Root, $Registration)
+    $task = Get-OwnedTaskForCutover -Root $Root -Registration $Registration
+    if ([string]$task.State -cne 'Ready') { throw 'The owned watchdog task is not Ready; cutover was withheld.' }
+    $path = Join-Path $Root 'data\watchdog.lock'
+    Assert-AgentMemoryRetentionPath (Split-Path -Parent $path)
+    if (Test-Path -LiteralPath $path) { Assert-AgentMemoryRetentionPath $path }
+    $held = $null
+    try {
+        try { $held = [IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch { throw 'The owned watchdog lock is unavailable; cutover was withheld.' }
+        Assert-AgentMemoryRetentionPath $path
+        $task = Get-OwnedTaskForCutover -Root $Root -Registration $Registration
+        if ([string]$task.State -cne 'Ready') { throw 'The owned watchdog task is not Ready; cutover was withheld.' }
+        $result = $held; $held = $null
+        return $result
+    } finally { if ($held) { $held.Dispose() } }
+}
+
 function Stop-OwnedRuntimeForCutover {
     param(
         [Parameter(Mandatory = $true)][string]$Root,
-        [Parameter(Mandatory = $true)][object[]]$Registrations
+        [Parameter(Mandatory = $true)][object[]]$Registrations,
+        [hashtable]$WatchdogLease = $null
     )
 
     # Capture the original run before stop scripts or Job close can replace state.
     $runtimeStatePath = Join-Path $Root 'data\runtime-state.json'
     if (-not (Test-Path -LiteralPath $runtimeStatePath -PathType Leaf)) { throw 'Cannot confirm AgentMemory stop without the recorded runtime state.' }
     $runtimeState = Get-Content -Encoding UTF8 -Raw -LiteralPath $runtimeStatePath | ConvertFrom-Json
+    if (-not $runtimeState.PSObject.Properties['run_id'] -or $runtimeState.run_id -isnot [string] -or [string]::IsNullOrWhiteSpace($runtimeState.run_id)) { throw 'Recorded run identity is missing; cutover was withheld.' }
     Import-Module ScheduledTasks -ErrorAction Stop
+    $watchdogRegistrations = @($Registrations | Where-Object { $_.Name -eq 'watchdog-task-registration.json' })
     $watchStopScript = Join-Path $Root 'scripts\agentmemory-watch-stop.ps1'
-    if (Test-Path -LiteralPath $watchStopScript -PathType Leaf) {
-        try { & $watchStopScript -Root $Root -TimeoutSeconds 15 } catch {
-            $watchdog = @($Registrations | Where-Object { $_.Name -eq 'watchdog-task-registration.json' })
-            if ($watchdog.Count -eq 0) { throw }
+    if ($watchdogRegistrations.Count -gt 0 -and -not (Test-Path -LiteralPath $watchStopScript -PathType Leaf)) {
+        throw 'The owned watchdog stop entrypoint is missing; cutover was withheld.'
+    }
+    if ($watchdogRegistrations.Count -gt 1) { throw 'Watchdog registration is ambiguous; cutover was withheld.' }
+    $watchdogLock = $null; $retained = $false
+    if ($WatchdogLease) {
+        if (-not $WatchdogLease.ContainsKey('root') -or -not $WatchdogLease.ContainsKey('handle') -or
+            -not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFullPath([string]$WatchdogLease.root).TrimEnd('\'),[IO.Path]::GetFullPath($Root).TrimEnd('\'))) { throw 'Watchdog lease root differs.' }
+        [void]$WatchdogLease.Remove('stopped_run')
+        $watchdogLock = $WatchdogLease.handle
+        if ($watchdogLock) {
+            if ($watchdogLock -isnot [IO.FileStream] -or -not $watchdogLock.CanRead) { throw 'Watchdog lease handle is unavailable.' }
+            $retained = $true
         }
     }
-    foreach ($registration in @($Registrations | Where-Object { $_.Name -eq 'watchdog-task-registration.json' })) {
-        $ownedTask = Get-OwnedTaskForCutover -Root $Root -Registration $registration
-        Stop-ScheduledTask -InputObject $ownedTask -ErrorAction Stop
-    }
-
-    $stopScript = Join-Path $Root 'scripts\agentmemory-stop.ps1'
-    $stopFailure = $null
-    $alreadyInactive = $runtimeState.PSObject.Properties['status'] -and $runtimeState.status -ceq 'inactive'
-    if (-not $alreadyInactive -and (Test-Path -LiteralPath $stopScript -PathType Leaf)) {
-        try { & $stopScript -Root $Root -TimeoutSeconds 30 } catch { $stopFailure = $_ }
-    }
-    if ($stopFailure) { throw "Runtime stop is unconfirmed; preserving the daemon and engine. $($stopFailure.Exception.Message)" }
-    # Port release and a successful stop command do not prove process exit.
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
     try {
-        do {
-            $runExited = Test-AgentMemoryRecordedRunExited -RuntimeState $runtimeState -Probe { param($ProcessId) Get-AgentMemoryProcessIdentity -ProcessId $ProcessId }
-            if ($runExited) { break }
-            Start-Sleep -Milliseconds 250
-        } while ([DateTime]::UtcNow -lt $deadline)
-    } catch {
-        if ($stopFailure) { throw "$($stopFailure.Exception.Message) Stop confirmation failed: $($_.Exception.Message)" }
-        throw
+        $watchdogStatePath = Join-Path $Root 'data\watchdog-state.json'
+        if ($watchdogRegistrations.Count -gt 0 -and -not $watchdogLock -and -not (Test-Path -LiteralPath $watchdogStatePath -PathType Leaf)) {
+            $watchdogLock = Open-OwnedWatchdogLockForCutover -Root $Root -Registration $watchdogRegistrations[0]
+            if (Test-Path -LiteralPath $watchdogStatePath) { throw 'Watchdog state or task changed during the idle check; cutover was withheld.' }
+        }
+        if (-not $watchdogLock -and (Test-Path -LiteralPath $watchStopScript -PathType Leaf)) {
+            & $watchStopScript -Root $Root -TimeoutSeconds 15
+        }
+        foreach ($registration in $watchdogRegistrations) { Wait-OwnedTaskReadyForCutover -Root $Root -Registration $registration }
+        if ($watchdogRegistrations.Count -gt 0 -and -not $watchdogLock) {
+            $watchdogLock = Open-OwnedWatchdogLockForCutover -Root $Root -Registration $watchdogRegistrations[0]
+        }
+        if ($WatchdogLease -and $watchdogLock) {
+            $WatchdogLease.handle = $watchdogLock; $retained = $true
+        }
+
+        $stopScript = Join-Path $Root 'scripts\agentmemory-stop.ps1'
+        $stopFailure = $null
+        $alreadyInactive = $runtimeState.PSObject.Properties['status'] -and $runtimeState.status -ceq 'inactive'
+        if (-not $alreadyInactive -and (Test-Path -LiteralPath $stopScript -PathType Leaf)) {
+            try { & $stopScript -Root $Root -TimeoutSeconds 30 } catch { $stopFailure = $_ }
+        }
+        if ($stopFailure) { throw "Runtime stop is unconfirmed; preserving the daemon and engine. $($stopFailure.Exception.Message)" }
+        # Port release and a successful stop command do not prove process exit.
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        try {
+            do {
+                $runExited = Test-AgentMemoryRecordedRunExited -RuntimeState $runtimeState -Probe { param($ProcessId) Get-AgentMemoryProcessIdentity -ProcessId $ProcessId }
+                if ($runExited) { break }
+                Start-Sleep -Milliseconds 250
+            } while ([DateTime]::UtcNow -lt $deadline)
+        } catch {
+            if ($stopFailure) { throw "$($stopFailure.Exception.Message) Stop confirmation failed: $($_.Exception.Message)" }
+            throw
+        }
+        if (-not $runExited) {
+            if ($stopFailure) { throw $stopFailure }
+            throw 'The recorded AgentMemory run did not exit before the stop confirmation timeout.'
+        }
+        $terminal = Get-Content -Encoding UTF8 -Raw -LiteralPath $runtimeStatePath | ConvertFrom-Json
+        if (@('run_id','status','terminal_reason') | Where-Object { -not $terminal.PSObject.Properties[$_] -or $terminal.$_ -isnot [string] }) { throw 'Runtime clean-stop metadata is missing or incorrectly typed; cold cutover was withheld.' }
+        if (-not $runtimeState.PSObject.Properties['run_id'] -or $terminal.run_id -cne $runtimeState.run_id -or $terminal.status -cne 'inactive' -or $terminal.terminal_reason -cnotin @('authenticated_external_stop','codex_desktop_window_absent')) { throw 'Runtime exited without a clean authenticated stop; cold cutover was withheld.' }
+        foreach ($registration in @($Registrations | Where-Object { $_.Name -eq 'task-registration.json' })) {
+            Wait-OwnedTaskReadyForCutover -Root $Root -Registration $registration
+        }
+        if ($null -ne $WatchdogLease) {
+            $WatchdogLease.stopped_run = [pscustomobject]@{root=$Root;run_id=[string]$terminal.run_id;status=[string]$terminal.status;terminal_reason=[string]$terminal.terminal_reason;exited=$true}
+        }
+    } finally {
+        if ($watchdogLock -and -not $retained) { $watchdogLock.Dispose() }
     }
-    if (-not $runExited) {
-        if ($stopFailure) { throw $stopFailure }
-        throw 'The recorded AgentMemory run did not exit before the stop confirmation timeout.'
-    }
-    $terminal = Get-Content -Encoding UTF8 -Raw -LiteralPath $runtimeStatePath | ConvertFrom-Json
-    if (@('run_id','status','terminal_reason') | Where-Object { -not $terminal.PSObject.Properties[$_] }) { throw 'Runtime clean-stop metadata is missing; cold cutover was withheld.' }
-    if (-not $runtimeState.PSObject.Properties['run_id'] -or $terminal.run_id -cne $runtimeState.run_id -or $terminal.status -cne 'inactive' -or $terminal.terminal_reason -cnotin @('authenticated_external_stop','codex_desktop_window_absent')) { throw 'Runtime exited without a clean authenticated stop; cold cutover was withheld.' }
-    foreach ($registration in @($Registrations | Where-Object { $_.Name -eq 'task-registration.json' })) {
-        $ownedTask = Get-OwnedTaskForCutover -Root $Root -Registration $registration
-        Stop-ScheduledTask -InputObject $ownedTask -ErrorAction Stop
-    }
+}
+
+function Wait-OwnedTaskReadyForCutover {
+    param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)]$Registration)
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $task = Get-OwnedTaskForCutover -Root $Root -Registration $Registration
+        if ([string]$task.State -ceq 'Ready') { return }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'The owned task did not finish normally; cutover was withheld without stopping it.'
 }
 
 function Get-OwnedTaskForCutover {
@@ -647,11 +899,15 @@ function Get-OwnedTaskForCutover {
 }
 
 function Start-OwnedTasks {
-    param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][object[]]$Registrations)
+    param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][object[]]$Registrations, [hashtable]$WatchdogLease = $null)
 
     Import-Module ScheduledTasks -ErrorAction Stop
     foreach ($registration in $Registrations) {
         $ownedTask = Get-OwnedTaskForCutover -Root $Root -Registration $registration
+        if ($WatchdogLease -and $WatchdogLease.handle) {
+            if (-not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFullPath([string]$WatchdogLease.root).TrimEnd('\'),[IO.Path]::GetFullPath($Root).TrimEnd('\'))) { throw 'Watchdog lease root differs before task start.' }
+            $WatchdogLease.handle.Dispose(); $WatchdogLease.handle = $null
+        }
         Start-ScheduledTask -InputObject $ownedTask -ErrorAction Stop
     }
 }
@@ -729,6 +985,9 @@ $automaticFresh = -not $Fresh -and -not $ActivatePrepared -and
     -not (Test-Path -LiteralPath $ownerPath) -and -not (Test-Path -LiteralPath $installManifestPath) -and
     (-not (Test-Path -LiteralPath $root) -or
         ((Test-Path -LiteralPath $root -PathType Container) -and @(Get-ChildItem -Force -LiteralPath $root).Count -eq 0))
+if ($RetirementScopePath -and ($Fresh -or $ActivatePrepared -or $automaticFresh -or $MaintenancePlanPath)) {
+    throw 'RetirementScopePath is only supported for managed automatic-retention updates, without MaintenancePlanPath.'
+}
 $requiredInputs = @($releaseManifestPath, $payload, $registry, $node)
 if (-not $Fresh -and -not $automaticFresh) { $requiredInputs += @($ownerPath, $installManifestPath) }
 foreach ($required in $requiredInputs) {
@@ -765,6 +1024,9 @@ foreach ($file in $releaseManifest.immutable_files) {
     if ($actualHash -ne [string]$file.sha256) { throw "Release payload hash mismatch: $($file.path)" }
 }
 
+. (Join-Path $payload 'scripts\agentmemory-layout.ps1')
+$installNodeIdentity = Open-AgentMemoryInstallNodeIdentity -NodePath $node
+try {
 if ($Fresh -or $ActivatePrepared -or $automaticFresh) {
     . (Join-Path $release 'Initialize-WindowsCodex.ps1')
     if ($UpstreamPackageRoot) {
@@ -796,12 +1058,21 @@ if ($Fresh -or $ActivatePrepared -or $automaticFresh) {
 }
 
 . (Join-Path $payload 'scripts\agentmemory-lifecycle.ps1')
-. (Join-Path $payload 'scripts\agentmemory-layout.ps1')
 . (Join-Path $payload 'scripts\agentmemory-upgrade-retention.ps1')
 if ($UpstreamPackageRoot) { throw 'The target is already managed; update it without upstream adoption arguments.' }
 
 $owner = Get-Content -Encoding UTF8 -Raw -LiteralPath $ownerPath | ConvertFrom-Json
-$installed = Get-Content -Encoding UTF8 -Raw -LiteralPath $installManifestPath | ConvertFrom-Json
+$installedBytes = [IO.File]::ReadAllBytes($installManifestPath)
+$installed = ConvertFrom-AgentMemoryCloseoutObjectJson ([Text.Encoding]::UTF8.GetString($installedBytes).TrimStart([char]0xfeff))
+$metadataSha = [Security.Cryptography.SHA256]::Create()
+try { $installedMetadataSha256 = [BitConverter]::ToString($metadataSha.ComputeHash($installedBytes)).Replace('-','') }
+finally { $metadataSha.Dispose() }
+Assert-AgentMemoryCloseoutMetadata -Manifest $installed -InstallRoot $root -Operation update
+$retirementOptions = @{}
+if ($RetirementScopePath) {
+    $retirementScope = Read-AgentMemoryRetirementScope -Path $RetirementScopePath -InstallRoot $root
+    $retirementOptions.AllowedRetirementPaths = @($retirementScope.allowed_paths)
+}
 $currentDataContract = Get-ManagedDataContractVersion -Manifest $installed
 if ($targetDataContract -lt $currentDataContract) {
     throw "Runtime downgrade cannot read this installation's data contract ($currentDataContract). Restore a matching pre-upgrade data backup in a separately reviewed recovery operation."
@@ -924,17 +1195,51 @@ if ($installed.PSObject.Properties['pending_upgrade_recovery'] -and $null -ne $i
 $backupId = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
 $backupRoot = Join-Path $root "backups\releases\$backupId"
 if (Test-Path -LiteralPath $backupRoot) { throw 'Release backup destination already exists.' }
-[void][System.IO.Directory]::CreateDirectory($backupRoot)
-$backupCreationTicks = (Get-Item -LiteralPath $backupRoot -Force).CreationTimeUtc.Ticks
+Assert-AgentMemoryInstallNodeIdentity -Identity $installNodeIdentity -NodePath $node
+$generatedTransientBackup = $null
 $distinctRevision = [string]$previousReleaseManifest.release_revision -cne [string]$releaseManifest.release_revision
 $cutoverLock = $null
+$cutoverWatchdogLease = @{ root = $root; handle = $null }
+$addedAdapterFiles = [Collections.Generic.List[object]]::new()
 $cutoverTouched = $false
 $candidateStartAttempted = $false
 $cutoverPhase = 'stop-and-backup'
 try {
     $cutoverLock = [IO.File]::Open((Join-Path $root 'data\startup.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    Stop-OwnedRuntimeForCutover -Root $root -Registrations $taskRegistrations
-    New-AgentMemoryColdRecovery -InstallRoot $root -BackupRoot $backupRoot -PreviousManifest $installed -IncludeData:($distinctRevision -and -not $resumeUpgrade) -ManagedRequirementsPath $managedRequirements
+    if ((Get-FileHash -LiteralPath $installManifestPath -Algorithm SHA256).Hash -ine $installedMetadataSha256) { throw 'Installation metadata changed before owned cutover.' }
+    Assert-AgentMemoryCloseoutMetadata -Manifest $installed -InstallRoot $root -Operation update
+    $cutoverOwnerSid = Get-OwnedInstallSidForCutover -Root $root -Installed $installed -Registrations $taskRegistrations
+    Stop-OwnedRuntimeForCutover -Root $root -Registrations $taskRegistrations -WatchdogLease $cutoverWatchdogLease
+    $stoppedRunProof = $cutoverWatchdogLease.stopped_run
+    try {
+        New-AgentMemoryExclusiveBackupDirectory -Path $backupRoot
+        $backupCreationTicks = (Get-Item -LiteralPath $backupRoot -Force).CreationTimeUtc.Ticks
+    } catch {
+        $allocationFailure = $_
+        try {
+            if ((Get-FileHash -LiteralPath $installManifestPath -Algorithm SHA256).Hash -ine $installedMetadataSha256) { throw 'Installation metadata changed before unchanged predecessor restart.' }
+            $runtimeStatePath = Join-Path $root 'data\runtime-state.json'
+            $restartState = Get-Content -Encoding UTF8 -Raw -LiteralPath $runtimeStatePath | ConvertFrom-Json
+            if (@('run_id','status','terminal_reason') | Where-Object { -not $restartState.PSObject.Properties[$_] -or $restartState.$_ -isnot [string] }) { throw 'Stopped run metadata is missing or incorrectly typed; restart withheld.' }
+            if ($null -eq $stoppedRunProof -or $stoppedRunProof.run_id -isnot [string] -or [string]::IsNullOrWhiteSpace($stoppedRunProof.run_id) -or
+                $stoppedRunProof.root -cne $root -or $stoppedRunProof.exited -cne $true -or $stoppedRunProof.status -cne 'inactive' -or
+                $stoppedRunProof.terminal_reason -cnotin @('authenticated_external_stop','codex_desktop_window_absent') -or
+                $restartState.run_id -cne $stoppedRunProof.run_id -or $restartState.status -cne $stoppedRunProof.status -or
+                $restartState.terminal_reason -cne $stoppedRunProof.terminal_reason) { throw 'Stopped run identity or clean terminal state changed; restart withheld.' }
+            $previousRunId = $stoppedRunProof.run_id
+            $restartAfterUtc = [DateTime]::UtcNow
+            Start-OwnedTasks -Root $root -Registrations $taskRegistrations -WatchdogLease $cutoverWatchdogLease
+            Wait-OwnedCutoverReadiness -Root $root -RuntimeStatePath $runtimeStatePath -PreviousRunId $previousRunId -StartedAfterUtc $restartAfterUtc -ExpectedManifest $installed
+        } catch {
+            throw "Release backup allocation failed; unchanged predecessor restart is unconfirmed. Preserve $backupRoot. Allocation: $($allocationFailure.Exception.Message) Restart: $($_.Exception.Message)"
+        }
+        throw "Release backup allocation failed; unchanged predecessor restarted with fresh readiness. Preserve any partial allocation at $backupRoot. Allocation: $($allocationFailure.Exception.Message)"
+    }
+    $generatedBackupFiles=New-AgentMemoryColdRecovery -InstallRoot $root -BackupRoot $backupRoot -PreviousManifest $installed -IncludeData:($distinctRevision -and -not $resumeUpgrade) -ManagedRequirementsPath $managedRequirements -PassThru
+    if ($RetirementScopePath -and (-not $distinctRevision -or $resumeUpgrade)) {
+        $generatedTransientBackup=[pscustomobject]@{path=$backupRoot;creation_ticks=$backupCreationTicks;inventory=$generatedBackupFiles}
+        Assert-AgentMemoryGeneratedTransientBackup -InstallRoot $root -Path $backupRoot -Proof $generatedTransientBackup -Manifest $installed
+    }
     $runtimeStatePath = Join-Path $root 'data\runtime-state.json'
     $previousRunId = $null
     try {
@@ -949,6 +1254,7 @@ try {
     }
     $cutoverTouched = $true
     Set-ObjectProperty -Object $installed -Name 'data_contract_version' -Value $targetDataContract
+    Set-ObjectProperty -Object $installed -Name 'owner_sid' -Value $cutoverOwnerSid
     Set-ObjectProperty -Object $installed -Name 'installation_status' -Value 'cutover'
     Write-Utf8NoBom -Path $installManifestPath -Content ($installed | ConvertTo-Json -Depth 12)
     $packageSource = [System.IO.Path]::GetFullPath((Join-Path $payload ([string]$releaseManifest.package_relative_path)))
@@ -967,21 +1273,11 @@ try {
         }
     }
     $cutoverPhase = 'copy-adapter'
-    Copy-Item -Path (Join-Path $payload 'scripts\*') -Destination (Join-Path $root 'scripts') -Recurse -Force
-    [void][System.IO.Directory]::CreateDirectory((Join-Path $root 'src'))
     foreach ($file in $releaseManifest.immutable_files) {
-        if (-not ([string]$file.path).StartsWith('src/', [StringComparison]::Ordinal)) { continue }
-        $destination = Join-Path $root (ConvertTo-WindowsManifestPath -Path ([string]$file.path))
-        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
-        Copy-Item -LiteralPath (Join-Path $payload ([string]$file.path)) -Destination $destination -Force
-    }
-    if (Test-Path -LiteralPath (Join-Path $payload 'licenses') -PathType Container) {
-        [void][System.IO.Directory]::CreateDirectory((Join-Path $root 'licenses'))
-        Copy-Item -Path (Join-Path $payload 'licenses\*') -Destination (Join-Path $root 'licenses') -Force
-    }
-    foreach ($file in @(Get-ChildItem -File -LiteralPath (Join-Path $payload 'bin'))) {
-        if ($preserveHiddenLauncher -and $file.Name -eq 'agentmemory-hidden-launcher.exe') { continue }
-        Copy-FileWhenChanged -Source $file.FullName -Destination (Join-Path $root "bin\$($file.Name)")
+        $relative = [string]$file.path
+        if ($relative -cnotmatch '^(scripts|src|bin|licenses)/') { continue }
+        if ($preserveHiddenLauncher -and $relative -ieq 'bin/agentmemory-hidden-launcher.exe') { continue }
+        Copy-CutoverAdapterFile -Root $root -Payload $payload -File $file -Before $generatedBackupFiles -Added $addedAdapterFiles
     }
     foreach ($name in @('iii-config.yaml', 'hook-spec.json', 'third-party-inputs.json', 'upstream-source.json', 'mcp-launcher-environment.json')) {
         Copy-Item -LiteralPath (Join-Path $payload "config\$name") -Destination (Join-Path $root "config\$name") -Force
@@ -1008,7 +1304,7 @@ try {
     Set-ObjectProperty -Object $installed -Name 'agentmemory_version' -Value ([string]$releaseManifest.agentmemory_version)
     Set-ObjectProperty -Object $installed -Name 'release_revision' -Value ([string]$releaseManifest.release_revision)
     Set-ObjectProperty -Object $installed -Name 'package_relative_path' -Value ([string]$releaseManifest.package_relative_path)
-    Set-ObjectProperty -Object $installed -Name 'node_path' -Value $node
+    Set-InstalledNodeIdentity -Manifest $installed -Identity $installNodeIdentity -NodePath $node
     Set-ObjectProperty -Object $installed -Name 'verified_at_utc' -Value ([DateTime]::UtcNow.ToString('o'))
     Set-ObjectProperty -Object $installed -Name 'release_manifest_sha256' -Value ((Get-FileHash -Algorithm SHA256 -LiteralPath $releaseManifestPath).Hash)
     Set-ObjectProperty -Object $installed -Name 'preserved_existing_hidden_launcher' -Value $preserveHiddenLauncher
@@ -1039,8 +1335,10 @@ try {
     }
 
     $cutoverPhase = 'start-candidate'
+    Assert-AgentMemoryInstallNodeIdentity -Identity $installNodeIdentity -NodePath $node
     $candidateStartAttempted = $true
-    Start-OwnedTasks -Root $root -Registrations $taskRegistrations
+    $candidateStartedAfterUtc = [DateTime]::UtcNow
+    Start-OwnedTasks -Root $root -Registrations $taskRegistrations -WatchdogLease $cutoverWatchdogLease
 
     # The scheduled daemon runs in the interactive user's DPAPI context and
     # writes active state only after authenticated loopback health succeeds.
@@ -1048,7 +1346,7 @@ try {
     # that CurrentUser secret, so consume the daemon's fresh readiness result.
     # Covers observed daemon bootstrap (240s), bounded engine cold-start (300s),
     # worker recovery/readiness (180s), and dispatch/cleanup (60s).
-    Wait-OwnedCutoverReadiness -Root $root -RuntimeStatePath $runtimeStatePath -PreviousRunId $previousRunId
+    Wait-OwnedCutoverReadiness -Root $root -RuntimeStatePath $runtimeStatePath -PreviousRunId $previousRunId -StartedAfterUtc $candidateStartedAfterUtc -ExpectedManifest $installed
 
     $summary.backup_root = $backupRoot
     $summary.healthy = $true
@@ -1056,7 +1354,7 @@ try {
 catch {
     $failure = $_
     if (-not $cutoverLock -or -not $cutoverTouched) { throw $failure }
-    try { Stop-OwnedRuntimeForCutover -Root $root -Registrations $taskRegistrations } catch {
+    try { Stop-OwnedRuntimeForCutover -Root $root -Registrations $taskRegistrations -WatchdogLease $cutoverWatchdogLease } catch {
         Write-CutoverOutcome -Installed $installed -InstallManifestPath $installManifestPath -OriginalFailure $failure -Phase $cutoverPhase -BackupRoot $backupRoot -Outcome 'rollback_withheld' -RestorationCompleted $false -RuntimeReady $false -RuntimeStopped $false -RestoreError $_.Exception.Message
         throw "Cutover failed and runtime stop is unconfirmed; no predecessor files were restored. Preserve data and inspect $backupRoot. $($failure.Exception.Message) Stop: $($_.Exception.Message)"
     }
@@ -1065,6 +1363,7 @@ catch {
         throw "Cutover failed after a data-contract transition or candidate start. Automatic rollback was withheld; canonical data and candidate files were preserved and the owned runtime stopped. Complete or repair a compatible release, or review recovery using $backupRoot. $($failure.Exception.Message)"
     }
     Invoke-RollbackRestoration -OriginalFailure $failure -Phase $cutoverPhase -BackupRoot $backupRoot -Installed $installed -InstallManifestPath $installManifestPath -Action {
+    Undo-CutoverAdapterAdditions $addedAdapterFiles
     $scriptsBackup = Join-Path $backupRoot 'scripts'
     if (Test-Path -LiteralPath $scriptsBackup) {
         Copy-Item -Path (Join-Path $scriptsBackup '*') -Destination (Join-Path $root 'scripts') -Recurse -Force
@@ -1079,13 +1378,10 @@ catch {
     $srcBackup = Join-Path $backupRoot 'src'
     $licensesBackup = Join-Path $backupRoot 'licenses'
     if (Test-Path -LiteralPath $licensesBackup) {
-        Copy-Item -Path (Join-Path $licensesBackup '*') -Destination (Join-Path $root 'licenses') -Force
+        Copy-Item -Path (Join-Path $licensesBackup '*') -Destination (Join-Path $root 'licenses') -Recurse -Force
     }
     if (Test-Path -LiteralPath $srcBackup) {
         Copy-Item -Path (Join-Path $srcBackup '*') -Destination (Join-Path $root 'src') -Recurse -Force
-    }
-    elseif (Test-Path -LiteralPath $hiddenLauncherSourcePath -PathType Leaf) {
-        Remove-Item -LiteralPath $hiddenLauncherSourcePath -Force
     }
     foreach ($relative in @('config\iii-config.yaml', 'config\hook-spec.json', 'config\third-party-inputs.json', 'config\upstream-source.json', 'config\mcp-launcher-environment.json', 'config\codex-workspace.json', 'config\codex-hooks.json', 'config\managed-requirements.toml', 'config\install-manifest.json', 'config\install-state.json')) {
         $backup = Join-Path $backupRoot $relative
@@ -1103,11 +1399,12 @@ catch {
     }
     $restored = Get-Content -Encoding UTF8 -Raw -LiteralPath $installManifestPath | ConvertFrom-Json
     try {
-        Start-OwnedTasks -Root $root -Registrations $taskRegistrations
-        Wait-OwnedCutoverReadiness -Root $root -RuntimeStatePath $runtimeStatePath -PreviousRunId $previousRunId
+        $restoredStartedAfterUtc = [DateTime]::UtcNow
+        Start-OwnedTasks -Root $root -Registrations $taskRegistrations -WatchdogLease $cutoverWatchdogLease
+        Wait-OwnedCutoverReadiness -Root $root -RuntimeStatePath $runtimeStatePath -PreviousRunId $previousRunId -StartedAfterUtc $restoredStartedAfterUtc -ExpectedManifest $restored
     } catch {
         $restartFailure = $_.Exception.Message; $stopped = $false
-        try { Stop-OwnedRuntimeForCutover -Root $root -Registrations $taskRegistrations; $stopped = $true } catch { $restartFailure += " Stop unconfirmed: $($_.Exception.Message)" }
+        try { Stop-OwnedRuntimeForCutover -Root $root -Registrations $taskRegistrations -WatchdogLease $cutoverWatchdogLease; $stopped = $true } catch { $restartFailure += " Stop unconfirmed: $($_.Exception.Message)" }
         Write-CutoverOutcome -Installed $restored -InstallManifestPath $installManifestPath -OriginalFailure $failure -Phase $cutoverPhase -BackupRoot $backupRoot -Outcome 'rollback_failed' -RestorationCompleted $true -RuntimeReady $false -RuntimeStopped $stopped -RestoreError $restartFailure
         throw "Cutover failed; predecessor files restored but restart failed. Original ($cutoverPhase): $($failure.Exception.Message) Restore: $restartFailure"
     }
@@ -1115,6 +1412,7 @@ catch {
     throw "AgentMemory cutover failed; owned predecessor files restored and fresh readiness confirmed. Backup: $backupRoot. Original ($cutoverPhase): $($failure.Exception.Message)"
 }
 finally {
+    if ($cutoverWatchdogLease.handle) { $cutoverWatchdogLease.handle.Dispose(); $cutoverWatchdogLease.handle = $null }
     if ($cutoverLock) { $cutoverLock.Dispose() }
 }
 
@@ -1128,6 +1426,10 @@ $maintenanceHelper = Join-Path $payload 'scripts\Complete-ReleaseBackupReview.ps
 try {
     . $maintenanceHelper
     if ($distinctRevision) {
+        $coldRecovery = Read-AgentMemoryColdRecoveryDirectory -Path $recoveryBackupRoot -Nonce $installed.install_nonce
+        foreach ($name in @('release_revision', 'data_contract_version', 'package_relative_path')) {
+            if ($coldRecovery.$name -cne $previousReleaseManifest.$name) { throw 'Cold recovery differs from the actual predecessor; compaction was withheld.' }
+        }
         $compaction = Compress-CompletedReleaseBackup -InstallRoot $root -BackupRoot $recoveryBackupRoot -CreationTicks (Get-Item -LiteralPath $recoveryBackupRoot -Force).CreationTimeUtc.Ticks
         $summary.backup_archive = $compaction.archive
         $summary.backup_compacted = $compaction.compacted
@@ -1148,6 +1450,9 @@ try {
         if ($installed.PSObject.Properties['upgrade_retention'] -and $installed.upgrade_retention.PSObject.Properties['pinned_paths']) {
             $retention | Add-Member -NotePropertyName 'pinned_paths' -NotePropertyValue @($installed.upgrade_retention.pinned_paths)
         }
+        if ($installed.PSObject.Properties['upgrade_retention'] -and $installed.upgrade_retention.PSObject.Properties['source_preservations']) {
+            $retention | Add-Member -NotePropertyName 'source_preservations' -NotePropertyValue @($installed.upgrade_retention.source_preservations)
+        }
         Set-ObjectProperty -Object $installed -Name 'upgrade_retention' -Value $retention
         $installed.PSObject.Properties.Remove('pending_upgrade_recovery')
         Write-Utf8NoBom -Path $installManifestPath -Content ($installed | ConvertTo-Json -Depth 12)
@@ -1159,7 +1464,7 @@ try {
         if ($MaintenancePlanPath) {
             $summary.release_backup_closeout = Complete-ReleaseBackupReview -InstallRoot $root -Review $summary.release_backup_retention_review -DecisionPath $MaintenancePlanPath -Execute
         } else {
-            $summary.release_backup_closeout = Complete-AgentMemoryAutomaticRetention -InstallRoot $root -CurrentManifest $installed -TransientBackup:$(if ($distinctRevision -and -not $resumeUpgrade) { '' } else { $backupRoot })
+            $summary.release_backup_closeout = Complete-AgentMemoryAutomaticRetention -InstallRoot $root -CurrentManifest $installed -TransientBackup:$(if ($distinctRevision -and -not $resumeUpgrade) { '' } else { $backupRoot }) -GeneratedTransientBackup $generatedTransientBackup @retirementOptions
             if ($summary.release_backup_closeout.status -eq 'disposed') {
                 $reviewPins = @()
                 if ($installed.upgrade_retention.PSObject.Properties['pinned_paths']) { $reviewPins = @($installed.upgrade_retention.pinned_paths) }
@@ -1170,6 +1475,7 @@ try {
     } else {
         # A same-revision reinstall before the first upgrade has no predecessor to infer.
         $protected = @((Join-Path $root 'data'),(Join-Path $root 'config'),(Split-Path -Parent $newPackageRoot))
+        if ($RetirementScopePath) { Assert-AgentMemoryGeneratedTransientBackup -InstallRoot $root -Path $backupRoot -Proof $generatedTransientBackup -Manifest $installed }
         $recycled = Invoke-AgentMemoryRetentionRecycle -Path $backupRoot -ProtectedPaths $protected
         $summary.backup_root = $null
         $summary.release_backup_closeout = [ordered]@{ status = 'protected_only'; recycled = @($recycled); retained = $protected; unresolved = @() }
@@ -1185,7 +1491,7 @@ if ($summary.release_backup_closeout.status -in @('disposed','protected_only')) 
         $privateHelper = Join-Path $payload 'scripts\Complete-PackageCloseout.ps1'
         if (Test-Path -LiteralPath $privateHelper -PathType Leaf) {
             . $privateHelper
-            $summary.private_package_closeout = Complete-AgentMemoryPrivatePackageCloseout -InstallRoot $root -ReleaseRoot $release
+            $summary.private_package_closeout = Complete-AgentMemoryPrivatePackageCloseout -InstallRoot $root -ReleaseRoot $release @retirementOptions
         } else {
             $privateQualification = Join-Path (Split-Path -Parent $release) 'qualification.json'
             if ($installed.PSObject.Properties['private_package_retention'] -or
@@ -1199,3 +1505,6 @@ if ($summary.release_backup_closeout.status -in @('disposed','protected_only')) 
 }
 $summary | ConvertTo-Json -Depth 32
 if ($summary.release_backup_closeout.status -eq 'incomplete' -or $summary.private_package_closeout.status -eq 'incomplete') { exit 1 }
+} finally {
+    $installNodeIdentity.Handle.Dispose()
+}

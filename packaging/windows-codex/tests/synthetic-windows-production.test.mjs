@@ -99,8 +99,8 @@ test('production boundary rejects synthetic promotion and missing/changed candid
   }));
 });
 
-test('actual producer sequencing and cleanup execute only supplied fake effects and remain synthetic',()=>scoped(async root=>{
-  const f=fixture(root),p=await createSyntheticWindowsProducerHarness(f.options,f.effects);
+for(const externalWorkers of [false,true])test('synthetic producer sequences and cleans up '+(externalWorkers?'external workers':'the legacy runtime'),()=>scoped(async root=>{
+  const f=fixture(root,{externalWorkers}),p=await createSyntheticWindowsProducerHarness(f.options,f.effects);
   const fresh=await p.prepareFresh({installationId:'a'});assert.equal(fresh.install_nonce,'a'.repeat(32));f.states.get('a').closed=true;
   await p.runScenario(f.spec('fresh_install','a'));await p.runScenario(f.spec('restart','a'));await p.runScenario(f.spec('managed_update','b'));await p.runScenario(f.spec('failure_recovery','f'));
   const result=await p.assemble();assert.equal(result.verification.acceptance,'synthetic_contract');assert.equal(result.production_qualified,false);
@@ -134,11 +134,13 @@ test('default installer is never treated as a failure injector and root removal 
 test('ownership protocol rejects substituted task/process/time identity rather than trusting labels',async t=>{
   for(const mutation of ['task-name','task-root','task-owner','task-args','pid','birth','parent','command','unknown-state','future','missing-role','absent-active-role','all-absent-active','task-removal'])await t.test(mutation,()=>scoped(async root=>{
     const f=fixture(root),s=f.states.get('b'),previous=f.observation(s,'inspect'),value=clone(previous),target=f.options.plan.windows_e2e.installations.b;
+    const runtimeRoles=['daemon','engine','worker'];
+    assert.doesNotThrow(()=>verifyWindowsOwnershipObservation(previous,{plan:f.options.plan,target,operation:'inspect',previous,runtimeRoles}));
     if(mutation==='task-name')value.tasks[0].name='foreign';if(mutation==='task-root')value.tasks[0].registration.working_directory='D:\\foreign';if(mutation==='task-owner')value.tasks[0].actual_action.owner_sid='S-1-5-18';if(mutation==='task-args')value.tasks[0].actual_action.arguments='other';
     if(mutation==='pid')value.processes[0].pid++;if(mutation==='birth')value.processes[0].creation_date=new Date(0).toISOString();if(mutation==='parent')value.processes[0].parent_pid++;if(mutation==='command')value.processes[0].command_sha256='f'.repeat(64);if(mutation==='unknown-state')value.processes[0].state='unknown';if(mutation==='future')value.processes[0].creation_date=new Date(Date.parse(value.observed_at_utc)+1000).toISOString();if(mutation==='missing-role')value.processes.shift();
     if(mutation==='absent-active-role')value.processes[0].state='absent';if(mutation==='all-absent-active')value.processes.forEach(p=>p.state='absent');
     let operation='inspect';if(mutation==='task-removal'){operation='cleanup-retain';value.operation=operation;value.status='retired';value.tasks_removed=['foreign'];value.root_removed=false;value.auth_retained=true;}
-    assert.throws(()=>verifyWindowsOwnershipObservation(value,{plan:f.options.plan,target,operation,previous}));
+    assert.throws(()=>verifyWindowsOwnershipObservation(value,{plan:f.options.plan,target,operation,previous,runtimeRoles}));
   }));
 });
 
@@ -159,23 +161,60 @@ test('prepared cleanup preserves truly absent tasks and cannot invent activated 
   }));
 });
 
+test('five-role observations require both live workers even with the correct manifest',()=>scoped(async root=>{
+  const f=fixture(root,{externalWorkers:true}),p=await createSyntheticWindowsProducerHarness(f.options,f.effects);
+  await p.runScenario(f.spec('managed_update','b'));
+  const target=f.options.plan.windows_e2e.installations.b;
+  const value=f.observation(f.states.get('b'),'inspect');
+  const options={plan:f.options.plan,target,operation:'inspect',runtimeRoles:['daemon','engine','worker','state_worker','http_worker']};
+  assert.doesNotThrow(()=>verifyWindowsOwnershipObservation(value,options));
+  for(const role of ['state_worker','http_worker']){
+    const incomplete=clone(value);
+    incomplete.processes=incomplete.processes.filter(process=>process.role!==role);
+    assert.throws(()=>verifyWindowsOwnershipObservation(incomplete,options),/evidence missing/);
+  }
+}));
+test('ownership proof cannot substitute a legacy manifest and hide external workers after update',()=>scoped(async root=>{
+  const f=fixture(root,{externalWorkers:true}),p=await createSyntheticWindowsProducerHarness(f.options,f.effects);
+  const target=f.options.plan.windows_e2e.installations.b;
+  f.setOwnershipFault(v=>{
+    if(v.installed_manifest_sha256===f.options.plan.manifest_sha256){
+      v.installed_manifest_sha256=target.predecessor_manifest_sha256;
+      v.processes=v.processes.filter(p=>p.role!=='state_worker'&&p.role!=='http_worker');
+    }
+  });
+  await assert.rejects(p.runScenario(f.spec('managed_update','b')),/expected lifecycle phase/);
+  assert.equal(p.status().held,true);
+}));
 test('real PowerShell ownership functions re-observe prior roles using fake probes only',()=>scoped(async root=>{
   const script=String.raw`
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($env:SYNTHETIC_OWNERSHIP_SOURCE,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'Source parse failed'}
-$selected=@('Observe-RecordedProcesses','Assert-Previous','Assert-InactiveObservation')
+$selected=@('Observe-RecordedProcesses','Assert-Previous','Assert-InactiveObservation','Get-QualificationRuntimeRoles','Assert-RuntimeProcessSet')
 foreach($name in $selected){$match=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$false));if($match.Count -ne 1){throw 'Missing pure function'};. ([scriptblock]::Create($match[0].Extent.Text))}
 $script:queries=@();$script:probeState='absent'
 function Get-RecordedProcess($Record,$Role,$C){$script:queries+=@([pscustomobject]@{role=$Role;pid=$Record.pid});if($script:probeState -eq 'identity_changed'){throw 'Recorded PID was reused'};if($script:probeState -eq 'unknown'){throw 'Synthetic probe denied'};return [pscustomobject]@{role=$Role;pid=$Record.pid;creation_date=$Record.creation_date;state=$script:probeState;parent_pid=3;command_sha256=('a'*64);executable_path='D:\synthetic\node.exe'}}
 function Same-Path($A,$B){return $A -ceq $B}
 function Must-Fail([scriptblock]$Action){$failed=$false;try{& $Action}catch{$failed=$true};if(-not $failed){throw 'Expected fail-closed rejection'}}
+$legacy=@(Get-QualificationRuntimeRoles ([pscustomobject]@{}))
+$native=@(Get-QualificationRuntimeRoles ([pscustomobject]@{'bin\iii-state.exe'='a';'bin\iii-http.exe'='b';'bin\agentmemory-native-worker.exe'='c'}))
+if ($legacy.Count -ne 3 -or $native.Count -ne 5) { throw 'Wrong manifest role coverage' }
+Must-Fail {Get-QualificationRuntimeRoles ([pscustomobject]@{'bin\iii-http.exe'='c'})}
+$i=41
+$present=@(foreach($role in $native){[ordered]@{role=$role;pid=$i++;parent_pid=41;state='present'}})
+Assert-RuntimeProcessSet $present $native $true
+Assert-RuntimeProcessSet $present[0..2] $legacy $true
+Must-Fail {Assert-RuntimeProcessSet $present $legacy $true}
+Must-Fail {Assert-RuntimeProcessSet $present[0..3] $native $true}
+$present[4].pid=$present[3].pid
+Must-Fail {Assert-RuntimeProcessSet $present $native $true}
 $old=[pscustomobject]@{role='worker';pid=42;creation_date='2026-01-01T00:00:00Z';state='present';parent_pid=3;command_sha256=('a'*64);executable_path='D:\synthetic\node.exe'}
-$previous=[pscustomobject]@{execution_id='x';installation_id='a';install_nonce='n';install_root='D:\synthetic';tasks=@();processes=@($old)}
+$previous=[pscustomobject]@{installed_manifest_sha256=('b'*64);execution_id='x';installation_id='a';install_nonce='n';install_root='D:\synthetic';tasks=@();processes=@($old)}
 $out=@(Observe-RecordedProcesses @() $previous $null)
 if($out.Count -ne 1 -or $out[0].state -ne 'absent' -or $script:queries.Count -ne 1 -or $script:queries[0].pid -ne 42){throw 'Dropped role was not explicitly observed'}
-$current=[pscustomobject]@{execution_id='x';installation_id='a';install_nonce='n';install_root='D:\synthetic';tasks=@();processes=$out}
+$current=[pscustomobject]@{installed_manifest_sha256=('b'*64);execution_id='x';installation_id='a';install_nonce='n';install_root='D:\synthetic';tasks=@();processes=$out}
 Assert-Previous $previous $current;Assert-InactiveObservation $current
 $cases=@('dropped role explicitly absent')
 $script:probeState='present';$current.processes=@(Observe-RecordedProcesses @() $previous $null);Must-Fail {Assert-InactiveObservation $current};$cases+=@('dropped role still present blocks cleanup')

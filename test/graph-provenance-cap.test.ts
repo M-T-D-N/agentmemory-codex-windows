@@ -8,6 +8,8 @@ import {
   persistGraphDelta,
   MAX_GRAPH_SOURCE_OBSERVATIONS,
 } from "../src/functions/graph.js";
+import { createGraphIndexState } from "./helpers/graph-index-state.js";
+import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
 import type { GraphEdge, GraphNode } from "../src/types.js";
 
 function mockKV() {
@@ -59,7 +61,7 @@ function edge(src: string, tgt: string, sources: string[]): GraphEdge {
 const ids = (prefix: string, n: number) =>
   Array.from({ length: n }, (_, i) => `${prefix}_${i}`);
 
-async function onlyNode(kv: ReturnType<typeof mockKV>, name: string) {
+async function onlyNode(kv: Pick<ReturnType<typeof mockKV>, "list">, name: string) {
   const all = await kv.list<GraphNode>("mem:graph:nodes");
   const hits = all.filter((n) => n.name === name);
   expect(hits.length).toBe(1);
@@ -245,7 +247,8 @@ describe("temporal graph provenance is complete", () => {
       summarize: vi.fn().mockResolvedValue(response),
     };
     const sdk = mockSdk();
-    const kv = mockKV();
+    const { kv } = createGraphIndexState();
+    await initializeGraphIndex(kv, { status: "ready" });
     registerTemporalGraphFunctions(
       sdk as never,
       kv as never,
@@ -271,7 +274,7 @@ describe("temporal graph provenance is complete", () => {
       })) as {
         success: boolean;
       };
-      expect(r.success).toBe(true);
+      expect(r).toMatchObject({ success: true });
     }
     const n = await onlyNode(kv, "Alice");
     expect(n.sourceObservationIds).toEqual(
@@ -298,7 +301,8 @@ describe("temporal graph provenance is complete", () => {
       summarize: vi.fn().mockResolvedValue(response),
     };
     const sdk = mockSdk();
-    const kv = mockKV();
+    const { kv } = createGraphIndexState();
+    await initializeGraphIndex(kv, { status: "ready" });
     registerTemporalGraphFunctions(
       sdk as never,
       kv as never,
@@ -318,7 +322,7 @@ describe("temporal graph provenance is complete", () => {
           timestamp: "2026-09-24T00:00:00Z",
         })),
       })) as { success: boolean };
-      expect(r.success).toBe(true);
+      expect(r).toMatchObject({ success: true });
     }
     const edges = await kv.list<GraphEdge>("mem:graph:edges");
     expect(edges).toHaveLength(2);

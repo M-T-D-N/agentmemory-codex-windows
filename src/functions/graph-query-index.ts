@@ -1,3 +1,4 @@
+import { isVisibleAfterReset } from "../state/graph-generation.js";
 import { runtimeDiagnosticPhase } from "../telemetry/runtime-diagnostics.js";
 import { createHash } from "node:crypto";
 import { filterCodexGraphSources } from "./observation-visibility.js";
@@ -49,6 +50,8 @@ export interface GraphQueryIndexManifest {
   // both this counter and updatedAt so same-millisecond writes cannot reuse a
   // page revision.
   revision?: number;
+  // A complete rebuild restarts revision at 1. Incremental writes retain its lineage.
+  publicationId?: string;
   // Present only when every live node/edge reference in the derived index
   // carries exact session + observation provenance. Legacy v1 indexes remain
   // fully usable for reads but fail closed for provenance-aware forget.
@@ -118,14 +121,7 @@ export function graphNodeProject(node: GraphNode): string | undefined {
     : undefined;
 }
 
-export function isVisibleAfterReset(
-  entry: { stale?: boolean; createdAt?: string },
-  resetAt?: string,
-): boolean {
-  if (entry.stale) return false;
-  if (!resetAt) return true;
-  return typeof entry.createdAt === "string" && entry.createdAt >= resetAt;
-}
+export { isVisibleAfterReset } from "../state/graph-generation.js";
 
 function graphQuerySearchText(node: GraphNode): string {
   return [
@@ -232,17 +228,40 @@ async function exactEdgeInventoryPage(
   };
 }
 
+export async function graphQueryVisibilityStable(
+  kv: StateKV,
+  archived?: ArchiveVisibility,
+  sources?: Map<string, boolean>,
+): Promise<boolean> {
+  if (archived && (await readArchiveVisibility(kv)).graphRevision !== archived.graphRevision) return false;
+  if (!sources?.size) return true;
+  const current = new Map<string, boolean>();
+  await filterCodexGraphSources(kv, [{ sourceSessionIds: [...sources.keys()] }], current);
+  return [...sources].every(([id, excluded]) => current.get(id) === excluded);
+}
+
+export function scopedGraphQueryRevision(
+  project: string, epoch: string, manifest: GraphQueryIndexManifest, archive: ArchiveVisibility,
+): string | undefined {
+  if (!manifest.publicationId || !Number.isSafeInteger(manifest.revision) || (manifest.revision ?? 0) < 1) return undefined;
+  return createHash("sha256").update(JSON.stringify([
+    project, epoch, manifest.publicationId, manifest.revision, archive.graphRevision,
+  ])).digest("hex");
+}
+
 async function validateExactEdgeInventorySnapshot(
   kv: StateKV,
   snapshot: GraphSnapshot,
   inventory: Partial<GraphQueryResult>,
   expectedManifest: GraphQueryIndexManifest,
-  archived?: ArchiveVisibility,
-  sources?: Map<string, boolean>,
+  archived: ArchiveVisibility | undefined,
+  sources: Map<string, boolean> | undefined,
+  verifyVisibilityAtEnd: boolean,
 ): Promise<Partial<GraphQueryResult>> {
   if (!inventory.edgeInventory) return inventory;
   const edgeInventoryRevision = [
     expectedManifest.updatedAt,
+    ...(expectedManifest.publicationId ? [expectedManifest.publicationId] : []),
     expectedManifest.revision ?? "legacy",
     snapshot.stats.totalNodes,
     snapshot.stats.totalEdges,
@@ -259,20 +278,14 @@ async function validateExactEdgeInventorySnapshot(
       manifest.version === GRAPH_QUERY_INDEX_VERSION &&
       manifest.shardCount === GRAPH_QUERY_INDEX_SHARDS &&
       !manifest.dirty &&
+      manifest.publicationId === expectedManifest.publicationId &&
       manifest.revision === expectedManifest.revision &&
       manifest.updatedAt === expectedManifest.updatedAt &&
       manifest.updatedAt === snapshot.updatedAt &&
       manifest.totalNodes === snapshot.stats.totalNodes &&
       manifest.totalEdges === snapshot.stats.totalEdges,
   );
-  const archiveStable = !archived || (await readArchiveVisibility(kv)).graphRevision === archived.graphRevision;
-  let sourceStable = true;
-  if (sources) {
-    const current = new Map<string, boolean>();
-    await filterCodexGraphSources(kv, [{ sourceSessionIds: [...sources.keys()] }], current);
-    sourceStable = [...sources].every(([id, excluded]) => current.get(id) === excluded);
-  }
-  if (stable && archiveStable && sourceStable) return { ...inventory, edgeInventoryRevision };
+  if (stable && (verifyVisibilityAtEnd || await graphQueryVisibilityStable(kv, archived, sources))) return { ...inventory, edgeInventoryRevision };
   return {
     ...inventory,
     edgeInventoryRevision,
@@ -613,6 +626,7 @@ export async function queryGraphFromIndex(
   queryIndexRebuilt: boolean,
   visibility?: ArchiveVisibility,
   sourceCache = new Map<string, boolean>(),
+  verifyVisibilityAtEnd = false,
 ): Promise<GraphQueryResult> {
   const archived = visibility ?? await readArchiveVisibility(kv);
   const visibleEdge = (edge: GraphQueryEdgeRef) => !archived({ kind: "graph_edge", id: edge.id }) &&
@@ -682,6 +696,7 @@ export async function queryGraphFromIndex(
       manifest,
       archived,
       sourceCache,
+      verifyVisibilityAtEnd,
     );
     return {
       ...paginateGraph(resultNodes, resultEdges, maxDepth, limit, offset),
@@ -702,12 +717,7 @@ export async function queryGraphFromIndex(
   ].map((query) => query.toLowerCase());
   const documents = (await filterCodexGraphSources(kv, (await readAllGraphQueryDocuments(kv))
     .filter(document => !archived({ kind: "graph_node", id: document.id }))
-    .filter(
-      (document) =>
-        !snapshot.resetAt ||
-        (typeof document.createdAt === "string" &&
-          document.createdAt >= snapshot.resetAt),
-    )
+    .filter(document => isVisibleAfterReset(document, snapshot.resetAt))
     .filter((document) => !project || document.project === project)
     .filter((document) => !data.nodeType || document.type === data.nodeType)
     .filter(
@@ -730,8 +740,7 @@ export async function queryGraphFromIndex(
   const universeEdges = (await filterCodexGraphSources(kv, refs, sourceCache)).filter(
     (ref) =>
       visibleEdge(ref) &&
-      (!snapshot.resetAt ||
-        (typeof ref.createdAt === "string" && ref.createdAt >= snapshot.resetAt)) &&
+      isVisibleAfterReset(ref, snapshot.resetAt) &&
       universeIds.has(ref.sourceNodeId) &&
       universeIds.has(ref.targetNodeId) &&
       (!project || ref.project === undefined || ref.project === project),
@@ -748,6 +757,7 @@ export async function queryGraphFromIndex(
     manifest,
     archived,
     sourceCache,
+    verifyVisibilityAtEnd,
   );
   runtimeDiagnosticPhase("graph.edge_inventory", { edges: universeEdges.length, sessionsChecked: sourceCache.size });
   const pageEdgeIds = universeEdges

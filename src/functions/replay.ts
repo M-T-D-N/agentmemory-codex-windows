@@ -1,5 +1,6 @@
 import { sessionLifecycleLockKey } from "./session-lifecycle.js";
 import { registerObservationWriter } from "../state/observation-write.js";
+import { hasLegacyNativeSessionState, LEGACY_NATIVE_SESSION_HOLD, LEGACY_NATIVE_SESSION_MESSAGE } from "./legacy-native-hold.js";
 import { homedir } from "node:os";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { resolve, join } from "node:path";
@@ -27,6 +28,7 @@ import { buildSyntheticCompression } from "./compress-synthetic.js";
 import { indexRecords } from "./search.js";
 import { logger } from "../logger.js";
 import { rawFromObservationSource } from "./observation-source.js";
+import { hasObservationBodyBinding, withoutObservationBodyBinding } from "./observation-source.js";
 import { budgetImportedObservationSources } from "./observation-source-budget.js";
 
 export const MAX_FILES_DEFAULT = 200;
@@ -465,9 +467,16 @@ export function registerReplayFunctions(sdk: IIIClient, kv: StateKV): void {
         });
         const committed = await withKeyedLock(sessionLifecycleLockKey(parsed.sessionId), async () => {
           const existingRows = await kv.list<CompressedObservation>(KV.observations(parsed.sessionId));
-          const planned = budgetImportedObservationSources(incoming, existingRows);
+          const incomingIds = new Set(incoming.map(row => row.id));
+          if (existingRows.some(row => incomingIds.has(row.id) && hasObservationBodyBinding(row))) {
+            return { success: false as const, error: "Replay import would replace a locally bound observation" };
+          }
+          const planned = budgetImportedObservationSources(incoming.map(withoutObservationBodyBinding), existingRows);
           if (!planned.success) return planned;
           const existing = await kv.get<Session>(KV.sessions, parsed.sessionId);
+          if (hasLegacyNativeSessionState(existing)) {
+            return { success: false as const, code: LEGACY_NATIVE_SESSION_HOLD, error: LEGACY_NATIVE_SESSION_MESSAGE };
+          }
           const sessionRow: Session = existing ?? {
             id: parsed.sessionId,
             project: parsed.project,
@@ -480,7 +489,10 @@ export function registerReplayFunctions(sdk: IIIClient, kv: StateKV): void {
             firstPrompt,
           };
           sessionRow.id ||= parsed.sessionId;
-          sessionRow.observationCount = new Set([...existingRows.map(row => row.id), ...planned.observations.map(row => row.id)]).size;
+          const knownIds = new Set(existingRows.map(row => row.id));
+          const mergedIds = new Set([...knownIds, ...planned.observations.map(row => row.id)]);
+          const added = mergedIds.size - knownIds.size;
+          sessionRow.observationCount = mergedIds.size;
           if (parsed.endedAt > (sessionRow.endedAt || "")) sessionRow.endedAt = parsed.endedAt;
           if (sessionRow.status === "active") sessionRow.status = "completed";
           if (!sessionRow.tags?.includes("jsonl-import")) sessionRow.tags = [...(sessionRow.tags || []), "jsonl-import"];
@@ -492,7 +504,7 @@ export function registerReplayFunctions(sdk: IIIClient, kv: StateKV): void {
             const failure = results.find((result) => result.status === "rejected");
             if (failure) throw failure.reason;
           }
-          return { ...planned, sessionRow };
+          return { ...planned, sessionRow, added };
         });
         if (!committed.success) return { ...committed, imported: sessionIds.length, sessionIds, observations: observationCount };
         const { sessionRow, observations: compressed } = committed;
@@ -513,7 +525,7 @@ export function registerReplayFunctions(sdk: IIIClient, kv: StateKV): void {
             error: err instanceof Error ? err.message : String(err),
           });
         }
-        observationCount += parsed.observations.length;
+        observationCount += committed.added;
         sessionIds.push(parsed.sessionId);
 
         await deriveCrystalAndLessons(

@@ -1,5 +1,6 @@
 import { registerObservationWriter } from "../state/observation-write.js";
 import type { IIIClient } from "iii-sdk";
+import { hasObservationBodyBinding } from "./observation-source.js";
 import { markCaptureEventDeleted } from "../capture/event-record.js";
 import type {
   Session,
@@ -9,14 +10,17 @@ import type {
   Memory,
 } from "../types.js";
 import { KV } from "../state/schema.js";
-import { StateKV } from "../state/kv.js";
+import { StateKV, collectAll } from "../state/kv.js";
+import { deleteMemoryUnderLock } from "../state/memory-utils.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { unindexObservationSession } from "../state/obs-index.js";
 import { isConsolidationEnabled } from "../config.js";
 import { recordAudit } from "./audit.js";
 import { deleteAccessLog } from "./access-tracker.js";
+import { deleteFacetsForTargets } from "./facets.js";
+import { getSearchIndex, vectorIndexRemove, flushIndexSave } from "./search.js";
 import { logger } from "../logger.js";
-import { withKeyedLock } from "../state/keyed-mutex.js";
+import { withKeyedLock, withKeyedLocks } from "../state/keyed-mutex.js";
 import { sessionLifecycleLockKey } from "./session-lifecycle.js";
 import { readArchiveCleanupProtection } from "./archive.js";
 
@@ -40,6 +44,8 @@ interface EvictionStats {
   staleSessions: number;
   lowImportanceObs: number;
   capEvictions: number;
+  boundObservationsHeld: number;
+  boundSessionsHeld: number;
   expiredMemories: number;
   nonLatestMemories: number;
   dryRun: boolean;
@@ -117,8 +123,14 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
   registerObservationWriter(sdk, "mem::evict",
     async (data: { dryRun?: boolean }): Promise<EvictionStats> => {
       const dryRun = data?.dryRun ?? false;
-      const { decrementImageRef } = await import("./image-refs.js");
-
+      const { releaseImageRef } = await import("./image-refs.js");
+      let indexCleaned = false;
+      const boundObservations = new Set<string>();
+      const holdBound = (sessionId: string, row: CompressedObservation | RawObservation) => {
+        if (!hasObservationBodyBinding(row)) return false;
+        boundObservations.add(JSON.stringify([sessionId, row.id]));
+        return true;
+      };
       const configOverride = await kv
         .get<Partial<EvictionConfig>>(KV.config, "eviction")
         .catch(() => null);
@@ -129,6 +141,8 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
         staleSessions: 0,
         lowImportanceObs: 0,
         capEvictions: 0,
+        boundObservationsHeld: 0,
+        boundSessionsHeld: 0,
         expiredMemories: 0,
         nonLatestMemories: 0,
         dryRun,
@@ -149,22 +163,25 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
         const age = now - new Date(session.startedAt).getTime();
         const staleDays = cfg.staleSessionDays * MS_PER_DAY;
         if (age > staleDays && !summaryIds.has(session.id)) {
+          const observations = await kv
+            .list<CompressedObservation | RawObservation>(KV.observations(session.id))
+            .catch((err) => {
+              logger.warn("Stale session observation scan failed", {
+                sessionId: session.id,
+                error: err instanceof Error ? err.message : String(err),
+              });
+              return null;
+            });
+          if (!Array.isArray(observations)) continue;
+          if (observations.some(row => holdBound(session.id, row))) {
+            stats.boundSessionsHeld++;
+            continue;
+          }
           if (dryRun) {
             stats.staleSessions++;
           } else {
-            const observations = await kv
-              .list<CompressedObservation | RawObservation>(
-                KV.observations(session.id),
-              )
-              .catch((err) => {
-                logger.warn("Stale session observation scan failed", {
-                  sessionId: session.id,
-                  error: err instanceof Error ? err.message : String(err),
-                });
-                return null;
-              });
-            if (!observations) continue;
-
+            const sessionRevision = JSON.stringify(session);
+            const observationsRevision = JSON.stringify(observations);
             let recovered = false;
             const hasCompressedObservations = observations.some(
               isCompressedObservation,
@@ -181,10 +198,22 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
             }
 
             try {
-              await withKeyedLock(
-                sessionLifecycleLockKey(session.id),
-                () => kv.delete(KV.sessions, session.id),
-              );
+              const removed = await withKeyedLocks([sessionLifecycleLockKey(session.id), `obs:${session.id}`], async () => {
+                if (kv.hasObservationRecovery(session.id) || (await readArchiveCleanupProtection(kv))({ kind: "session", id: session.id })) return false;
+                const current = await kv.get<Session>(KV.sessions, session.id);
+                if (!current || JSON.stringify(current) !== sessionRevision) return false;
+                const currentObservations = await kv.list<CompressedObservation | RawObservation>(KV.observations(session.id));
+                if (!Array.isArray(currentObservations)) return false;
+                if (currentObservations.some(row => holdBound(session.id, row))) {
+                  stats.boundSessionsHeld++;
+                  return false;
+                }
+                if (JSON.stringify(currentObservations) !== observationsRevision) return false;
+                await kv.delete(KV.sessions, session.id);
+                await kv.delete(KV.summaryRepairs, session.id);
+                return true;
+              });
+              if (!removed) continue;
               stats.staleSessions++;
             } catch (err) {
               logger.warn("Eviction delete failed", {
@@ -229,15 +258,19 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
           const protection = await readArchiveCleanupProtection(kv);
           if (!current || !session || (session.project || "unknown") !== expectedProject
             || !isCompressedObservation(current) || JSON.stringify(current) !== JSON.stringify(selected)
+            || holdBound(selected.sessionId, current) || current.sessionId !== selected.sessionId || current.id !== selected.id
             || kv.hasObservationRecovery(selected.sessionId)
             || protection({ kind: "session", id: selected.sessionId })
             || protection({ kind: "observation", id: selected.id, sessionId: selected.sessionId })) return false;
           if (dryRun) return true;
           await markCaptureEventDeleted(kv, current);
           await kv.delete(KV.observations(current.sessionId), current.id);
+          getSearchIndex().remove(current.id);
+          vectorIndexRemove(current.id);
+          indexCleaned = true;
           await unindexObservationSession(kv, current.id).catch(() => {});
-          if (current.imageData) await decrementImageRef(kv, sdk, current.imageData);
-          if (current.imageRef && current.imageRef !== current.imageData) await decrementImageRef(kv, sdk, current.imageRef);
+          if (current.imageData) await releaseImageRef(kv, sdk, current.id, current.imageData);
+          if (current.imageRef && current.imageRef !== current.imageData) await releaseImageRef(kv, sdk, current.id, current.imageRef);
           await recordAudit(kv, "delete", "mem::evict", [current.id], {
             resource: "observation", reason, sessionId: current.sessionId, dryRun,
           });
@@ -267,78 +300,97 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
         }
       }
 
-      const memories = (await kv.list<Memory>(KV.memories)).filter(mem => !protectedArchive({ kind: "memory", id: mem.id }));
+      const memories = (await collectAll<Memory>(kv, KV.memories)).filter(mem => !protectedArchive({ kind: "memory", id: mem.id }));
       const evictedMemIds = new Set<string>();
-      for (const mem of memories) {
-        if (mem.forgetAfter) {
-          const expiry = new Date(mem.forgetAfter).getTime();
-          if (now > expiry) {
-            if (dryRun) {
-              stats.expiredMemories++;
-              evictedMemIds.add(mem.id);
-            } else {
-              try {
-                await kv.delete(KV.memories, mem.id);
+      const deletedMemIds = new Set<string>();
+      try {
+        for (const mem of memories) {
+          if (mem.forgetAfter) {
+            const expiry = new Date(mem.forgetAfter).getTime();
+            if (now > expiry) {
+              if (dryRun) {
                 stats.expiredMemories++;
                 evictedMemIds.add(mem.id);
-              } catch (err) {
-                logger.warn("Eviction delete failed", {
+              } else {
+                let deleted: Memory | null;
+                try {
+                  deleted = await deleteMemoryUnderLock<Memory>(kv, KV.memories, mem.id, async current =>
+                    Boolean(current.forgetAfter && Date.parse(current.forgetAfter) < now) &&
+                    !(await readArchiveCleanupProtection(kv))({ kind: "memory", id: mem.id }));
+                  if (!deleted) continue;
+                  deletedMemIds.add(mem.id);
+                  stats.expiredMemories++;
+                  evictedMemIds.add(mem.id);
+                } catch (err) {
+                  logger.warn("Eviction delete failed", {
+                    resource: "memory",
+                    id: mem.id,
+                    reason: "expired_memory",
+                    error: err instanceof Error ? err.message : String(err),
+                  });
+                  continue;
+                }
+                getSearchIndex().remove(mem.id);
+                vectorIndexRemove(mem.id);
+                indexCleaned = true;
+                if (deleted.imageRef) await releaseImageRef(kv, sdk, mem.id, deleted.imageRef);
+                await recordAudit(kv, "delete", "mem::evict", [mem.id], {
                   resource: "memory",
-                  id: mem.id,
                   reason: "expired_memory",
-                  error: err instanceof Error ? err.message : String(err),
+                  dryRun,
                 });
-                continue;
+                await deleteAccessLog(kv, mem.id);
               }
-              if (mem.imageRef) {
-                await decrementImageRef(kv, sdk, mem.imageRef);
-              }
-              await recordAudit(kv, "delete", "mem::evict", [mem.id], {
-                resource: "memory",
-                reason: "expired_memory",
-                dryRun,
-              });
-              await deleteAccessLog(kv, mem.id);
             }
           }
-        }
 
-        if (
-          !evictedMemIds.has(mem.id) &&
-          mem.isLatest === false &&
-          mem.createdAt
-        ) {
-          const age = now - new Date(mem.createdAt).getTime();
-          if (age > cfg.lowImportanceMaxDays * MS_PER_DAY) {
-            if (dryRun) {
-              stats.nonLatestMemories++;
-            } else {
-              try {
-                await kv.delete(KV.memories, mem.id);
+          if (
+            !evictedMemIds.has(mem.id) &&
+            mem.isLatest === false &&
+            mem.createdAt
+          ) {
+            const age = now - new Date(mem.createdAt).getTime();
+            if (age > cfg.lowImportanceMaxDays * MS_PER_DAY) {
+              if (dryRun) {
                 stats.nonLatestMemories++;
-              } catch (err) {
-                logger.warn("Eviction delete failed", {
+              } else {
+                let deleted: Memory | null;
+                try {
+                  deleted = await deleteMemoryUnderLock<Memory>(kv, KV.memories, mem.id, async current =>
+                    current.isLatest === false && now - Date.parse(current.createdAt) > cfg.lowImportanceMaxDays * MS_PER_DAY &&
+                    !(await readArchiveCleanupProtection(kv))({ kind: "memory", id: mem.id }));
+                  if (!deleted) continue;
+                  deletedMemIds.add(mem.id);
+                  stats.nonLatestMemories++;
+                } catch (err) {
+                  logger.warn("Eviction delete failed", {
+                    resource: "memory",
+                    id: mem.id,
+                    reason: "old_non_latest_memory",
+                    error: err instanceof Error ? err.message : String(err),
+                  });
+                  continue;
+                }
+                getSearchIndex().remove(mem.id);
+                vectorIndexRemove(mem.id);
+                indexCleaned = true;
+                if (deleted.imageRef) await releaseImageRef(kv, sdk, mem.id, deleted.imageRef);
+                await recordAudit(kv, "delete", "mem::evict", [mem.id], {
                   resource: "memory",
-                  id: mem.id,
                   reason: "old_non_latest_memory",
-                  error: err instanceof Error ? err.message : String(err),
+                  dryRun,
                 });
-                continue;
+                await deleteAccessLog(kv, mem.id);
               }
-              if (mem.imageRef) {
-                await decrementImageRef(kv, sdk, mem.imageRef);
-              }
-              await recordAudit(kv, "delete", "mem::evict", [mem.id], {
-                resource: "memory",
-                reason: "old_non_latest_memory",
-                dryRun,
-              });
-              await deleteAccessLog(kv, mem.id);
             }
           }
         }
+      } finally {
+        await deleteFacetsForTargets(kv, deletedMemIds);
+        if (indexCleaned) await flushIndexSave();
       }
 
+      stats.boundObservationsHeld = boundObservations.size;
       logger.info("Eviction complete", { stats });
       return { ...stats, protectedSessionsSkipped };
     },

@@ -1,4 +1,6 @@
-# LongMemEval-S Benchmark Results
+# Historical LongMemEval-S Benchmark Results
+
+This report uses historical **any-hit@k** scoring and an older input pipeline. It is not a 0.9.31 strict-recall result. See the [current evaluation and receipts](../docs/benchmarks/2026-10-28-retrieval-evaluation.md); the metrics and denominators differ.
 
 > [!CAUTION]
 > Upstream reference only. This material predates the Windows/Codex downstream,

@@ -1,3 +1,5 @@
+import { initializeCodexSourceMetadata, CodexMetadataOnlyError } from "./codex-source-metadata.js";
+import { readCodexThreadIndex } from "./codex-source-index.js";
 import { throwIfNativeSourceStopping } from "../shutdown.js";
 import { createHash } from "node:crypto";
 import { validateCodexSourceHolds } from "../replay/codex-source-hold.js";
@@ -107,13 +109,17 @@ async function scopedSession(kv: StateKV, scope: Scope, managed: ManagedSource, 
     session?.codexNativeCapture?.source.sessionId === scope.sessionId && isCodexApprovalReviewText(session?.firstPrompt);
   if (!session || session.id !== scope.sessionId || session.project !== scope.project || session.agentId !== managed.agentId ||
       (isExcludedCodexAmbientSession(session) && !approvalPreviewRecovery)) throw Error("Native capture requires a proven canonical session owner");
+  if (session.codexNativeCapture?.metadataIntent !== undefined) throw new CodexMetadataOnlyError(true);
   return session;
 }
 
 export async function initializeCodexSourceCapture(kv: StateKV,
-  input: Scope & { sourcePath: string; dryRun: boolean; expectedVersion?: string; reason?: string; reconcileDuplicates?: boolean; retainUnmatched?: boolean; reviewSourceHolds?: boolean; reconcileSourceCwd?: boolean; readTimeoutMilliseconds?: number },
+  input: Scope & { sourcePath: string; dryRun: boolean; metadataOnly?: boolean; expectedVersion?: string; reason?: string; reconcileDuplicates?: boolean; retainUnmatched?: boolean; reviewSourceHolds?: boolean; reconcileSourceCwd?: boolean; readTimeoutMilliseconds?: number },
   managed: ManagedSource, readWindow: typeof readCodexWindow = readCodexWindow,
+  readIndex: typeof readCodexThreadIndex = readCodexThreadIndex,
 ) {
+  if (input.metadataOnly !== undefined && typeof input.metadataOnly !== "boolean") throw Error("metadataOnly must be a boolean");
+  if (input.metadataOnly === true) return initializeCodexSourceMetadata(kv, input, managed, readWindow, readIndex);
   if (input.readTimeoutMilliseconds !== undefined && (!Number.isSafeInteger(input.readTimeoutMilliseconds) ||
       input.readTimeoutMilliseconds < 30_000 || input.readTimeoutMilliseconds > 90_000)) throw Error("Invalid capture initialization read timeout");
   if ((input.reconcileSourceCwd !== undefined && typeof input.reconcileSourceCwd !== "boolean") || (input.reviewSourceHolds !== undefined && typeof input.reviewSourceHolds !== "boolean") || (input.retainUnmatched !== undefined && typeof input.retainUnmatched !== "boolean") || (input.reconcileDuplicates !== undefined && typeof input.reconcileDuplicates !== "boolean") || typeof input.dryRun !== "boolean" || (!input.dryRun && (!/^[a-f0-9]{64}$/.test(input.expectedVersion ?? "") ||
@@ -169,7 +175,7 @@ async function initializeCodexSourceCaptureWithReader(kv: StateKV,
             (message.imageReadFailureDisplay && imageDigests.has(message.imageReadFailureDisplay.digest)) ||
             (message.legacyRecovery && imageDigests.has(message.legacyRecovery.textDigest)) ||
             (prompt && (imageDigests.has(prompt.textDigest) || (prompt.syntheticDigest && imageDigests.has(prompt.syntheticDigest))))) {
-            const oversized = checkPayloadFrameSize(message.text, "recovered observation exceeds the supported state frame");
+            const oversized = checkPayloadFrameSize(message.text, "recovered observation exceeds the supported state frame limit");
             if (oversized) throw Error(oversized.error);
             recoveryTexts.set(message.key, message.text);
           }
@@ -236,7 +242,7 @@ async function initializeCodexSourceCaptureWithReader(kv: StateKV,
         : decision.contentRepair === "restore_terminal_lf" ? row.narrative + "\n" : row.narrative;
       if (typeof narrative !== "string" || codexTextDigest(narrative) !== message.textDigest) throw Error("Recovered capture does not match its full native source");
       const next = { ...row, narrative, ...(decision.timestampRepair ? { timestamp: message.timestamp } : {}), codexSource: sourceMetadata(message, decision.duplicateOfObservationId) };
-      const oversized = checkPayloadFrameSize(next, "recovered observation exceeds the supported state frame");
+      const oversized = checkPayloadFrameSize(next, "recovered observation exceeds the supported state frame limit");
       if (oversized) throw Error(oversized.error);
       prepared.set(decision.observationId!, next);
     }
