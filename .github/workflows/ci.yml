@@ -54,6 +54,13 @@ jobs:
       - name: Packaging and evidence synthetic regressions (Windows PowerShell 5.1)
         shell: powershell
         run: |
+          if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+            # The private-candidate cases exercise the real closeout path policy.
+            . .\packaging\windows-codex\powershell\Complete-PackageCloseout.ps1
+            $privateRoot = (Get-AgentMemoryPackageCloseoutBoundaryPolicy).PrivateRoot
+            $fixture = New-Item -ItemType Directory -Path (Join-Path $privateRoot ([Guid]::NewGuid().ToString('D'))) -ErrorAction Stop
+            $env:AGENTMEMORY_SYNTHETIC_TEST_ROOT = $fixture.FullName
+          }
           $suites = Get-Content -Encoding UTF8 -Raw packaging/windows-codex/test-suites.json | ConvertFrom-Json
           node --test @($suites.packaging)
           exit $LASTEXITCODE

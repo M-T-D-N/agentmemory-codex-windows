@@ -40,7 +40,7 @@ test('Windows PowerShell synthetic product contracts', async t => {
         completed: new Date().toISOString(), pid: child.pid, parentPid: process.pid,
         exitCode: child.status, signal: child.signal, errorCode: child.error?.code ?? null }));
       assert.ifError(child.error);
-      assert.equal(child.status, 0, `PowerShell ${name} failed; evidence: ${root}`);
+      assert.equal(child.status, 0, `PowerShell ${name} failed; evidence: ${root}\n${child.stderr?.toString("utf8").trim().slice(0, 1500) ?? ""}`);
       const result = JSON.parse(readFileSync(join(root, `${name}-contracts-result.json`), 'utf8'));
       assert.equal(result.pid, child.pid);
       assert.equal(result.live_gates, '0');
@@ -156,7 +156,7 @@ test('Windows PowerShell retained resource source contracts', async t => {
         completed: new Date().toISOString(), pid: child.pid, parentPid: process.pid,
         exitCode: child.status, signal: child.signal, errorCode: child.error?.code ?? null }));
       assert.ifError(child.error);
-      assert.equal(child.status, 0, `PowerShell ${name} failed; evidence: ${root}`);
+      assert.equal(child.status, 0, `PowerShell ${name} failed; evidence: ${root}\n${child.stderr?.toString("utf8").trim().slice(0, 1500) ?? ""}`);
       const result = JSON.parse(readFileSync(join(root, resultName), 'utf8'));
       assert.equal(result[rowKey].length, expected);
       if (rowKey === 'rows') assert.equal(result.failed, 0);
