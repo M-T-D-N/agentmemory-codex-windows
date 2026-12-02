@@ -156,10 +156,14 @@ export async function readCodexWindowFromFile(input: Parameters<typeof readCodex
           }
         }
         const context = { sessionId: source.sessionId, ordinal: ordinal + 1, byteOffset: offset,
+          desktopUserFork: source.fork && file.desktopUserForkParentId === source.fork.parentSessionId
+            ? { parentId: source.fork.parentSessionId, wireOrdinal: source.fork.endOrdinalExclusive + ordinal } : undefined,
           includeExcludedMessages: input.includeExcludedMessages };
         const options = { sourceHolds: approvedHolds, discoverSourceHolds: input.discoverSourceHolds };
         let parsed = parseCodexRecordWithHolds(value, context, parser, options);
-        if (parsed.result.status === "unknown" && parsed.result.reason === "completion_has_unmatched_message_mirrors" &&
+        if (parsed.result.status === "unknown" &&
+            (parsed.result.reason === "completion_has_unmatched_message_mirrors" ||
+              parsed.result.reason === "previous_turn_has_unmatched_message_mirrors") &&
             previous?.version === 1 && !holdMode && previous.byteOffset === offset && !snapshot.identity && !source.continuation && !source.fork) {
           const repaired = await proveLegacyProgressDisplay(file, offset, ordinal, parser, value, maximumRecordBytes, source.sessionId);
           if (repaired) {

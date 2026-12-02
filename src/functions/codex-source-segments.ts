@@ -6,6 +6,7 @@ import type { CodexSourceIdentity } from "./codex-source-identity.js";
 import type { CodexReadBudget } from "../replay/codex-read-budget.js";
 
 export interface CodexSourceFile {
+  desktopUserForkParentId?: string;
   read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number; buffer: Buffer }>;
   stat(): Promise<Pick<Stats, "dev" | "ino" | "size" | "mtimeMs"> & { identity?: string }>;
 }

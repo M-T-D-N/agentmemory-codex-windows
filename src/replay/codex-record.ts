@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { isCodexApprovalReviewText, isCodexInternalAmbientText, isIncidentalCodexHostEvent, stripCodexAmbientUiBlocks } from "../functions/observation-visibility.js";
 import { stripPrivateData } from "../functions/privacy.js";
 import { historicalPrivacyDigest, type HistoricalPrivacyDigest } from "./codex-historical-privacy.js";
+import { matchesCodexDesktopForkEnvelope } from "./codex-fork-envelope.js";
 import { canonicalCodexCwd } from "../functions/codex-source-identity.js";
 
 export interface CodexParseState {
@@ -174,7 +175,7 @@ export function codexUserText(value: string): string | null {
 
 export function parseCodexRecord(
   value: unknown,
-  context: { sessionId: string; ordinal: number; byteOffset: number; includeExcludedMessages?: boolean },
+  context: { sessionId: string; ordinal: number; byteOffset: number; includeExcludedMessages?: boolean; desktopUserFork?: { parentId: string; wireOrdinal: number } },
   prior: CodexParseState,
 ): CodexRecordResult {
   const state = { ...prior, finalDigests: [...prior.finalDigests], userMessages: [...prior.userMessages], userMirrors: [...prior.userMirrors],
@@ -339,6 +340,8 @@ export function parseCodexRecord(
   if (payload.role !== "user" && payload.role !== "assistant") return unknown("unsupported_message_role");
   if (payload.role === "assistant" && ["analysis", "commentary", "summary"].includes(String(payload.phase))) return excluded("non_final_assistant");
   if (payload.role === "assistant" && !["final", "final_answer"].includes(String(payload.phase))) return unknown("unclassified_assistant_phase");
+  if (state.turnId === null && context.desktopUserFork &&
+      matchesCodexDesktopForkEnvelope(row, payload, context.desktopUserFork)) return excluded("desktop_fork_context");
   if (!Array.isArray(payload.content)) return unknown("invalid_message_content");
   const parts: string[] = [];
   const legacyParts: string[] = [];

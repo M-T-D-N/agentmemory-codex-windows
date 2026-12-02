@@ -39,12 +39,16 @@ async function* previousRows(file: CodexSourceFile, end: number, maxBytes: numbe
 }
 
 // r294 could persist this single tool display as an unmatched final mirror.
-// The canonical turn parser still decides the completion and advances the cursor.
+// The canonical turn parser still decides the completion or next-turn boundary.
 export async function proveLegacyProgressDisplay(file: CodexSourceFile, end: number, ordinal: number,
-  parser: CodexParseState, completion: unknown, maxBytes: number, sessionId: string): Promise<CodexParseState | undefined> {
-  const row = record(completion), payload = record(row?.payload);
-  if (!parser.turnId || row?.type !== "event_msg" || payload?.type !== "task_complete" ||
-      payload.turn_id !== parser.turnId || parser.progressToolCalls !== undefined) return;
+  parser: CodexParseState, boundary: unknown, maxBytes: number, sessionId: string): Promise<CodexParseState | undefined> {
+  const row = record(boundary), payload = record(row?.payload);
+  const completesTurn = payload?.type === "task_complete" && payload.turn_id === parser.turnId;
+  const startsNextTurn = payload?.type === "task_started" && typeof payload.turn_id === "string" &&
+    payload.turn_id.length > 0 && payload.turn_id.length <= 512 && payload.turn_id.trim() === payload.turn_id &&
+    payload.turn_id !== parser.turnId;
+  if (!parser.turnId || row?.type !== "event_msg" || (!completesTurn && !startsNextTurn) ||
+      parser.progressToolCalls !== undefined) return;
   const candidates = parser.finalMirrors.filter(m => /^call_[A-Za-z0-9_-]+$/.test(m.id) &&
     !parser.finalDigests.includes(m.digest) && !parser.finalMessages.some(f =>
       f.id === m.id || f.digest === m.digest || f.displayDigest === m.digest));

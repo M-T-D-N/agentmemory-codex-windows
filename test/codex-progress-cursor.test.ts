@@ -47,7 +47,7 @@ async function fixture(history: unknown[], completion = finish, mirrorDigest = h
     parser: { ...initial.cursor.parser, finalMirrors: [{ id, digest: mirrorDigest }] },
   };
   await appendFile(path, rows([...history, completion, ...later]));
-  return { cursor, input };
+  return { cursor, input, initial };
 }
 
 it("resumes the persisted boundary beyond 16 MiB, preserves the real final, and reads the next primary once", async () => {
@@ -69,7 +69,7 @@ it("resumes the persisted boundary beyond 16 MiB, preserves the real final, and 
   expect(afterRestart.cursor).toEqual(next.cursor);
 });
 
-it.each<[string, unknown[]]>([
+const invalidHistories: Array<[string, unknown[]]> = [
   ["wrong declaration", [call(text, { name: "another_tool" }), display()]],
   ["namespace", [call(text, { namespace: "unrelated" }), display()]],
   ["other call ID", [call(text, { call_id: "call_other" }), display()]],
@@ -89,12 +89,80 @@ it.each<[string, unknown[]]>([
   ["different turn", [call(), event("task_started", { turn_id: "unrelated" }), display()]],
   ["non-final item", [call(), display(text, { phase: "commentary" })]],
   ["real primary with same ID", [call(), message("assistant", id, text), display()]],
-])("leaves the stored boundary intact for %s", async (_reason, history) => {
+];
+it.each(invalidHistories)("leaves the stored boundary intact for %s", async (_reason, history) => {
   const { input, cursor } = await fixture(history);
   const result = await readCodexWindow({ ...input, cursor });
   expect(result.issue).toMatchObject({ reason: "completion_has_unmatched_message_mirrors", byteOffset: cursor.byteOffset });
   expect(result.cursor).toEqual(cursor);
   expect(result.messages).toEqual([]);
+});
+
+it("proves a legacy progress display at a different task_started boundary without losing either primary", async () => {
+  const final = "Real prior final remains original evidence.";
+  const padding = event("token_count", { filler: "x".repeat(17 * 1024 * 1024) });
+  const nextStart = event("task_started", { turn_id: "next" });
+  const { input, cursor, initial } = await fixture([call(), padding, display()], nextStart,
+    hash(text), [message("assistant", "msg_real_final", final)]);
+  expect(initial.messages.map(row => row.nativeMessageId)).toEqual(["u-before", "msg_real_final"]);
+  const originalCursor = structuredClone(cursor);
+  const budget = new CodexReadBudget({ maxPhysicalBytes: 18 * 1024 * 1024 });
+  const result = await readCodexWindow({ ...input, cursor, readBudget: budget });
+  expect(result.issue).toBeNull();
+  expect(result.caughtUp).toBe(true);
+  expect(result.messages.map(row => [row.nativeMessageId, row.ordinal])).toEqual([["u-after", cursor.ordinal + 3]]);
+  expect(result.cursor.byteOffset).toBe(result.snapshotBytes);
+  expect(cursor).toEqual(originalCursor);
+  expect(budget.usage().physicalBytes).toBeLessThan(18 * 1024 * 1024);
+  const restarted = await readCodexWindow({ ...input, cursor: JSON.parse(JSON.stringify(result.cursor)) });
+  expect(restarted.messages).toEqual([]);
+  expect(restarted.cursor).toEqual(result.cursor);
+});
+
+it.each(invalidHistories)("does not bypass next-turn proof for %s", async (_reason, history) => {
+  const { input, cursor } = await fixture(history, event("task_started", { turn_id: "next" }));
+  const result = await readCodexWindow({ ...input, cursor });
+  expect(result.issue).toMatchObject({ reason: "previous_turn_has_unmatched_message_mirrors", byteOffset: cursor.byteOffset });
+  expect(result.cursor).toEqual(cursor);
+  expect(result.messages).toEqual([]);
+});
+
+it.each([1, 2] as const)("does not reinterpret v%s next-turn checkpoints during hold review", async version => {
+  const { input, cursor } = await fixture([call(), display()], event("task_started", { turn_id: "next" }));
+  const previous = { ...cursor, version };
+  const result = await readCodexWindow({ ...input, cursor: previous, discoverSourceHolds: true });
+  expect(result.issue?.reason).toBe("previous_turn_has_unmatched_message_mirrors");
+  expect(result.cursor).toEqual({ ...previous, version: 2 });
+  expect(result.messages).toEqual([]);
+});
+
+it.each([
+  ["typed progress checkpoint", (cursor: CodexSourceCursor) => { cursor.parser.progressToolCalls = []; }],
+  ["unmatched user", (cursor: CodexSourceCursor) => { cursor.parser.userMirrors.push({ id: "other-user", digest: hash("Missing primary.") }); }],
+  ["second final", (cursor: CodexSourceCursor) => { cursor.parser.finalMirrors.push({ id: "other-final", digest: hash("Other final.") }); }],
+] as const)("preserves unresolved next-turn state for %s", async (_label, mutate) => {
+  const { input, cursor } = await fixture([call(), display()], event("task_started", { turn_id: "next" }));
+  mutate(cursor);
+  const result = await readCodexWindow({ ...input, cursor });
+  expect(result.issue?.reason).toBe("previous_turn_has_unmatched_message_mirrors");
+  expect(result.cursor).toEqual(cursor);
+  expect(result.messages).toEqual([]);
+});
+
+it("does not widen interrupted-turn or same-turn proof", async () => {
+  const { input, cursor } = await fixture([call(), display(), event("turn_aborted")], event("task_started", { turn_id: "next" }));
+  const result = await readCodexWindow({ ...input, cursor });
+  expect(result.issue?.reason).toBe("previous_turn_has_unmatched_message_mirrors");
+  expect(result.cursor).toEqual(cursor);
+  expect(result.messages).toEqual([]);
+  const file: CodexSourceFile = {
+    stat: async () => ({ size: 1, mtimeMs: 1, dev: 1, ino: 1 }),
+    read: async () => { throw Error("No read outside a proven boundary"); },
+  };
+  for (const boundary of [event("turn_aborted"), start, event("task_started", { turn_id: "" }),
+    event("task_started", { turn_id: " next " }), event("task_started", { turn_id: "x".repeat(513) })]) {
+    expect(await proveLegacyProgressDisplay(file, cursor.byteOffset, cursor.ordinal, cursor.parser, boundary, 64 * 1024 * 1024, "session-proof")).toBeUndefined();
+  }
 });
 
 it.each([1, 2] as const)("preserves v%s checkpoints in hold review", async version => {

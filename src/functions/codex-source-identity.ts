@@ -229,6 +229,7 @@ export async function withReadOnlyCodexPhysicalSource<T>(
       if (end === -1) throw new Error("Codex metadata is incomplete or exceeds the supported header size");
       const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, end)).replace(/^\uFEFF/, ""));
       const source = parseCodexSourceIdentity(parsed, sessionId, segments.join("/"));
+      if (source.fork && parsed.payload.thread_source === "user") logical.desktopUserForkParentId = source.fork.parentSessionId;
       return read(source, logical, end + 1);
     };
     const physical = budget.physical(file);
