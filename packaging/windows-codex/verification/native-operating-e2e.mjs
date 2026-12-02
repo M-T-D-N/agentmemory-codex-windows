@@ -1,25 +1,137 @@
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { resolve, join, relative } from "node:path";
+import { resolve, join, relative, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runNativeCaptureE2e } from "./native-capture-e2e.mjs";
 import { saveUnconfirmedEvidence } from "./native-evidence-store.mjs";
+import { stripCodexAmbientUiBlocks } from "../hooks/codex-visibility.mjs";
+import { createNativeDispatchBudget, MAX_NATIVE_GRAPH_REQUESTS, validateNativeFixture } from "./native-dispatch-budget.mjs";
+import { createNativeFixtureStateReader } from "./native-fixture-state.mjs";
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
-const json = async path => JSON.parse(await readFile(path, "utf8"));
 const childPath = (root, path) => {
   const target = resolve(root, path); assert(!relative(resolve(root), target).startsWith(".."), "Path outside installation"); return target;
 };
-const [mode, configPath, executionId] = process.argv.slice(2);
-let sdk;
-try {
-  const config = await json(configPath), install = resolve(config.installRoot);
+const nativeDependencies = {
+  readFile, writeFile, fetch: (...args) => fetch(...args), save: saveUnconfirmedEvidence, secret: () => process.env.AGENTMEMORY_SECRET,
+  registerWorker: async (packageRoot, engineUrl) => {
+    const { registerWorker } = await import(pathToFileURL(join(packageRoot, "node_modules/iii-sdk/dist/index.mjs")));
+    return registerWorker(engineUrl);
+  },
+};
+export const runNativeOperatingE2e = (input, dependencies = nativeDependencies) => {
+  assert(input.config && !Object.hasOwn(input.config, "fixture"), "Fixture CLI execution is unavailable");
+  return executeOperating(input, dependencies);
+};
+export const runSyntheticNativeOperatingE2e = (input, dependencies) => {
+  assert(input.fixturePlan?.executionMode === "synthetic-only" && Object.keys(input.fixturePlan).length === 3 && ["executionMode", "budget", "state"].every(key => Object.hasOwn(input.fixturePlan, key)), "Unverified fixture is unavailable");
+  const required = ["readFile", "writeFile", "registerWorker", "fetch", "save", "secret", "now", "schedule", "cancel", "record"];
+  assert(dependencies && Object.keys(dependencies).length === required.length && required.every(key => typeof dependencies[key] === "function"), "Injected synthetic effects are required");
+  assert.equal(input.mode, "run");
+  const b = input.fixturePlan.budget;
+  const f = validateNativeFixture({ fixture: b.fixture, observed: b.observed, allowedRoot: b.allowedRoot, forbiddenRoots: b.forbiddenRoots });
+  const c = input.config;
+  for (const key of ["installRoot", "workspaceRoot", "sourceRoot", "project", "sessionId", "query", "apiUrl", "engineUrl"]) assert.equal(c[key], input.fixturePlan.budget.fixture[key], "Fixture configuration mismatch");
+  assert.equal(c.expectedRevision, f.runtime);
+  for (const [key, leaf] of [["releaseRoot", "release"], ["baselinePath", "baseline.json"], ["evidenceRoot", "evidence"]]) assert.equal(win32.normalize(c[key]).toLowerCase(), win32.join(f.workspaceRoot, leaf), "Fixture evidence path mismatch");
+  const fixed = structuredClone(input);
+  return executeOperating(fixed, dependencies, fixed.fixturePlan);
+};
+// Scoped HTTP responses carry the pinned graph epoch. Count discovery and ID lookups together.
+function createActiveGraphReader(request, project, signal) {
+  let epoch, revision;
+  let used = 0;
+  const page = async (params) => {
+    signal.throwIfAborted();
+    assert(used < MAX_NATIVE_GRAPH_REQUESTS, "Graph link unverified: graph request budget exhausted");
+    used++;
+    const response = await request("graph/query", { project, ...params }, { signal });
+    assert.equal(response.status, 200, "Graph link unverified: active graph request failed");
+    const value = response.body;
+    const offset = params.offset ?? 0;
+    assert(value && value.totalsExact === true && Array.isArray(value.nodes), "Graph link unverified: incomplete node inventory");
+    assert(value.offset === offset && value.limit === params.limit, "Graph link unverified: wrong page bounds");
+    assert(Number.isSafeInteger(value.totalNodes) && value.totalNodes >= offset &&
+      value.nodes.length === Math.min(params.limit, value.totalNodes - offset), "Graph link unverified: incomplete node page");
+    assert(typeof value.truncated === "boolean" &&
+      (offset + value.nodes.length === value.totalNodes || value.truncated), "Graph link unverified: inconsistent pagination");
+    const validEpoch = typeof value.graphEpoch === "string" && (value.graphEpoch === "" ||
+      Number.isFinite(Date.parse(value.graphEpoch)) || /^generation:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value.graphEpoch));
+    assert(validEpoch && (epoch === undefined || value.graphEpoch === epoch), "Graph link unverified: active graph epoch changed or unavailable");
+    assert(typeof value.graphRevision === "string" && /^[0-9a-f]{64}$/.test(value.graphRevision) &&
+      (revision === undefined || value.graphRevision === revision), "Graph link unverified: active graph revision changed or unavailable");
+    epoch = value.graphEpoch;
+    revision = value.graphRevision;
+    const ids = new Set();
+    for (const node of value.nodes) {
+      assert(node?.project === project && typeof node.id === "string" && node.id && !ids.has(node.id),
+        "Graph link unverified: invalid scoped node page");
+      ids.add(node.id);
+    }
+    return value;
+  };
+  const isLinked = (node, sourceId) => Array.isArray(node.sourceObservationIds) && node.sourceObservationIds.includes(sourceId);
+  return {
+    async discover(sourceIds) {
+      const limit = 500;
+      let total;
+      const seen = new Set();
+      const selected = new Map();
+      for (let offset = 0; ; offset += limit) {
+        const result = await page({ offset, limit });
+        assert(total === undefined || total === result.totalNodes, "Graph link unverified: source inventory changed between pages");
+        total = result.totalNodes;
+        for (const node of result.nodes) {
+          assert(!seen.has(node.id), "Graph link unverified: repeated discovery page entry");
+          seen.add(node.id);
+          for (const id of sourceIds) {
+            if (!selected.has(id) && isLinked(node, id)) selected.set(id, node.id);
+          }
+        }
+        if (selected.size === sourceIds.length) return { graphEpoch: epoch, graphRevision: revision, selected };
+        assert(offset + result.nodes.length < total, "No linked node verified for every source in the scoped graph");
+      }
+    },
+    async confirm(sourceId, nodeId) {
+      const checked = await page({ startNodeId: nodeId, maxDepth: 1, limit: 20 });
+      const verified = checked.nodes.filter(node => isLinked(node, sourceId));
+      assert(verified.some(node => node.id === nodeId), "Queried graph node no longer links the exact project and source");
+      return { nodes: verified.map(node => node.id), queried: checked.nodes.length };
+    },
+  };
+}
+
+// Match graphObservationDigest(sanitizeCodexProcessingObservation(row)) in the installed worker.
+function nativeGraphInput(source, project, sessionId, sourceId) {
+  assert(source?.project === project && source.sessionId === sessionId && source.id === sourceId &&
+    !source.deleted && source.emptyDeletion?.state !== "deleted" &&
+    typeof source.codexSource?.key === "string" && source.codexSource.key.length &&
+    typeof source.title === "string" && typeof source.narrative === "string" && typeof source.type === "string" &&
+    Array.isArray(source.concepts) && Array.isArray(source.files), "Graph link unverified: canonical native observation unavailable");
+  const visible = stripCodexAmbientUiBlocks(source.narrative);
+  const projection = { id: source.id, title: source.title, narrative: visible.trim() ? visible : source.narrative,
+    concepts: source.concepts, files: source.files, type: source.type };
+  return { sourceKeyDigest: hash(source.codexSource.key), inputDigest: hash(JSON.stringify({ version: 1, sessionId, ...projection })),
+    totalLength: JSON.stringify(projection).length };
+}
+async function executeOperating({ mode, config, executionId }, dependencies, fixturePlan = null) {
+  const { readFile, writeFile, registerWorker, fetch, save, secret } = dependencies;
+  const json = async path => JSON.parse(await readFile(path, "utf8"));
+  let sdk, budget, stateReader, rawRequest;
+  try {
+    const install = resolve(config.installRoot);
+    if (fixturePlan) {
+      const scope = { fixture: fixturePlan.budget.fixture, observed: fixturePlan.budget.observed, allowedRoot: fixturePlan.budget.allowedRoot, forbiddenRoots: fixturePlan.budget.forbiddenRoots };
+      const common = { now: dependencies.now, schedule: dependencies.schedule, cancel: dependencies.cancel, record: dependencies.record };
+      budget = createNativeDispatchBudget(fixturePlan.budget, { ...common, trigger: (id, payload, options) => sdk.trigger({ function_id: id, payload }, options), request: (...args) => rawRequest(...args) });
+      stateReader = createNativeFixtureStateReader({ scope, plan: fixturePlan.state, deadlineMs: fixturePlan.budget.deadlineMs }, { ...common, read: (scope, options) => sdk.trigger({ function_id: "state::list", payload: { scope } }, options) });
+    }
   const installed = await json(join(install, "config/install-manifest.json"));
   const packageRoot = childPath(install, installed.package_relative_path);
-  const { registerWorker } = await import(pathToFileURL(join(packageRoot, "node_modules/iii-sdk/dist/index.mjs")));
-  sdk = registerWorker(config.engineUrl ?? "ws://127.0.0.1:49134");
-  const trigger = (id, payload) => sdk.trigger({ function_id: id, payload });
-  const rows = async scope => (await trigger("state::list", { scope })).map(row => row.value ?? row);
+  sdk = await registerWorker(packageRoot, config.engineUrl ?? "ws://127.0.0.1:49134");
+  const trigger = budget?.trigger ?? ((id, payload) => sdk.trigger({ function_id: id, payload }));
+  const rows = stateReader ? (...args) => stateReader.rows(...args) : async scope => (await trigger("state::list", { scope })).map(row => row.value ?? row);
   if (mode === "baseline") {
     const selection = await json(config.selectionPath); const sessions = [];
     for (const selected of selection.rows) {
@@ -27,7 +139,7 @@ try {
       sessions.push({ id: selected.id, identities: selected.identities.map(prior => { const row = byId.get(prior.id); assert(row, "Baseline observation missing"); return { id: row.id, narrativeDigest: hash(JSON.stringify(row.narrative) ?? "undefined"), source: row.codexSource, deleted: row.deleted }; }) });
     }
     await writeFile(config.baselinePath, JSON.stringify({ at: new Date().toISOString(), release: installed.release_revision, authHash: hash(await readFile(join(install, "config/secret.dpapi"))), sessions }, null, 2), { flag: "wx" });
-    console.log(JSON.stringify({ baseline: config.baselinePath, observations: sessions.reduce((n, s) => n + s.identities.length, 0) }));
+    return { baseline: config.baselinePath, observations: sessions.reduce((n, s) => n + s.identities.length, 0) };
   } else {
     assert.equal(mode, "run");
     const manifestBytes = await readFile(join(config.releaseRoot, "release-manifest.json")), manifest = JSON.parse(manifestBytes);
@@ -38,10 +150,15 @@ try {
     const identity = { sourceCommit: manifest.source_commit, runtime: installed.release_revision, runtimeHash, releaseManifestHash: hash(manifestBytes), node: process.version,
       verifierHash: hash(await readFile(new URL("./native-capture-e2e.mjs", import.meta.url))), operatingWrapperHash: hash(await readFile(new URL(import.meta.url))), activationAt: installed.verified_at_utc,
       gitHead: { status: "not-queried", reason: "Qualified release identity verified by installed manifest and payload bytes" } };
-    const request = async (route, body, { signal } = {}) => {
-      const response = await fetch((config.apiUrl ?? "http://127.0.0.1:3111/agentmemory/") + route, { method: body ? "POST" : "GET", headers: { authorization: "Bearer " + process.env.AGENTMEMORY_SECRET, "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000) });
+    rawRequest = async (route, body, { signal } = {}) => {
+      const response = await fetch((config.apiUrl ?? "http://127.0.0.1:3111/agentmemory/") + route, { method: body ? "POST" : "GET", headers: { authorization: "Bearer " + secret(), "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000) });
       return { status: response.status, body: await response.json() };
     };
+    if (fixturePlan) {
+      assert.equal(identity.sourceCommit, fixturePlan.budget.fixture.sourceCommit);
+      assert.equal(identity.releaseManifestHash, fixturePlan.budget.fixture.releaseManifestHash);
+    }
+    const request = budget?.request ?? rawRequest;
     for (let n = 0; n < 8; n++) { const value = await trigger("mem::codex-source-capture", { project: config.project, sessionId: config.sessionId }); assert(!value.issue); if (value.status === "caught_up") break; }
     const observations = await rows("mem:obs:" + config.sessionId);
     const row = observations.filter(row => row.codexSource && row.narrative.includes(config.query)).sort((a, b) => b.timestamp.localeCompare(a.timestamp))[0];
@@ -49,34 +166,97 @@ try {
     const verifyAdditional = async ({ signal, observeWorker }) => {
       const baseline = await json(config.baselinePath); let preserved = 0;
       for (const session of baseline.sessions) {
-        const byId = new Map((await rows("mem:obs:" + session.id)).map(row => [row.id, row]));
+        const byId = new Map((await rows("mem:obs:" + session.id, { signal })).map(row => [row.id, row]));
         for (const prior of session.identities) { const current = byId.get(prior.id); assert(current); assert.equal(hash(JSON.stringify(current.narrative) ?? "undefined"), prior.narrativeDigest); assert.deepEqual(current.codexSource, prior.source); assert.deepEqual(current.deleted, prior.deleted); preserved++; }
         signal.throwIfAborted();
       }
-      assert.equal(hash(await readFile(join(install, "config/secret.dpapi"))), baseline.authHash);
-      const graph = async (sourceId, fresh) => {
-        const result = (await rows("mem:graph:results:" + config.sessionId)).find(row => row.id === sourceId);
-        if (!result || result.outcome !== "extracted") return null;
-        if (fresh) assert(Date.parse(result.completedAt) >= Date.parse(identity.activationAt), "Extraction predates this activation");
-        const linked = (await rows("mem:graph:nodes")).filter(node => node.project === config.project && node.sourceObservationIds?.includes(sourceId)); assert(linked.length > 0, "Automatic extraction has no linked nodes");
-        const response = await request("graph/query", { project: config.project, startNodeId: linked[0].id, maxDepth: 1, limit: 20 }, { signal }); assert.equal(response.status, 200); assert(response.body.nodes.some(node => node.id === linked[0].id));
-        const source = observations.find(item => item.id === sourceId); assert(source?.codexSource, "Graph source missing from canonical native observations");
-        return { sourceId, sourceKey: source.codexSource.key, nodes: linked.map(node => node.id), queried: response.body.nodes.length, extraction: result };
-      };
-      const preservedGraph = await graph(config.existingGraphObservationId, false); assert(preservedGraph, "Existing automatic graph unavailable");
-      let freshGraph;
+      assert(hash(await readFile(join(install, "config/secret.dpapi"))) === baseline.authHash, "Authentication preservation mismatch");
+      const resultScope = "mem:graph:results:" + config.sessionId;
+      const readOne = async (scope, sourceId) => stateReader
+        ? (await rows(scope, { signal })).find(item => item.id === sourceId)
+        : await sdk.trigger({ function_id: "state::get", payload: { scope, key: sourceId } }, { signal });
+      const existingId = config.existingGraphObservationId;
+      const sourceIds = [existingId];
       if (config.requireFreshGraph) {
-        while (!(freshGraph = await graph(row.id, true))) {
+        assert(existingId !== row.id, "Fresh and preserved graph samples require distinct native observations");
+        // A pending extraction may legitimately publish a new graph revision.
+        for (;;) {
+          const pending = await readOne(resultScope, row.id);
+          assert(!pending || pending.outcome === "extracted", "Fresh source has no successful extraction");
+          const chunk = pending?.coverage;
+          const processing = chunk?.version === 1 && Number.isSafeInteger(chunk.nextOffset) && Number.isSafeInteger(chunk.totalLength) &&
+            chunk.nextOffset > 0 && chunk.nextOffset < chunk.totalLength;
+          if (pending && !processing) break;
           signal.throwIfAborted(); await observeWorker();
-          await new Promise(resolve => setTimeout(resolve, 1000));
+          await delay(1000, undefined, { signal });
         }
+        sourceIds.push(row.id);
+      }
+      const active = createActiveGraphReader(request, config.project, signal);
+      const { graphEpoch, graphRevision, selected } = await active.discover(sourceIds);
+      // Read both canonical receipts after discovery and before the revision-bound ID rechecks.
+      const graph = async (sourceId, fresh) => {
+        const result = await readOne(resultScope, sourceId);
+        assert(result?.outcome === "extracted", "Graph extraction unverified: canonical result unavailable");
+        assert(result.version === 1 && result.id === sourceId && result.project === config.project &&
+          result.sessionId === config.sessionId && result.importedGraphVerified !== false && typeof result.analyzer === "string" &&
+          result.analyzer.length > 0 && Number.isFinite(Date.parse(result.completedAt)), "Graph extraction source identity mismatch");
+        if (fresh) {
+          assert(result.importedGraphVerified === undefined, "Graph extraction unverified: restored receipt cannot establish a fresh local extraction");
+          assert(Date.parse(result.completedAt) >= Date.parse(identity.activationAt), "Extraction predates this activation");
+        }
+        assert(result.graphEpoch === graphEpoch, "Graph extraction unverified: receipt epoch differs from the active graph");
+        const initial = observations.find(item => item.id === sourceId);
+        const current = await readOne("mem:obs:" + config.sessionId, sourceId);
+        const expected = nativeGraphInput(current, config.project, config.sessionId, sourceId);
+        const selected = nativeGraphInput(initial, config.project, config.sessionId, sourceId);
+        assert(current.narrative === initial.narrative && expected.sourceKeyDigest === selected.sourceKeyDigest && expected.inputDigest === selected.inputDigest,
+          "Graph extraction unverified: observation changed during verification");
+        assert(result.inputDigest === expected.inputDigest, "Graph extraction unverified: input digest mismatch");
+        if (result.coverage !== undefined) {
+          assert(result.coverage?.version === 1 && result.coverage.totalLength === expected.totalLength &&
+            result.coverage.nextOffset === expected.totalLength, "Graph extraction unverified: incomplete input coverage");
+        }
+        if (fresh || result.sourceKeyDigest !== undefined) {
+          assert(result.sourceKeyDigest === expected.sourceKeyDigest, "Graph extraction unverified: source key digest missing or mismatched");
+        }
+        const status = result.sourceKeyDigest === undefined ? "current-linked-node" : "verified-extraction";
+        const evidence = { status, sourceId, sourceKey: current.codexSource.key, graphEpoch, graphRevision };
+        if (status === "verified-extraction") {
+          evidence.extraction = { version: 1, id: sourceId, sessionId: config.sessionId, project: config.project,
+            outcome: "extracted", completedAt: result.completedAt, analyzer: result.analyzer, graphEpoch,
+            inputDigest: expected.inputDigest, sourceKeyDigest: expected.sourceKeyDigest,
+            ...(result.importedGraphVerified === true ? { importedGraphVerified: true } : {}),
+            ...(result.coverage ? { coverage: { version: 1, nextOffset: expected.totalLength, totalLength: expected.totalLength } } : {}) };
+        }
+        return evidence;
+      };
+      const preservedGraph = await graph(existingId, false);
+      const freshGraph = config.requireFreshGraph ? await graph(row.id, true) : null;
+      for (const evidence of [preservedGraph, freshGraph].filter(Boolean)) {
+        Object.assign(evidence, await active.confirm(evidence.sourceId, selected.get(evidence.sourceId)));
       }
       return { preserved, authenticationPreserved: true, existingGraph: preservedGraph, freshGraph: freshGraph ?? { status: "not-executed", reason: "Qwen startup not authorized" } };
     };
     const result = await runNativeCaptureE2e({ executionId, deadlineMs: config.deadlineMs ?? 300000, identity,
       target: { project: config.project, sessionId: config.sessionId, observationId: row.id, sourceKey: row.codexSource.key, query: config.query, narrativeDigest: hash(JSON.stringify(row.narrative)) }, trigger, request, verifyAdditional,
-      save: (record, context) => saveUnconfirmedEvidence(config.evidenceRoot, record, context) });
-    console.log("NATIVE_EVIDENCE " + JSON.stringify(result.storage));
+      save: (record, context) => save(config.evidenceRoot, record, context) });
+    return fixturePlan ? { result, budget: budget.snapshot(), stateReads: stateReader.snapshot(), actualFixtureExecutionAllowed: false, physicalOwnershipProven: false, durableOnceOnlyProven: false, workerSchedulerModelRequestsBounded: false } : result;
   }
-} catch (error) { console.error(JSON.stringify({ error: error.message, result: error.result ?? null })); process.exitCode = 1; }
-finally { sdk?.shutdown(); }
+  } catch (error) {
+    if (fixturePlan) {
+      try { budget?.stop(); } catch { /* retain the first failure */ }
+      stateReader?.stop();
+      error.fixtureEvidence = { budget: budget?.snapshot() ?? null, stateReads: stateReader?.snapshot() ?? null, actualFixtureExecutionAllowed: false };
+    }
+    throw error;
+  } finally { sdk?.shutdown(); }
+}
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  const [mode, configPath, executionId] = process.argv.slice(2);
+  try {
+    const config = JSON.parse(await readFile(configPath, "utf8"));
+    const result = await runNativeOperatingE2e({ mode, config, executionId });
+    console.log(mode === "baseline" ? JSON.stringify(result) : "NATIVE_EVIDENCE " + JSON.stringify(result.storage));
+  } catch (error) { console.error(JSON.stringify({ error: error.message, result: error.result ?? null })); process.exitCode = 1; }
+}

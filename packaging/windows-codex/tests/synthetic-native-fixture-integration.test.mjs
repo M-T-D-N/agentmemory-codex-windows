@@ -1,0 +1,371 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createHash } from "node:crypto";
+import { resolve, join } from "node:path";
+import { setImmediate as immediate } from "node:timers/promises";
+import { runNativeOperatingE2e, runSyntheticNativeOperatingE2e } from "../verification/native-operating-e2e.mjs";
+import { createNativeFixtureStateReader } from "../verification/native-fixture-state.mjs";
+const hash = value => createHash("sha256").update(value).digest("hex");
+const clone = value => structuredClone(value);
+function assertNoAuthFingerprints(value) {
+  const diagnostic = JSON.stringify(value);
+  for (const bytes of ["SYNTHETIC_AUTH_OPAQUE_BYTES", "SYNTHETIC_AUTH_CHANGED"]) {
+    assert(!diagnostic.includes(hash(bytes)), "Authentication fingerprint must not be exported");
+  }
+}
+const EPOCH = "generation:00000000-0000-4000-8000-000000000001";
+const NEXT_EPOCH = "generation:00000000-0000-4000-8000-000000000002";
+function fullPage(query, nodes, totalNodes = nodes.length) {
+  const offset = query.offset ?? 0;
+  return { graphRevision: "a".repeat(64), graphEpoch: EPOCH, totalsExact: true, offset, limit: query.limit, totalNodes,
+    nodes, truncated: offset + nodes.length < totalNodes };
+}
+const linkedNodes = observations => observations.map((o, index) => ({
+  id: index ? "node_new" : "node_old", project: o.project, sourceObservationIds: [o.id],
+}));
+function scenario(options = {}) {
+  const fixture = { isolationRoot: "X:/synthetic/tasks/native-01", installRoot: "X:/synthetic/tasks/native-01/install", workspaceRoot: "X:/synthetic/tasks/native-01/workspace", sourceRoot: "X:/synthetic/tasks/native-01/install/home/.codex", project: "native-fixture", sessionId: "synthetic-native-session", query: "SYNTHETIC_QUERY_MARKER", apiUrl: "http://127.0.0.1:12651/agentmemory/", engineUrl: "ws://127.0.0.1:58674/", sourceCommit: "1".repeat(40), releaseManifestHash: "", runtime: "r100", ownerSid: "S-1-5-21-1001", installNonce: "3".repeat(32), workerPid: 1234, workerCreationFiletime: "134000000000000001" };
+  const manifest = Buffer.from(JSON.stringify({ source_commit: fixture.sourceCommit })); fixture.releaseManifestHash = hash(manifest);
+  const config = { installRoot: fixture.installRoot, workspaceRoot: fixture.workspaceRoot, sourceRoot: fixture.sourceRoot, releaseRoot: fixture.workspaceRoot + "/release", baselinePath: fixture.workspaceRoot + "/baseline.json", selectionPath: fixture.workspaceRoot + "/selection.json", evidenceRoot: fixture.workspaceRoot + "/evidence", project: fixture.project, sessionId: fixture.sessionId, query: fixture.query, engineUrl: fixture.engineUrl, apiUrl: fixture.apiUrl, expectedRevision: fixture.runtime, deadlineMs: options.coreTimeout ? 200 : 10000, existingGraphObservationId: "obs_existing", requireFreshGraph: true };
+  const old = { id: "obs_existing", project: fixture.project, sessionId: fixture.sessionId, title: "Synthetic title 🌱", type: "discovery", files: [], concepts: ["fixture"], narrative: "Synthetic preserved old text", timestamp: "2026-01-01T00:00:00Z", codexSource: { key: "source_old" }, deleted: false };
+  const fresh = { ...clone(old), id: "obs_fresh", narrative: options.ambient ? '<agentmemory-ambient-ui-state>UI</agentmemory-ambient-ui-state>' + fixture.query : fixture.query, timestamp: "2026-01-02T00:00:00Z", codexSource: { key: "source_new" } };
+  const observations = [old, fresh], secretBytes = Buffer.from("SYNTHETIC_AUTH_OPAQUE_BYTES");
+  const baseline = { authHash: hash(secretBytes), sessions: [{ id: fixture.sessionId, identities: [{ id: old.id, narrativeDigest: hash(JSON.stringify(old.narrative)), source: clone(old.codexSource), deleted: false }] }] };
+  const scopes = [
+    { kind: "observations", scope: "mem:obs:" + fixture.sessionId, sessionId: fixture.sessionId, allowedIds: observations.map(x => x.id), rowCounts: [2, 2, 2, 2] },
+    { kind: "graph-results", scope: "mem:graph:results:" + fixture.sessionId, sessionId: fixture.sessionId, allowedIds: observations.map(x => x.id), rowCounts: options.pendingFreshReads ? [1, 2, 2, 2] : [2, 2, 2] },
+  ];
+  const budget = { fixture, observed: clone(fixture), allowedRoot: "X:/synthetic/tasks", forbiddenRoots: ["X:/operating"], limits: { capture: 9, discover: 10, drain: 10, status: 64, graph: 8, search: 1 }, deadlineMs: 1000 };
+  const input = { mode: "run", config, executionId: "synthetic-execution", fixturePlan: { executionMode: "synthetic-only", budget, state: { sessionIds: [fixture.sessionId], scopes } } };
+  const calls = { sdk: [], http: [], reads: [], writes: [], saved: [], records: [], connects: 0, shutdowns: 0, secrets: 0 }, clock = { now: 0 }, timers = new Map(); let timerId = 0, captures = 0, obsReads = 0, resultReads = 0;
+  const files = new Map();
+  const key = path => path instanceof URL ? path.href : resolve(path);
+  const put = (path, value) => files.set(key(path), Buffer.isBuffer(value) ? value : Buffer.from(JSON.stringify(value)));
+  put(join(config.installRoot, "config/install-manifest.json"), { package_relative_path: "runtime/pkg", installation_status: "activated", release_revision: fixture.runtime, release_manifest_sha256: fixture.releaseManifestHash, verified_at_utc: "2026-01-01T00:00:00Z" });
+  put(join(config.releaseRoot, "release-manifest.json"), manifest);
+  put(join(config.installRoot, "runtime/pkg/dist/index.mjs"), Buffer.from("SYNTHETIC_RUNTIME_ONLY")); put(join(config.releaseRoot, "payload/runtime/pkg/dist/index.mjs"), Buffer.from("SYNTHETIC_RUNTIME_ONLY"));
+  put(config.baselinePath, baseline); put(config.selectionPath, { rows: [{ id: fixture.sessionId, identities: [{ id: old.id }] }] });
+  put(join(config.installRoot, "config/secret.dpapi"), secretBytes);
+  put(new URL("../verification/native-capture-e2e.mjs", import.meta.url), Buffer.from("SYNTHETIC_CORE_BYTES")); put(new URL("../verification/native-operating-e2e.mjs", import.meta.url), Buffer.from("SYNTHETIC_WRAPPER_BYTES"));
+  const stateRows = scope => {
+    if (scope === scopes[0].scope) {
+      obsReads++; const result = clone(observations);
+      if (obsReads > 1 && options.mutation) { if (options.mutation === "narrative") result[0].narrative += " changed"; if (options.mutation === "source") result[0].codexSource.key = "changed"; if (options.mutation === "deleted") result[0].deleted = true; }
+      return options.editRows ? options.editRows(result, scope, obsReads) : result;
+    }
+    if (scope === scopes[1].scope) {
+      resultReads++;
+      options.onResultRead?.(resultReads);
+      const available = resultReads <= (options.pendingFreshReads ?? 0) ? [old] : observations;
+      return available.map(o => {
+      const projection = { id: o.id, title: o.title, narrative: o.id === fresh.id ? fixture.query : old.narrative, concepts: o.concepts, files: o.files, type: o.type };
+      const totalLength = JSON.stringify(projection).length;
+      const result = { version: 1, analyzer: "synthetic-local-provider", id: o.id, project: fixture.project, sessionId: fixture.sessionId,
+        outcome: options.noGraph ? "excluded" : "extracted", completedAt: options.oldFreshGraph && o.id === fresh.id ? "2025-01-01T00:00:00Z" : "2026-02-01T00:00:00Z",
+        graphEpoch: EPOCH, sourceKeyDigest: hash(o.codexSource.key), inputDigest: hash(JSON.stringify({ version: 1, sessionId: o.sessionId, ...projection })),
+        coverage: { version: 1, nextOffset: totalLength, totalLength } };
+      return options.resultRow?.(result, o) ?? result;
+      });
+    }
+    if (options.legacyState) return clone(observations);
+    throw Error("UNDECLARED_SYNTHETIC_STATE_SCOPE");
+  };
+  const dependencies = {
+    async readFile(path, encoding) { calls.reads.push(key(path)); if (!files.has(key(path))) throw Error("UNDECLARED_SYNTHETIC_FILE"); let bytes = files.get(key(path)); if (options.authChanged && key(path) === key(join(config.installRoot, "config/secret.dpapi"))) bytes = Buffer.from("SYNTHETIC_AUTH_CHANGED"); return encoding ? bytes.toString(encoding) : Buffer.from(bytes); },
+    async writeFile(path, data, flags) { calls.writes.push({ path: key(path), flags }); assert.equal(flags.flag, "wx"); assert(!files.has(key(path)) || key(path) === key(config.baselinePath)); put(path, Buffer.from(data)); },
+    async registerWorker(packageRoot, engineUrl) { calls.connects++; assert.equal(packageRoot, resolve(config.installRoot, "runtime/pkg")); assert.equal(engineUrl, config.engineUrl); return {
+      trigger({ function_id: id, payload }, context) {
+        calls.sdk.push({ id, payload: clone(payload), signal: context?.signal });
+        if (id === "state::get") {
+          assert(scopes.some(spec=>spec.scope===payload.scope));
+          return Promise.resolve(stateRows(payload.scope).find(row => row.id === payload.key) ?? null);
+        }
+        if (id === "state::list") { if (options.hangState) return new Promise(() => {}); return Promise.resolve(stateRows(payload.scope)); }
+        if (id.endsWith("capture")) {
+          captures++; if (options.captureFailure === captures) throw Error("RAW_CALLBACK_SECRET"); if (options.hangCore && captures === 9) return new Promise(() => {}); if (options.hangPrelude && captures === 1) return new Promise(() => {});
+          return Promise.resolve({ sessionId: options.badCoreTarget && captures === 9 ? "foreign" : fixture.sessionId, status: captures < 9 ? "collecting" : "caught_up", bytesReadThrough: 10, snapshotBytes: 10, issue: null, sourceHoldCount: 0, unresolvedCaptureCount: 0, indexPending: false, inserted: 0, captured: 0 });
+        }
+        if (id.endsWith("discover")) return Promise.resolve({ unknown: 0, failures: [], reconcileRequired: 0, reconciliation: [], cycleComplete: true });
+        if (id.endsWith("drain")) return Promise.resolve({ unknown: 0, failures: [], captureUnknown: 0, requiresReconciliation: 0, graphFailures: 0, discovery: { disabled: false, unknown: 0, reconcileRequired: 0, failures: [] }, captureCycleComplete: true });
+        throw Error("UNDECLARED_SYNTHETIC_TRIGGER");
+      }, shutdown() { calls.shutdowns++; },
+    }; },
+    async fetch(url, init) { calls.http.push({ url, method: init.method, signal: init.signal }); assert.equal(init.headers.authorization, "Bearer SYNTHETIC_REQUEST_TOKEN"); let body;
+      if (url === fixture.apiUrl + "status?nativeLimit=100") body = { problems: [], nativeCapture: { issueCount: 0, batch: { workerStartedAt: "2026-01-01T00:00:00Z", freshness: "current", cycleComplete: true, observedAt: new Date(Date.now() + 1000).toISOString() } } };
+      else if (url === fixture.apiUrl + "search") body = { results: options.noSearch ? [] : [{ project: fixture.project, sessionId: fixture.sessionId, observation: clone(fresh) }] };
+      else if (url === fixture.apiUrl + "graph/query") {
+        const query = JSON.parse(init.body);
+        assert.equal(query.project, fixture.project);
+        if (options.graphQuery) body = options.graphQuery(query, observations);
+        else {
+          const nodes = options.noGraphQueryNodes ? [] : linkedNodes(observations).filter(n=>!query.startNodeId || n.id===query.startNodeId);
+          body = fullPage(query,nodes);
+        }
+      }
+      else throw Error("UNDECLARED_SYNTHETIC_HTTP");
+      return { status: 200, async json() { return body; } };
+    },
+    secret() { calls.secrets++; return "SYNTHETIC_REQUEST_TOKEN"; },
+    async save(root, record) { assert.equal(root, config.evidenceRoot); calls.saved.push(clone(record)); return options.noStorageAck ? {} : { executionId: record.executionId, resultHash: "a".repeat(64) }; },
+    now() { return clock.now; }, schedule(fn, delay) { const id = ++timerId; timers.set(id, { fn, at: clock.now + delay }); return id; }, cancel(id) { timers.delete(id); }, record(event) { calls.records.push(clone(event)); return true; },
+  };
+  return { input, dependencies, calls, files, baseline, observations, scopes, clock, timers, put, stateRows, run: () => runSyntheticNativeOperatingE2e(input, dependencies), advance(ms) { clock.now += ms; for (const [id, timer] of [...timers]) if (timer.at <= clock.now) { timers.delete(id); timer.fn(); } } };
+}
+const captureCalls = s => s.calls.sdk.filter(c => c.id === "mem::codex-source-capture");
+const scopeConfig = s => ({ scope: { fixture: s.input.fixturePlan.budget.fixture, observed: s.input.fixturePlan.budget.observed, allowedRoot: s.input.fixturePlan.budget.allowedRoot, forbiddenRoots: s.input.fixturePlan.budget.forbiddenRoots }, plan: s.input.fixturePlan.state, deadlineMs: 1000 });
+function stateHarness(options = {}) { const s = scenario(options), reads = []; const reader = createNativeFixtureStateReader(scopeConfig(s), { read(scope) { reads.push(scope); return options.read ? options.read(scope) : s.stateRows(scope); }, now: s.dependencies.now, schedule: s.dependencies.schedule, cancel: s.dependencies.cancel, record: s.dependencies.record }); return { s, reads, reader }; }
+
+test("real operating prelude/core/qualifier use one budget and real seven-stage assertions", async () => {
+  const s = scenario(), value = await s.run(); assert.equal(value.result.success, true); assert.equal(value.budget.counts.capture, 9); assert.equal(captureCalls(s).length, 9);
+  assertNoAuthFingerprints({ result: value, saved: s.calls.saved });
+  assert.deepEqual(Object.keys(value.result.stages), ["worker-start", "capture", "discovery", "drain", "search", "status", "qualification"]); assert(Object.values(value.result.stages).every(v => v.status === "passed"));
+  assert.equal(value.result.stages.qualification.result.preserved, 1); assert.equal(value.result.stages.qualification.result.authenticationPreserved, true); assert.equal(value.result.stages.qualification.result.existingGraph.sourceId, "obs_existing"); assert.equal(value.result.stages.qualification.result.freshGraph.sourceId, "obs_fresh");
+  assert.equal(value.budget.counts.graph, 3); assert.deepEqual(value.stateReads.counts, [4, 3]); assert.equal(s.calls.saved.length, 1); assert.equal(s.calls.saved[0].storageState, "unconfirmed"); assert.equal(value.result.storageState, "prepared"); assert.equal(s.calls.shutdowns, 1); assert.equal(s.calls.writes.length, 0);
+  for (const key of ["actualFixtureExecutionAllowed", "physicalOwnershipProven", "durableOnceOnlyProven", "workerSchedulerModelRequestsBounded"]) assert.equal(value[key], false);
+  assert(s.calls.sdk.filter(c => c.id !== "state::list").every(c => c.signal instanceof AbortSignal)); assert.equal(s.timers.size, 0);
+});
+test("core ninth capture cannot bypass prelude reservation", async () => {
+  const s = scenario(); s.input.fixturePlan.budget.limits.capture = 8; let error; try { await s.run(); } catch (e) { error = e; }
+  assert.equal(captureCalls(s).length, 8); assert.equal(error.result.failedStage, "capture"); assert.equal(error.fixtureEvidence.budget.counts.capture, 8); assert.equal(s.calls.saved[0].success, false); assert.equal(s.calls.saved.length, 1);
+});
+test("zero prelude budget dispatches zero SDK capture or HTTP calls", async () => {
+  const s = scenario(); s.input.fixturePlan.budget.limits.capture = 0; await assert.rejects(s.run()); assert.equal(captureCalls(s).length, 0); assert.equal(s.calls.http.length, 0); assert.equal(s.calls.saved.length, 0); assert.equal(s.calls.shutdowns, 1);
+});
+test("prelude callback failure is terminal and retains evidence without refund or retry", async () => {
+  const s = scenario({ captureFailure: 2 }); let error; try { await s.run(); } catch (e) { error = e; }
+  assert.equal(captureCalls(s).length, 2); assert.equal(error.fixtureEvidence.budget.counts.capture, 2); assert.equal(error.fixtureEvidence.budget.state, "UNKNOWN"); assert(error.fixtureEvidence.budget.events.length > 0); assert(!JSON.stringify(error.fixtureEvidence).includes("RAW_CALLBACK_SECRET")); assert.equal(s.calls.http.length, 0); assert.equal(s.calls.shutdowns, 1);
+});
+test("prelude deadline leaves remote completion UNKNOWN and sends no core retry", async () => {
+  const s = scenario({ hangPrelude: true }); const pending = s.run().catch(e => e); await immediate(); s.advance(1000); const error = await pending;
+  assert.equal(captureCalls(s).length, 1); assert.equal(captureCalls(s)[0].signal.aborted, true); assert.equal(error.fixtureEvidence.budget.state, "UNKNOWN"); assert.equal(error.fixtureEvidence.budget.remoteCompletionConfirmed, false); assert.equal(error.fixtureEvidence.budget.remoteMayContinue, true); assert.equal(s.calls.saved.length, 0);
+});
+test("original core deadline retains original failed evidence and cancellation uncertainty", async () => {
+  const s = scenario({ hangCore: true, coreTimeout: true }); let error; try { await s.run(); } catch (e) { error = e; }
+  assert.equal(captureCalls(s).length, 9); assert.equal(error.result.failedStage, "capture"); assert.match(error.result.remoteCancellation, /unconfirmed/); assert.equal(error.fixtureEvidence.budget.state, "UNKNOWN"); assert.equal(error.fixtureEvidence.budget.remoteMayContinue, true); assert.equal(s.calls.saved.length, 1); assert.equal(s.calls.saved[0].success, false); assert.equal(s.calls.sdk.filter(c => c.id.endsWith("discover")).length, 0);
+});
+for (const [name, edit] of [
+  ["missing-plan", s => { delete s.input.fixturePlan; }], ["real-mode", s => { s.input.fixturePlan.executionMode = "real"; }], ["unverified-observer", s => { s.input.fixturePlan.budget.observed.installNonce = "4".repeat(32); }], ["wrong-project", s => { s.input.config.project = "foreign"; }], ["wrong-source", s => { s.input.config.sourceRoot += "/other"; }], ["foreign-baseline", s => { s.input.config.baselinePath = "X:/operating/private.json"; }], ["foreign-evidence", s => { s.input.config.evidenceRoot = "X:/operating/evidence"; }], ["proof-boolean-is-not-authority", s => { s.input.fixturePlan.physicalOwnershipVerified = true; }], ["unbounded-state-plan", s => { s.input.fixturePlan.state.scopes[0].rowCounts = []; }], ["missing-effect", s => { delete s.dependencies.fetch; }],
+]) test("fixture admission fail-closed before any I/O: " + name, async () => { const s = scenario(); edit(s); await assert.rejects(async () => s.run()); assert.equal(s.calls.connects, 0); assert.equal(s.calls.reads.length, 0); assert.equal(s.calls.sdk.length, 0); assert.equal(s.calls.http.length, 0); });
+test("CLI/nonfixture entry refuses fixture marker before I/O", async () => { const s = scenario(); s.input.config.fixture = {}; await assert.rejects(async () => runNativeOperatingE2e(s.input, s.dependencies)); assert.equal(s.calls.connects, 0); assert.equal(s.calls.reads.length, 0); });
+for (const [name, options, stage] of [["original-exact-target", { badCoreTarget: true }, "capture"], ["exact-search", { noSearch: true }, "search"], ["source-content-preservation", { mutation: "narrative" }, "qualification"], ["source-identity-preservation", { mutation: "source" }, "qualification"], ["tombstone-preservation", { mutation: "deleted" }, "qualification"], ["opaque-auth-preservation", { authChanged: true }, "qualification"], ["existing-automatic-graph", { noGraph: true }, "qualification"], ["fresh-graph-activation", { oldFreshGraph: true }, "qualification"], ["graph-query-link", { noGraphQueryNodes: true }, "qualification"]]) test("original preservation/qualification refusal retained: " + name, async () => {
+  const s = scenario(options); let error; try { await s.run(); } catch (e) { error = e; }
+  assert.equal(error.result.failedStage, stage); assert.equal(error.result.success, false); assert.equal(s.calls.saved.length, 1); assert.equal(s.calls.saved[0].success, false); assert.notEqual(error.fixtureEvidence.budget.state, "READY");
+  if (options.authChanged) {
+    assert.equal(error.result.error, "Authentication preservation mismatch");
+    assertNoAuthFingerprints({ message: error.message, result: error.result, saved: s.calls.saved });
+  }
+});
+test("missing execution-bound save acknowledgement still refuses success", async () => { const s = scenario({ noStorageAck: true }); let error; try { await s.run(); } catch (e) { error = e; } assert.equal(error.result.success, false); assert.match(error.result.saveError, /storage acknowledgment/); assert.equal(s.calls.saved.length, 1); });
+test("state exact scope and counts admitted and then exhausted without another callback", async () => {
+  const h = stateHarness(); const scope = h.s.scopes[0].scope; for (let n = 0; n < 4; n++) assert.equal((await h.reader.rows(scope)).length, 2); await assert.rejects(h.reader.rows(scope)); assert.equal(h.reads.length, 4); assert.deepEqual(h.reader.snapshot().counts, [4, 0]);
+});
+for (const scope of ["mem:obs:foreign", "mem:sessions", "mem:obs:*", "mem:graph:edges", "mem:graph:nodes", "mem:graph:results:foreign"]) test("other state scope is refused before SDK: " + scope, async () => { const h = stateHarness(); await assert.rejects(h.reader.rows(scope)); assert.equal(h.reads.length, 0); await assert.rejects(h.reader.rows(h.s.scopes[0].scope)); assert.equal(h.reads.length, 0); });
+for (const [name, edit] of [
+  ["wrong-count", rows => rows.slice(1)], ["duplicate", rows => [rows[0], clone(rows[0])]], ["foreign-project", rows => rows.map(x => ({ ...x, project: "foreign" }))], ["foreign-session", rows => rows.map(x => ({ ...x, sessionId: "foreign" }))], ["foreign-id", rows => rows.map(x => ({ ...x, id: "foreign" }))], ["sparse", () => Array(2)], ["getters", rows => { Object.defineProperty(rows[0], "project", { enumerable: true, get() { throw Error("RAW_SECRET"); } }); return rows; }],
+]) test("state row validation rejects and never retries: " + name, async () => { const h = stateHarness({ editRows: edit }); await assert.rejects(h.reader.rows(h.s.scopes[0].scope)); assert.equal(h.reads.length, 1); await assert.rejects(h.reader.rows(h.s.scopes[0].scope)); assert.equal(h.reads.length, 1); assert.equal(h.reader.snapshot().state, "UNKNOWN"); assert(!JSON.stringify(h.reader.snapshot()).includes("RAW_SECRET")); });
+test("state callback timeout preserves reservation and remote UNKNOWN", async () => { const h = stateHarness({ read() { return new Promise(() => {}); } }); const p = h.reader.rows(h.s.scopes[0].scope).catch(e => e); await immediate(); h.s.advance(1000); assert(await p instanceof Error); assert.equal(h.reads.length, 1); assert.equal(h.reader.snapshot().state, "UNKNOWN"); assert.equal(h.reader.snapshot().remoteMayContinue, true); assert.equal(h.reader.snapshot().remoteCompletionConfirmed, false); await assert.rejects(h.reader.rows(h.s.scopes[0].scope)); assert.equal(h.reads.length, 1); });
+test("nonfixture run preserves existing path and complete qualifier without fixture restrictions", async () => { const s = scenario(); const result = await runNativeOperatingE2e(s.input, s.dependencies); assert.equal(result.success, true); assert.equal(result.stages.qualification.result.preserved, 1); assert.equal(captureCalls(s).length, 9); assert.equal(s.calls.saved.length, 1); assert.equal(s.calls.records.length, 0); assert.equal(s.calls.shutdowns, 1); });
+test("operating path finds exact source links in the active generation through authenticated project pages", async () => {
+  const pages = [];
+  const s = scenario({ graphQuery(query, observations) {
+    const linked = observations.map(o => ({ id: "rotated-" + o.id, project: o.project, sourceObservationIds: [o.id] }));
+    if (query.startNodeId) return fullPage(query, linked.filter(n => n.id === query.startNodeId));
+    pages.push(query.offset);
+    const decoys = Array.from({ length: query.limit }, (_, i) => ({ id: "decoy-" + i, project: query.project, sourceObservationIds: ["unrelated"] }));
+    return fullPage(query, query.offset === 0 ? decoys : linked, decoys.length + linked.length);
+  } });
+  const result = await runNativeOperatingE2e(s.input, s.dependencies);
+  const { existingGraph, freshGraph } = result.stages.qualification.result;
+  assert.deepEqual(existingGraph.nodes, ["rotated-obs_existing"]); assert.equal(existingGraph.sourceKey, "source_old");
+  assert.deepEqual(freshGraph.nodes, ["rotated-obs_fresh"]); assert.equal(freshGraph.sourceKey, "source_new");
+  assert.deepEqual(pages, [0, 500]);
+  assert.deepEqual(s.calls.sdk.filter(c => c.id === "state::get").map(c => [c.payload.scope,c.payload.key]), [[s.scopes[1].scope,"obs_fresh"],[s.scopes[1].scope,"obs_existing"],[s.scopes[0].scope,"obs_existing"],[s.scopes[1].scope,"obs_fresh"],[s.scopes[0].scope,"obs_fresh"]]);
+  assert(!s.calls.sdk.some(c => c.id === "state::list" && c.payload.scope.startsWith("mem:graph:")));
+});
+for (const change of ["source", "project"]) test("operating receipt rejects a reused node ID after its active " + change + " changes", async () => {
+  const s = scenario({ graphQuery(query, observations) {
+    const first = observations[0];
+    const node = { id: "reused", project: first.project, sourceObservationIds: [first.id] };
+    if (query.startNodeId && change === "source") node.sourceObservationIds = ["unrelated"];
+    if (query.startNodeId && change === "project") node.project = "foreign";
+    return fullPage(query,query.startNodeId ? [node] : [node,linkedNodes(observations)[1]]);
+  } });
+  await assert.rejects(runNativeOperatingE2e(s.input, s.dependencies), /Queried graph node no longer links|invalid scoped node page/);
+  assert.equal(s.calls.saved.length, 1); assert.equal(s.calls.saved[0].success, false); assert.equal(s.calls.shutdowns, 1);
+});
+test("nonfixture baseline preserves wx output and SDK cleanup", async () => { const s = scenario(); const result = await runNativeOperatingE2e({ ...s.input, mode: "baseline" }, s.dependencies); assert.equal(result.observations, 1); assert.equal(s.calls.writes.length, 1); assert.equal(s.calls.writes[0].flags.flag, "wx"); assert.equal(s.calls.saved.length, 0); assert.equal(s.calls.http.length, 0); assert.equal(captureCalls(s).length, 0); assert.equal(s.calls.shutdowns, 1); });
+
+for (const [name, mutate] of [
+  ["epoch", result => { result.graphEpoch = NEXT_EPOCH; }],
+  ["sourceKey", result => { result.sourceKeyDigest = hash("a different key"); }],
+  ["revision", result => { result.inputDigest = hash("earlier content"); }],
+  ["partial-coverage", result => { result.coverage.nextOffset--; }],
+  ["foreign-length", result => { result.coverage.nextOffset++; result.coverage.totalLength++; }],
+  ["restored-verified", result => { result.importedGraphVerified = true; }],
+  ["unverified-import", result => { result.importedGraphVerified = false; }],
+  ["legacy-fresh", result => { delete result.sourceKeyDigest; }],
+]) test("rejects fresh receipt with incompatible " + name, async () => {
+  const s = scenario({ resultRow(result) { if (result.id === "obs_fresh") mutate(result); return result; } });
+  await assert.rejects(s.run());
+  assert.equal(s.calls.saved[0].success, false);
+  assert.equal(s.calls.saved[0].failedStage, "qualification");
+});
+test("a legacy receipt can establish an existing current link only", async () => {
+  const s = scenario({ resultRow(result) { if (result.id === "obs_existing") delete result.sourceKeyDigest; return result; } });
+  const stage = (await s.run()).result.stages.qualification.result;
+  assert.equal(stage.existingGraph.status, "current-linked-node");
+  assert(!Object.hasOwn(stage.existingGraph, "extraction"));
+  assert.equal(stage.freshGraph.status, "verified-extraction");
+});
+for (const field of ["revision","source key"]) test("rereads current " + field + " from the exact native observation", async () => {
+  const s = scenario({ editRows(rows, scope, ordinal) {
+    if (ordinal >= 4) {
+      if (field === "revision") rows[1].title += " changed";
+      else rows[1].codexSource.key += "_changed";
+    }
+    return rows;
+  } });
+  await assert.rejects(s.run(), /observation changed during verification/);
+  assert.equal(s.calls.saved[0].success, false);
+});
+for (const when of ["discovery","recheck"]) {
+  for (const [name, mutate] of [
+    ["offset", p => { p.offset++; }], ["limit", p => { p.limit--; }], ["short", p => { p.totalNodes++; }],
+    ["overfull", p => { p.totalNodes = 0; }], ["fraction", p => { p.totalNodes = .5; }],
+    ["unknown-total", p => { delete p.totalsExact; }], ["inexact", p => { p.totalsExact = false; }],
+    ["missing-epoch", p => { delete p.graphEpoch; }], ["duplicate-node", p => { p.nodes.push(p.nodes[0]); p.totalNodes++; }],
+  ]) test("rejects a matching node on an invalid " + when + " page: " + name, async () => {
+    const s = scenario({ graphQuery(q, observations) {
+      const nodes = linkedNodes(observations).filter(n => !q.startNodeId || q.startNodeId === n.id);
+      const p = fullPage(q,nodes);
+      if (Boolean(q.startNodeId) === (when === "recheck")) mutate(p);
+      return p;
+    } });
+    await assert.rejects(s.run(), /Graph link unverified/);
+    assert.equal(s.calls.http.filter(c=>c.url.endsWith("graph/query")).length, when === "discovery" ? 1 : 2);
+  });
+}
+test("rejects a generation switch between discovery and recheck", async () => {
+  const s = scenario({ graphQuery(q, observations) {
+    const p = fullPage(q, linkedNodes(observations));
+    if (q.startNodeId) p.graphEpoch = NEXT_EPOCH;
+    return p;
+  } });
+  await assert.rejects(s.run(), /epoch changed/);
+});
+for (const mode of ["synthetic","operating-wrapper"]) test("shared graph call limit stops " + mode + " before dispatch nine", async () => {
+  const s = scenario({ graphQuery(q, observations) {
+    if (q.startNodeId) return fullPage(q, linkedNodes(observations).slice(0,1));
+    const page = Array.from({length:q.limit}, (_, i) => ({ id: "decoy-"+(q.offset+i), project:q.project, sourceObservationIds:[] }));
+    if (q.offset===0) page[0]=linkedNodes(observations)[0];
+    return fullPage(q,page,10000);
+  } });
+  await assert.rejects(mode === "synthetic" ? s.run() : runNativeOperatingE2e(s.input,s.dependencies), /unverified: graph request budget exhausted/);
+  assert.equal(s.calls.http.filter(c=>c.url.endsWith("graph/query")).length,8);
+  assert.equal(s.calls.saved[0].success,false);
+});
+test("source projection strips ambient UI and measures UTF-16 coverage", async () => {
+  const s=scenario({ ambient:true });
+  assert.equal((await s.run()).result.stages.qualification.result.freshGraph.status, "verified-extraction");
+});
+
+test("an explicitly empty legacy epoch binds a new source-key receipt", async () => {
+  const s = scenario({ resultRow(r) { r.graphEpoch = ""; return r; }, graphQuery(q, observations) {
+    return { ...fullPage(q, linkedNodes(observations)), graphEpoch: "" };
+  } });
+  assert.equal((await s.run()).result.stages.qualification.result.freshGraph.graphEpoch,"");
+});
+for (const reason of ["changed count","overlapping IDs","early last page"]) test("discovery rejects " + reason + " even when the next page links", async () => {
+  const s = scenario({ graphQuery(q, observations) {
+    if (q.offset === 0) {
+      const rows = Array.from({length:500},(_, i)=>({id:"previous-"+i,project:q.project,sourceObservationIds:[]}));
+      return {...fullPage(q,rows,502),truncated:reason !== "early last page"};
+    }
+    const rows = linkedNodes(observations);
+    if (reason === "changed count") rows.push({id:"new",project:q.project,sourceObservationIds:[]});
+    else if (reason === "overlapping IDs") rows[1].id="previous-0";
+    return fullPage(q,rows,500+rows.length);
+  } });
+  await assert.rejects(s.run(),/Graph link unverified/);
+  assert.equal(s.calls.saved[0].success,false);
+});
+test("only the bound extraction fields appear in qualification evidence", async () => {
+  const s=scenario({ resultRow(r) { r.unexpected="SYNTHETIC_PRIVATE_EXTRA";r.coverage.extra=r.unexpected;return r; } });
+  const result=(await s.run()).result;
+  assert(!JSON.stringify(result).includes("SYNTHETIC_PRIVATE_EXTRA"));
+});
+
+for (const mode of ["synthetic","operating-wrapper"]) test("same epoch and count cannot combine disjoint node revisions in " + mode, async () => {
+  const observed = [];
+  const s = scenario({ graphQuery(q, observations) {
+    const rows = linkedNodes(observations);
+    const revision = (q.offset === 0 ? "a" : "b").repeat(64);
+    observed.push(revision);
+    const nodes = q.offset === 0
+      ? [rows[0], ...Array.from({length:499}, (_,i) => ({ id:"old-page-"+i, project:q.project, sourceObservationIds:[] }))]
+      : [rows[1]];
+    return { ...fullPage(q, nodes, 501), graphRevision: revision };
+  } });
+  const run = mode === "synthetic" ? s.run() : runNativeOperatingE2e(s.input,s.dependencies);
+  await assert.rejects(run,/active graph revision changed or unavailable/);
+  assert.equal(observed.length,2);
+  assert.equal(s.calls.saved[0].success,false);
+});
+for (const at of ["discovery","first ID","last ID"]) test("missing graph revision at " + at + " leaves qualification incomplete", async () => {
+  let graphCalls=0;
+  const s=scenario({graphQuery(q,observations){
+    graphCalls++;
+    const page=fullPage(q,linkedNodes(observations).filter(n=> !q.startNodeId || q.startNodeId===n.id));
+    if (graphCalls==={"discovery":1,"first ID":2,"last ID":3}[at]) delete page.graphRevision;
+    return page;
+  }});
+  await assert.rejects(s.run(),/revision changed or unavailable/);
+  assert.equal(s.calls.saved[0].success,false);
+});
+test("a new publication between the two ID rechecks invalidates both proofs", async () => {
+  const s=scenario({graphQuery(q,observations){
+    const nodes=linkedNodes(observations);
+    const p=fullPage(q,nodes.filter(n=> !q.startNodeId || q.startNodeId===n.id));
+    if(q.startNodeId===nodes[1].id) p.graphRevision="b".repeat(64);
+    return p;
+  }});
+  await assert.rejects(s.run(),/revision changed or unavailable/);
+  assert.equal(s.calls.http.filter(c=>c.url.endsWith("graph/query")).length,3);
+});
+test("ordinary Qwen progression waits for the fresh receipt before opening the joint revision", async () => {
+  const order = [];
+  const s=scenario({pendingFreshReads:1, onResultRead(ordinal){order.push(ordinal===1?"pending":"ready");},
+    graphQuery(q,observations){
+      order.push(q.startNodeId ? "ID" : "discover");
+      const nodes=linkedNodes(observations);
+      return { ...fullPage(q,nodes.filter(n=>!q.startNodeId || q.startNodeId===n.id)), graphRevision:"b".repeat(64) };
+    }});
+  const { result,budget }=await s.run();
+  const {existingGraph,freshGraph}=result.stages.qualification.result;
+  assert.deepEqual(order,["pending","ready","discover","ready","ready","ID","ID"]);
+  assert.equal(existingGraph.graphRevision,"b".repeat(64));
+  assert.equal(freshGraph.graphRevision,existingGraph.graphRevision);
+  assert.equal(budget.counts.graph,3);
+});
+test("a fresh receipt replaced after readiness is verified from canonical state inside the window", async()=>{
+  let fetching=false;
+  const s=scenario({graphQuery(q,observations){fetching=true;return fullPage(q,linkedNodes(observations));},
+    resultRow(r){if(fetching && r.id==="obs_fresh")r.inputDigest=hash("changed while verifying");return r;}});
+  await assert.rejects(s.run(),/input digest mismatch/);
+  assert.equal(s.calls.saved[0].success,false);
+});
+
+test("a partially extracted source finishes before the revision window opens", async () => {
+  let reads=0, discoveries=0;
+  const s=scenario({ resultRow(result) {
+    if(result.id==="obs_fresh" && ++reads===1) result.coverage.nextOffset--;
+    return result;
+  }, graphQuery(q,observations) {
+    assert(reads>=2);
+    if(q.offset===0) discoveries++;
+    return fullPage(q,linkedNodes(observations).filter(n=>!q.startNodeId||q.startNodeId===n.id));
+  }});
+  s.scopes[1].rowCounts.push(2);
+  assert.equal((await s.run()).result.success,true);
+  assert.equal(discoveries,1);
+});
