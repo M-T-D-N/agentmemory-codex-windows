@@ -411,15 +411,19 @@ describe("capture spool retention until durable", () => {
 
   it("refuses new overflow while preserving every unconfirmed capture", () => {
     let retained = 0;
-    for (let i = 0; i < 400; i++) {
-      if (retainSent(URL, `evc_r${String(i).padStart(11, "0")}`, body(`r${i}`), { bootId: BOOT_A, durableAfterMs: 60_000 }, { dir, policy })) retained++;
+    const attempts = 12;
+    for (let i = 0; i < attempts; i++) {
+      const eventId = `evc_r${String(i).padStart(11, "0")}`;
+      const record = body(`r${i}:${"x".repeat(4096)}`);
+      if (retainSent(URL, eventId, record, { bootId: BOOT_A, durableAfterMs: 60_000 }, { dir, policy })) retained++;
     }
-    expect(retained).toBeGreaterThan(0);
-    expect(retained).toBeLessThan(400);
+    expect(retained).toBeGreaterThan(1);
+    expect(retained).toBeLessThan(attempts);
     const before = spoolSummary(URL, { dir, policy });
+    expect(before.retained).toBe(retained);
     expect(before.retainedBytes).toBeLessThanOrEqual(policy.maxBytes);
     const saved = sentFiles().sort().map(name => readFileSync(join(dir, name), "utf8"));
-    expect(appendSpool(URL, "evc_unsent000001", body("unsent".repeat(100)), "unreachable", { dir, policy })).toMatchObject({spooled:false, dropped:"full"});
+    expect(appendSpool(URL, "evc_unsent000001", body("unsent".repeat(1200)), "unreachable", { dir, policy })).toMatchObject({spooled:false, dropped:"full"});
     const after = spoolSummary(URL, { dir, policy });
     expect(after.records).toBe(0);
     expect(after.retained).toBe(before.retained);

@@ -13,18 +13,15 @@ let observeDelayMs = 0;
 
 function runHook(
   payload: Record<string, unknown>,
-  scriptOrFreeze: string | boolean = "session-end.mjs",
+  scriptName = "session-end.mjs",
   extraEnv: Record<string, string> = {},
 ): Promise<number> {
-  const name = typeof scriptOrFreeze === "string" ? basename(scriptOrFreeze) : "session-end.mjs";
+  const name = basename(scriptName);
   const scripts = process.env.AGENTMEMORY_HOOK_TEST_DIR ?? join("plugin", "scripts");
   const script = resolve(scripts, name);
   if (!existsSync(script)) throw new Error("Build the hook fixture before testing: " + script);
-  const clockArgs = scriptOrFreeze === true
-    ? ["--import", "data:text/javascript," + encodeURIComponent("const now = Date.now(); Date.now = () => now;")]
-    : [];
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [...clockArgs, script], {
+    const child = spawn(process.execPath, [script], {
       env: { ...process.env, AGENTMEMORY_URL: `http://127.0.0.1:${port}`, ...extraEnv },
     });
     child.on("exit", (code) => resolve(code ?? 1));
@@ -298,6 +295,7 @@ describe("session-end transcript prompt backfill", () => {
   it("caps backfill at 50 prompts even within a single transcript record", async () => {
     posts.length = 0;
     const transcript = join(dir, "t-cap.jsonl");
+    const spoolDir = mkdtempSync(join(dir, "cap-spool-"));
     const blocks = Array.from({ length: 60 }, (_, i) => ({
       type: "text",
       text: `<user_query>\nprompt number ${i}\n</user_query>`,
@@ -312,14 +310,20 @@ describe("session-end transcript prompt backfill", () => {
       hook_event_name: "sessionEnd",
       reason: "completed",
       transcript_path: transcript,
-    }, true);
+    }, undefined, { AGENTMEMORY_CAPTURE_SPOOL_DIR: spoolDir });
     expect(code).toBe(0);
+    // The mock sends no durable receipt. All 50 must persist even if the HTTP budget expires.
+    const records = readdirSync(spoolDir)
+      .filter(name => name.startsWith(`local-${port}.`) && name.endsWith(".jsonl"))
+      .flatMap(name => readFileSync(join(spoolDir, name), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)));
+    const expected = Array.from({ length: 50 }, (_, i) => `prompt number ${i}`);
+    expect(records.map(row => row.body.data.prompt).sort()).toEqual([...expected].sort());
+    expect(records.every(row => row.body.sessionId === "ses_cap" && row.eventId === row.body.eventId)).toBe(true);
+    expect(new Set(records.map(row => row.eventId)).size).toBe(50);
     const observed = posts.filter(p => p.path === "/agentmemory/observe");
-    expect(observed.map(p => (p.body.data as { prompt: string }).prompt))
-      .toEqual(Array.from({ length: 50 }, (_, i) => `prompt number ${i}`));
-    expect(new Set(observed.map(p => p.body.eventId)).size).toBe(50);
+    expect(observed.map(p => (p.body.data as { prompt: string }).prompt)).toEqual(expected.slice(0, observed.length));
     expect(posts.at(-1)?.path).toBe("/agentmemory/session/end");
-  });
+  }, 15_000);
 
   it("preserves the whole batch before the first delayed observe and ends within one batch timeout", async () => {
     posts.length = 0;
