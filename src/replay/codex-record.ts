@@ -16,6 +16,7 @@ export interface CodexParseState {
   finalMessages: Array<{ id: string | null; digest: string; displayDigest?: string }>;
   finalMirrors: Array<{ id: string; digest: string }>;
   userInputToolIds: string[];
+  progressToolCalls?: ProgressDisplay[];
 }
 
 export interface CodexNativeMessage {
@@ -48,6 +49,46 @@ const digest = (text: string) => createHash("sha256").update(text).digest("hex")
 const asRecord = (value: unknown): Record<string, unknown> | null =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const identity = (value: unknown): value is string => typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 512;
+
+
+type ProgressDisplay = { id: string; digest: string };
+const progressId = (id: unknown): id is string => identity(id) && /^call_[A-Za-z0-9_-]+$/.test(id);
+
+function progressProof(id: unknown, text: unknown): ProgressDisplay | null {
+  // Redaction can collapse distinct private strings. Keep neither a weak match nor a secret fingerprint.
+  return progressId(id) && typeof text === "string" && text.trim() && stripPrivateData(text) === text
+    ? { id, digest: digest(text) } : null;
+}
+
+export function codexProgressToolCall(payload: Record<string, unknown>): ProgressDisplay | null {
+  if (payload.type !== "function_call" || payload.name !== "send_message_to_user_async" ||
+      payload.namespace != null || !progressId(payload.call_id) || typeof payload.arguments !== "string") return null;
+  let args: Record<string, unknown> | null;
+  try { args = asRecord(JSON.parse(payload.arguments)); }
+  catch { return null; }
+  return args && Object.keys(args).length === 1 ? progressProof(payload.call_id, args.message) : null;
+}
+
+export function codexProgressDisplay(item: Record<string, unknown>): ProgressDisplay | null {
+  if (item.type !== "AgentMessage" || item.phase !== "final_answer" || !progressId(item.id) ||
+      !Array.isArray(item.content) || item.content.length !== 1) return null;
+  const part = asRecord(item.content[0]);
+  return part && (part.type === "Text" || part.type === "text") && Object.keys(part).length === 2
+    ? progressProof(item.id, part.text) : null;
+}
+
+export function validCodexProgressCalls(value: unknown): boolean {
+  if (value === undefined) return true; // Checkpoints predating progress display proofs.
+  if (!Array.isArray(value) || value.length > 128) return false;
+  const ids = new Set<string>();
+  return value.every(entry => {
+    const row = asRecord(entry);
+    if (!row || !progressId(row.id) || ids.has(row.id) || typeof row.digest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(row.digest) || Object.keys(row).length !== 2) return false;
+    ids.add(row.id);
+    return true;
+  });
+}
 
 export function initialCodexParseState(normalSessionSeen = false): CodexParseState {
   return { turnId: null, normalUserSeen: false, normalSessionSeen, internalTurn: false,
@@ -177,6 +218,7 @@ export function parseCodexRecord(
         state.userMessages = []; state.userMirrors = [];
         state.finalMessages = []; state.finalMirrors = [];
         state.userInputToolIds = [];
+        delete state.progressToolCalls;
       }
       return excluded("turn_started");
     }
@@ -218,6 +260,12 @@ export function parseCodexRecord(
         const existing = state.finalMirrors.find(mirror => mirror.id === item.id);
         const primary = state.finalMessages.find(message => message.id === item.id);
         if ((existing && existing.digest !== fingerprint) || (primary && finalDisplayDigest(primary) !== fingerprint)) return unknown("conflicting_final_item_identity");
+        if (!existing && !primary && state.progressToolCalls?.length) {
+          const shown = codexProgressDisplay(item);
+          if (shown && state.progressToolCalls.some(call => call.id === shown.id && call.digest === shown.digest)) {
+            return excluded("progress_tool_display");
+          }
+        }
         if (!existing) {
           if (state.finalMirrors.length >= 128) return unknown("excessive_final_items_in_turn");
           state.finalMirrors.push({ id: item.id, digest: fingerprint });
@@ -267,6 +315,16 @@ export function parseCodexRecord(
     return excluded("tool_definitions");
   }
   if (ignoredResponseTypes.has(String(payload.type))) {
+    if (state.turnId && payload.type === "function_call" && progressId(payload.call_id)) {
+      const proof = codexProgressToolCall(payload);
+      const priorCall = state.progressToolCalls?.find(call => call.id === payload.call_id);
+      if ((priorCall && priorCall.digest !== proof?.digest) ||
+          (proof && state.finalMessages.some(message => message.id === proof.id))) return unknown("conflicting_progress_tool_call_identity");
+      if (proof && !priorCall) {
+        // Bound the per-turn checkpoint. A delayed display outside this window takes the ordinary final-message path.
+        state.progressToolCalls = [...(state.progressToolCalls ?? []).slice(-127), proof];
+      }
+    }
     if (payload.type === "function_call" && typeof payload.name === "string" &&
         /(?:^|\.)request_user_input(?:_async)?$/.test(payload.name) && identity(payload.call_id)) {
       if (!state.userInputToolIds.includes(payload.call_id)) {
@@ -346,6 +404,7 @@ export function parseCodexRecord(
   }
   else {
     if (state.finalDigests.length >= 128) return unknown("excessive_final_messages_in_turn");
+    if (nativeMessageId && state.progressToolCalls?.some(call => call.id === nativeMessageId)) return unknown("conflicting_final_message_identity");
     const mirror = nativeMessageId ? state.finalMirrors.find(item => item.id === nativeMessageId) : undefined;
     const existing = nativeMessageId ? state.finalMessages.find(item => item.id === nativeMessageId) : undefined;
     const fingerprint = digest(text), displayDigest = codexAssistantDisplayDigest(text);

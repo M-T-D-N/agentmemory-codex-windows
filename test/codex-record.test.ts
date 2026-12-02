@@ -376,3 +376,76 @@ describe("native memory citation display mirrors", () => {
       .toMatchObject({ status: "unknown", reason: "conflicting_final_message_identity" });
   });
 });
+
+describe("progress tool display provenance", () => {
+  const call = (id: string, text: string, extra = {}) => ({type:"response_item", payload:{
+    type:"function_call", name:"send_message_to_user_async", call_id:id, arguments:JSON.stringify({message:text}), ...extra,
+  }});
+  const display = (id: string, text: string, extra = {}) => ({type:"event_msg",payload:{type:"item_completed",turn_id:"turn-a",
+    item:{type:"AgentMessage",phase:"final_answer",id,content:[{type:"Text",text}],...extra}}});
+  const done = (last: string) => ({type:"event_msg",payload:{type:"task_complete",turn_id:"turn-a",last_agent_message:last}});
+  function normal() {const parse=harness();parse(turn);parse(record("user","u","A synthetic request."));return parse;}
+
+  it("excludes only the progress item and preserves a genuine final even with identical words", () => {
+    const parse=normal(), text="Synthetic progress.";
+    const prior=parse(call("call_A",text)).state;
+    expect(JSON.stringify(prior)).not.toContain(text);
+    expect(parse(display("call_A",text))).toMatchObject({status:"excluded",reason:"progress_tool_display"});
+    parse({type:"response_item",payload:{type:"function_call_output",call_id:"call_A",output:"ok"}});
+    expect(parse(record("assistant","msg_real",text,"final_answer"))).toMatchObject({status:"message",message:{nativeMessageId:"msg_real",text}});
+    expect(parse(display("msg_real",text))).toMatchObject({reason:"final_item_mirror"});
+    expect(parse(done(text))).toMatchObject({status:"excluded",reason:"completion_duplicate"});
+    expect(prior.finalMirrors).toEqual([]);
+  });
+  it.each([
+    ["another call",call("call_B","Working"),display("call_A","Working")],
+    ["another tool",call("call_A","Working",{name:"another_tool"}),display("call_A","Working")],
+    ["another namespace",call("call_A","Working",{namespace:"another"}),display("call_A","Working")],
+    ["changed text",call("call_A","Working"),display("call_A","Working ")],
+    ["malformed arguments",call("call_A","Working",{arguments:"{"}),display("call_A","Working")],
+    ["extra arguments",call("call_A","Working",{arguments:'{"message":"Working","extra":true}'}),display("call_A","Working")],
+    ["private text with same redaction",call("call_A","<private>fixture A</private>"),display("call_A","<private>fixture B</private>")],
+    ["mixed content",call("call_A","Working"),display("call_A","Working",{content:[{type:"Text",text:"Working"},{type:"image"}]})],
+  ])("keeps the original missing-primary check for %s", (_name, fn, item) => {
+    const parse=normal();parse(fn);expect(parse(item)).toMatchObject({reason:"final_item_mirror"});
+    expect(parse(done(""))).toMatchObject({status:"unknown",reason:"completion_has_unmatched_message_mirrors"});
+  });
+  it("keeps one proof on an identical retry and stops before a conflicting reuse of that call ID", () => {
+    const parse=normal(), first=parse(call("call_A","First")).state;
+    const repeat=parse(call("call_A","First")).state;
+    expect(repeat).toEqual(first);
+    expect(parse(call("call_A","Changed"))).toMatchObject({status:"unknown",reason:"conflicting_progress_tool_call_identity",state:repeat});
+  });
+  it("preserves a final display conflict when a later tool reuses its ID", () => {
+    const parse = normal();
+    parse(display("call_A", "Real final"));
+    parse(call("call_A", "Progress"));
+    expect(parse(display("call_A", "Progress"))).toMatchObject({
+      status: "unknown", reason: "conflicting_final_item_identity",
+    });
+  });
+
+  it("detects a canonical final and progress call sharing an ID in either order", () => {
+    const parse = normal();
+    parse(call("call_A", "Progress"));
+    parse(display("call_A", "Progress"));
+    expect(parse(record("assistant", "call_A", "Real final", "final_answer"))).toMatchObject({
+      status: "unknown", reason: "conflicting_final_message_identity",
+    });
+    const reverse = normal();
+    reverse(record("assistant", "call_A", "Real final", "final_answer"));
+    expect(reverse(call("call_A", "Progress"))).toMatchObject({
+      status: "unknown", reason: "conflicting_progress_tool_call_identity",
+    });
+  });
+
+  it("keeps evidence scoped to the turn and leaves earlier unmatched items pending", () => {
+    const parse=normal();
+    parse(display("call_early","Synthetic progress."));parse(call("call_early","Synthetic progress."));
+    expect(parse(done(""))).toMatchObject({status:"unknown",reason:"completion_has_unmatched_message_mirrors"});
+    const next=normal();next(call("call_A","Previous"));
+    next({type:"event_msg",payload:{type:"task_started",turn_id:"turn-b"}});
+    const later=display("call_A","Previous");later.payload.turn_id="turn-b";
+    expect(next(later)).toMatchObject({reason:"final_item_mirror"});
+  });
+});

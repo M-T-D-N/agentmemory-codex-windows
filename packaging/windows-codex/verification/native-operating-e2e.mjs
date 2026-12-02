@@ -39,7 +39,7 @@ export const runSyntheticNativeOperatingE2e = (input, dependencies) => {
   return executeOperating(fixed, dependencies, fixed.fixturePlan);
 };
 // Scoped HTTP responses carry the pinned graph epoch. Count discovery and ID lookups together.
-function createActiveGraphReader(request, project, signal) {
+function createActiveGraphReader(request, project, sessionId, signal, hints) {
   let epoch, revision;
   let used = 0;
   const page = async (params) => {
@@ -72,8 +72,28 @@ function createActiveGraphReader(request, project, signal) {
     return value;
   };
   const isLinked = (node, sourceId) => Array.isArray(node.sourceObservationIds) && node.sourceObservationIds.includes(sourceId);
+  const confirm = async (sourceId, nodeId) => {
+    const checked = await page({ startNodeId: nodeId, maxDepth: 1, limit: 20 });
+    const verified = checked.nodes.filter(node => isLinked(node, sourceId) &&
+      (hints === undefined || (Array.isArray(node.sourceSessionIds) && node.sourceSessionIds.includes(sessionId))));
+    assert(verified.some(node => node.id === nodeId), "Queried graph node no longer links the exact project and source");
+    return { nodes: verified.map(node => node.id), queried: checked.nodes.length };
+  };
   return {
     async discover(sourceIds) {
+      // Hints select an address only. Check the current scoped HTTP response on both sides of the receipt reads.
+      if (hints !== undefined) {
+        assert(hints && typeof hints === "object" && !Array.isArray(hints) &&
+          Object.keys(hints).length === sourceIds.length && sourceIds.every(id =>
+            Object.hasOwn(hints, id) && typeof hints[id] === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:@+~-]{0,255}$/.test(hints[id])),
+          "Graph link unverified: valid hints for every exact source are required");
+        const selected = new Map();
+        for (const id of sourceIds) {
+          await confirm(id, hints[id]);
+          selected.set(id, hints[id]);
+        }
+        return { graphEpoch: epoch, graphRevision: revision, selected };
+      }
       const limit = 500;
       let total;
       const seen = new Set();
@@ -93,12 +113,7 @@ function createActiveGraphReader(request, project, signal) {
         assert(offset + result.nodes.length < total, "No linked node verified for every source in the scoped graph");
       }
     },
-    async confirm(sourceId, nodeId) {
-      const checked = await page({ startNodeId: nodeId, maxDepth: 1, limit: 20 });
-      const verified = checked.nodes.filter(node => isLinked(node, sourceId));
-      assert(verified.some(node => node.id === nodeId), "Queried graph node no longer links the exact project and source");
-      return { nodes: verified.map(node => node.id), queried: checked.nodes.length };
-    },
+    confirm,
   };
 }
 
@@ -192,7 +207,7 @@ async function executeOperating({ mode, config, executionId }, dependencies, fix
         }
         sourceIds.push(row.id);
       }
-      const active = createActiveGraphReader(request, config.project, signal);
+      const active = createActiveGraphReader(request, config.project, config.sessionId, signal, config.graphNodeHints);
       const { graphEpoch, graphRevision, selected } = await active.discover(sourceIds);
       // Read both canonical receipts after discovery and before the revision-bound ID rechecks.
       const graph = async (sourceId, fresh) => {

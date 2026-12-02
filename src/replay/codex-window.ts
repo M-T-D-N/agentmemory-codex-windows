@@ -1,3 +1,4 @@
+import { proveLegacyProgressDisplay } from "./codex-progress-cursor.js";
 import { CodexReadBudget } from "./codex-read-budget.js";
 import { createHash } from "node:crypto";
 import type { CodexSourceHold } from "../types.js";
@@ -5,7 +6,7 @@ import { parseCodexRecordWithHolds, validateCodexSourceHolds } from "./codex-sou
 import type { CodexSourceIdentity } from "../functions/codex-source-identity.js";
 import type { CodexSourceFile } from "../functions/codex-source-segments.js";
 import { canonicalCodexCwd, codexSourceIdentityDigest, withReadOnlyCodexSource } from "../functions/codex-source-identity.js";
-import { initialCodexParseState, pendingCodexMirrors, type CodexNativeMessage, type CodexParseState } from "./codex-record.js";
+import { initialCodexParseState, pendingCodexMirrors, validCodexProgressCalls, type CodexNativeMessage, type CodexParseState } from "./codex-record.js";
 
 export interface CodexSourceCursor {
   version: 1 | 2;
@@ -43,6 +44,7 @@ export function validCodexCursorParser(parser: CodexParseState): boolean {
         parser.finalMessages.some(value => !value || (value.id !== null && typeof value.id !== "string") || !/^[a-f0-9]{64}$/.test(value.digest) ||
           (value.displayDigest !== undefined && (typeof value.displayDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.displayDigest)))) ||
         parser.finalMirrors.some(value => !value || typeof value.id !== "string" || !value.id || !/^[a-f0-9]{64}$/.test(value.digest)) ||
+        !validCodexProgressCalls(parser.progressToolCalls) ||
         !Array.isArray(parser.userInputToolIds) || parser.userInputToolIds.length > 128 ||
         parser.userInputToolIds.some(value => typeof value !== "string" || !value || value.length > 512) ||
         typeof parser.normalUserSeen !== "boolean" ||
@@ -153,8 +155,19 @@ export async function readCodexWindowFromFile(input: Parameters<typeof readCodex
             issue = { reason: "fork_record_precedes_or_lacks_own_history_timestamp", ordinal: ordinal + 1, byteOffset: offset }; break scan;
           }
         }
-        const parsed = parseCodexRecordWithHolds(value, { sessionId: source.sessionId, ordinal: ordinal + 1, byteOffset: offset,
-          includeExcludedMessages: input.includeExcludedMessages }, parser, { sourceHolds: approvedHolds, discoverSourceHolds: input.discoverSourceHolds });
+        const context = { sessionId: source.sessionId, ordinal: ordinal + 1, byteOffset: offset,
+          includeExcludedMessages: input.includeExcludedMessages };
+        const options = { sourceHolds: approvedHolds, discoverSourceHolds: input.discoverSourceHolds };
+        let parsed = parseCodexRecordWithHolds(value, context, parser, options);
+        if (parsed.result.status === "unknown" && parsed.result.reason === "completion_has_unmatched_message_mirrors" &&
+            previous?.version === 1 && !holdMode && previous.byteOffset === offset && !snapshot.identity && !source.continuation && !source.fork) {
+          const repaired = await proveLegacyProgressDisplay(file, offset, ordinal, parser, value, maximumRecordBytes, source.sessionId);
+          if (repaired) {
+            const current = await file.stat();
+            if (current.size === snapshot.size && current.mtimeMs === snapshot.mtimeMs)
+              parsed = parseCodexRecordWithHolds(value, context, repaired, options);
+          }
+        }
         const result = parsed.result;
         sourceHolds.push(...parsed.holds);
         validateCodexSourceHolds(sourceHolds, input.sessionId);

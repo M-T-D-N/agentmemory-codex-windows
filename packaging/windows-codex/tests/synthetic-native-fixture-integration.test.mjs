@@ -369,3 +369,52 @@ test("a partially extracted source finishes before the revision window opens", a
   assert.equal((await s.run()).result.success,true);
   assert.equal(discoveries,1);
 });
+
+function wideGraphHintScenario(change = () => {}) {
+  const queries = [];
+  const s = scenario({ graphQuery(q, observations) {
+    queries.push(q);
+    const [old, fresh] = linkedNodes(observations).map(n => ({...n, sourceSessionIds:[observations[0].sessionId]}));
+    const other = i => ({id:"other_"+i, project:old.project, sourceSessionIds:[], sourceObservationIds:[]});
+    // Old and fresh links lie at opposite ends of a 4002-node exact graph.
+    const byIndex = i => i === 0 ? old : i === 4001 ? fresh : other(i);
+    const rows = q.startNodeId ? [old, fresh].filter(n => n.id === q.startNodeId) :
+      Array.from({length:Math.min(q.limit,4002-q.offset)}, (_,i) => byIndex(q.offset+i));
+    const reply = fullPage(q,rows,q.startNodeId ? rows.length : 4002);
+    change(reply,q,queries.length);
+    return reply;
+  }});
+  s.input.config.graphNodeHints = {obs_existing:"node_old",obs_fresh:"node_new"};
+  return {s,queries};
+}
+
+test("exact graph hints join mixed-age source nodes outside one bounded project inventory", async () => {
+  const {s,queries}=wideGraphHintScenario();
+  const {result,budget}=await s.run();
+  assert.deepEqual(queries.map(q=>q.startNodeId),["node_old","node_new","node_old","node_new"]);
+  assert.equal(budget.counts.graph,4);
+  assert.equal(result.stages.qualification.result.freshGraph.sourceId,"obs_fresh");
+  assert.equal(result.stages.qualification.result.existingGraph.sourceId,"obs_existing");
+});
+
+test("exact graph hints cannot attest a neighbor or another session", async () => {
+  for(const alter of [
+    reply=>{reply.nodes[0].id="a_neighbor";},
+    reply=>{reply.nodes[0].sourceSessionIds=["foreign"];},
+    reply=>{reply.nodes[0].sourceObservationIds=["other"];},
+  ]){
+    const {s}=wideGraphHintScenario((reply,_q,n)=>{if(n===2)alter(reply);});
+    await assert.rejects(s.run(),/hint|exact project and source/);
+    assert.equal(s.calls.saved.at(-1)?.verificationPassed,undefined);
+  }
+});
+
+test("exact graph hints require both selected IDs and preserve the revision across final confirmation", async () => {
+  const invalid=wideGraphHintScenario();
+  invalid.s.input.config.graphNodeHints={obs_existing:"node_old",other:"node_new"};
+  await assert.rejects(invalid.s.run(),/hint/);
+  assert.equal(invalid.queries.length,0);
+  const changed=wideGraphHintScenario((reply,_q,n)=>{if(n===4)reply.graphRevision="e".repeat(64);});
+  await assert.rejects(changed.s.run(),/revision changed or unavailable/);
+  assert.equal(changed.queries.length,4);
+});

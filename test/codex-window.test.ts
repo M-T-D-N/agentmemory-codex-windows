@@ -322,3 +322,29 @@ describe("memory citation cursor continuity", () => {
     await expect(readCodexWindow({ ...input, cursor: invalid })).rejects.toMatchObject({ diagnostic: { reason: "parser" } });
   });
 });
+
+describe("progress displays across a cursor checkpoint", () => {
+  it("retains call proof through append/restart, without capturing it a second time", async () => {
+    const call={type:"response_item",payload:{type:"function_call",name:"send_message_to_user_async",call_id:"call_progress",arguments:JSON.stringify({message:"Synthetic update"})}};
+    const {input,path}=await fixture(jsonl([header,start,user("u","Synthetic question"),call]));
+    const first=await readCodexWindow(input);
+    expect(first.messages.map(m=>m.nativeMessageId)).toEqual(["u"]);
+    const checkpoint=JSON.parse(JSON.stringify(first.cursor));
+    expect(JSON.stringify(checkpoint.parser)).not.toContain("Synthetic update");
+    const display=(id:string,text:string)=>({type:"event_msg",payload:{type:"item_completed",turn_id:"turn-a",item:{type:"AgentMessage",id,phase:"final_answer",content:[{type:"Text",text}]}}});
+    const final={type:"response_item",timestamp:"2026-09-13T00:00:04Z",payload:{type:"message",id:"msg_real",role:"assistant",phase:"final_answer",content:[{type:"output_text",text:"Actual synthetic answer"}]}};
+    await appendFile(path,jsonl([display("call_progress","Synthetic update"),final,display("msg_real","Actual synthetic answer"),
+      {type:"event_msg",payload:{type:"task_complete",turn_id:"turn-a",last_agent_message:"Actual synthetic answer"}}]));
+    const legacy=structuredClone(checkpoint);delete legacy.parser.progressToolCalls;
+    expect((await readCodexWindow({...input,cursor:legacy})).issue?.reason).toBe("completion_has_unmatched_message_mirrors");
+    const malformed=structuredClone(checkpoint);
+    malformed.parser.progressToolCalls=[{id:"call_progress",digest:"not-a-digest"}];
+    await expect(readCodexWindow({...input,cursor:malformed})).rejects.toMatchObject({diagnostic:{reason:"parser"}});
+    const resumed=await readCodexWindow({...input,cursor:checkpoint});
+    expect(resumed).toMatchObject({issue:null,caughtUp:true});
+    expect(resumed.messages.map(m=>[m.nativeMessageId,m.text])).toEqual([["msg_real","Actual synthetic answer"]]);
+    const replayed=await readCodexWindow({...input,cursor:checkpoint});
+    expect(replayed.cursor).toEqual(resumed.cursor); expect(replayed.messages).toEqual(resumed.messages);
+    expect((await readCodexWindow({...input,cursor:resumed.cursor})).messages).toEqual([]);
+  });
+});

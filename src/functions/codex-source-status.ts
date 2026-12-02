@@ -25,7 +25,7 @@ export const isCodexDiscoveryReason = (value: unknown): value is string => typeo
 
 const reasons = new Set(["native_source_missing", "native_source_read_failed", "native_source_read_budget_exceeded", "native_capture_correspondence_changed", "native_observation_too_large", "native_source_cursor_invalid", "native_source_correspondence_changed",
   "observation_too_large", "record_exceeds_supported_size", "invalid_jsonl_record", "unsupported_response_type", "unsupported_record_type", "invalid_additional_tools_payload",
-  "conflicting_final_message_identity", "conflicting_final_item_identity", "completion_without_matching_final_message",
+  "conflicting_progress_tool_call_identity", "conflicting_final_message_identity", "conflicting_final_item_identity", "completion_without_matching_final_message",
   "previous_turn_has_unmatched_message_mirrors", "completion_has_unmatched_message_mirrors",
   "fork_record_precedes_or_lacks_own_history_timestamp", "native_capture_rpc_failed", "returned_source_requires_reconciliation", "returned_source_identity_changed"]);
 const exact = (value: unknown): value is string => typeof value === "string" && value.length > 0 &&
