@@ -4,7 +4,9 @@
 
 最新の公開 Windows プレビューは **preview.19 / r269** で、AgentMemory 0.9.30 を収録しています。インストールには同じ Release のランチャー、ZIP、記述ファイル、チェックサムを組み合わせてください。[preview.19 のダウンロード](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [この版のインストールガイド](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md)
 
-**配布候補は preview.21 / r296**（`0.1.0-preview.21`）です。アップストリームの AgentMemory 0.9.34 とデータ契約バージョン 5 に対応します。直接更新の対象は AgentMemory 0.9.30 系の非公開の管理環境 preview.20 / r293 です。公開時には preview.21 の Release で配布物のソースコミット、対応する CI 実行、各ファイルのハッシュを確認できます。[公開後の preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [アップストリームのソース](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [変更履歴](../CHANGELOG.md)
+**配布候補は preview.21 / r297**（`0.1.0-preview.21`）です。アップストリームの AgentMemory 0.9.34 とデータ契約バージョン 5 に対応します。直接更新の対象は AgentMemory 0.9.30 系の非公開の管理環境 preview.20 / r293 です。公開時には preview.21 の Release で配布物のソースコミット、対応する CI 実行、各ファイルのハッシュを確認できます。[公開後の preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [アップストリームのソース](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [変更履歴](../CHANGELOG.md)
+
+既存の環境でヘルスチェックが HTTP 503 と `shutdown_failed` を返した場合は、現在のストアと終了ログを保存してから復旧手順を確認してください。[Windows の復旧手順](../packaging/windows-codex/README.md#recovering-a-session-with-a-pending-metadata-update)
 
 対応する Codex Desktop の分岐会話では、アプリが生成した案内文を確認してから、続くユーザーメッセージを読み取ります。前のターンの進捗表示が重複だと確認できれば、次のターンから収集を続けます。判定できない場合は読み取り位置を保持します。ローカル Qwen のグラフ応答を解析できなかった場合は、その理由を個別に記録します。[変更内容と検証範囲](../CHANGELOG.md)
 
