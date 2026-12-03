@@ -476,6 +476,7 @@ const LOCK_STALE_MS = 1e4;
 const DRAIN_LOCK_STALE_MS = 12e4;
 const ORPHAN_CLAIM_MS = 12e4;
 const LOCK_WAIT_MS = 500;
+const WRITE_AHEAD_WAIT_MS = 2e3;
 const IMAGE_PLACEHOLDER = "[image dropped from capture spool]";
 const BOOT_ID_RE = /^[A-Za-z0-9]{8,64}$/;
 const SENT_FILE_RE = /^([A-Za-z0-9]{8,64})-(\d+)(?:-[a-f0-9]{32})?\.jsonl$/;
@@ -831,10 +832,12 @@ function appendSpool(url, eventId, body, reason, options = {}) {
 		return withLock(paths.lock, (locked) => {
 			if (!locked) return note("error", bytes);
 			let expired = 0;
-			if (heldBytes(paths) + bytes > policy.maxBytes) expired = pruneExpiredLocked(paths, policy);
 			if (heldBytes(paths) + bytes > policy.maxBytes) {
-				if (expired) writeStats(paths, (s) => void (s.expired += expired));
-				return note("full", bytes);
+				expired = pruneExpiredLocked(paths, policy);
+				if (heldBytes(paths) + bytes > policy.maxBytes) {
+					if (expired) writeStats(paths, (s) => void (s.expired += expired));
+					return note("full", bytes);
+				}
 			}
 			let claim;
 			if (reason === "client-write-ahead") claim = publishRequeue(paths, [record]);
@@ -857,7 +860,7 @@ function appendSpool(url, eventId, body, reason, options = {}) {
 				spooled: true,
 				...claim ? { claim } : {}
 			};
-		});
+		}, reason === "client-write-ahead" ? WRITE_AHEAD_WAIT_MS : LOCK_WAIT_MS);
 	} catch {
 		return {
 			spooled: false,
@@ -888,13 +891,6 @@ function listSent(paths) {
 	}
 	return segments;
 }
-function pendingPublicationBytes(paths) {
-	const prefix = `${paths.name}.retained-pending-`;
-	return readdirSync(paths.dir).filter((entry) => entry.startsWith(prefix) && /^[a-f0-9]{32}\.bin$/.test(entry.slice(prefix.length))).reduce((n, entry) => n + statSync(join(paths.dir, entry)).size, 0);
-}
-function sentBytes(paths) {
-	return listSent(paths).reduce((n, s) => n + s.bytes, 0) + pendingPublicationBytes(paths);
-}
 function listClaims(paths) {
 	const claims = [];
 	let entries;
@@ -918,23 +914,36 @@ function listClaims(paths) {
 	}
 	return claims;
 }
-function claimBytes(paths) {
-	return listClaims(paths).reduce((n, c) => n + c.bytes, 0);
-}
 const drainingClaims = /* @__PURE__ */ new Map();
-function retainedClaimBytes(paths) {
-	const draining = drainingClaims.get(paths.file);
-	return listClaims(paths).reduce((n, c) => draining?.has(c.file) ? n : n + c.bytes, 0);
-}
 function refusedFiles(paths) {
 	const prefix = paths.name + ".refused-";
 	return readdirSync(paths.dir).filter((name) => name.startsWith(prefix) && name.endsWith(".jsonl")).map((name) => join(paths.dir, name));
 }
-function refusedBytes(paths) {
-	return refusedFiles(paths).reduce((sum, file) => sum + statSync(file).size, 0);
-}
-function heldBytes(paths) {
-	return fileSize(paths.file) + sentBytes(paths) + claimBytes(paths) + refusedBytes(paths);
+function heldBytes(paths, transferring) {
+	const prefix = paths.name + ".";
+	for (let attempt = 0;; attempt++) {
+		const entries = readdirSync(paths.dir);
+		let total = 0;
+		try {
+			for (const entry of entries) {
+				if (!entry.startsWith(prefix)) continue;
+				const suffix = entry.slice(prefix.length);
+				const claim = suffix.startsWith("draining-") && suffix.endsWith(".jsonl");
+				const pending = /^retained-pending-[a-f0-9]{32}\.bin$/.test(suffix);
+				const sent = suffix.startsWith("sent-") && SENT_FILE_RE.test(suffix.slice(5));
+				const refused = suffix.startsWith("refused-") && suffix.endsWith(".jsonl");
+				if (suffix !== "jsonl" && !claim && !pending && !sent && !refused) continue;
+				const file = join(paths.dir, entry);
+				if (claim && transferring?.has(file)) continue;
+				const stat = statSync(file);
+				if (!stat.isFile()) throw new Error("SPOOL_INVALID_CAPACITY_ENTRY");
+				total += stat.size;
+			}
+			return total;
+		} catch (err) {
+			if (err.code !== "ENOENT" || attempt >= 2) throw err;
+		}
+	}
 }
 function parseSentMark(body) {
 	if (!body || typeof body !== "object" || Array.isArray(body)) return null;
@@ -980,7 +989,7 @@ function retainSentOutcome(url, eventId, body, mark, options = {}) {
 		if (bytes > policy.maxRecordBytes) return "skipped";
 		const dueAt = Math.ceil((now + mark.durableAfterMs) / SENT_BUCKET_MS) * SENT_BUCKET_MS;
 		return withLock(paths.lock, (locked) => {
-			if (!locked || fileSize(paths.file) + sentBytes(paths) + retainedClaimBytes(paths) + refusedBytes(paths) + bytes > policy.maxBytes) return "failed";
+			if (!locked || heldBytes(paths, drainingClaims.get(paths.file)) + bytes > policy.maxBytes) return "failed";
 			const id = randomUUID().replace(/-/g, "");
 			const pending = join(paths.dir, `${paths.name}.retained-pending-${id}.bin`);
 			const file = join(paths.dir, `${paths.name}.sent-${mark.bootId}-${dueAt}-${id}.jsonl`);
