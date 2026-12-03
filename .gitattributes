@@ -7,6 +7,7 @@
 /plugin/skills/**/REFERENCE.md text eol=lf
 /plugin/skills/**/TROUBLESHOOTING.md text eol=lf
 /plugin/scripts/*.mjs text eol=lf
+/plugin/scripts/cursor/*.mjs text eol=lf
 /packaging/windows-codex/licenses/iii-LICENSE_ELv2 -text
 /packaging/windows-codex/licenses/iii-workers-LICENSE -text
 /packaging/windows-codex/licenses/iii-NOTICE -text
