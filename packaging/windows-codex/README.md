@@ -3177,15 +3177,29 @@ flush; only a verified completion removes it. A separate same-session metadata
 operation lock remains held through audit and final removal, so a deliberate
 recovery cannot take over an operation still in flight. This does not hold the
 ordinary session activity lock or global writer barrier while awaiting audit.
-An uncertain outcome retains the
-current worker's write-recovery fence. A replacement worker also holds automatic
+If the source change and its audit have both been confirmed, a busy lock
+during finalization can leave the intent on this session. The finalizer can
+retry acquiring the lock once before it issues a write. Continued contention appears
+in discovery as `native_source_metadata_finalization_pending`. Other sessions can keep writing, and an operator can
+review the pending session using the procedure below. If managed shutdown
+begins after the audit is confirmed and before the next finalization I/O,
+the worker can stop with the intent retained for review. A failed write, flush,
+readback, or canonical comparison after mutation retains the worker-wide
+write-recovery fence. A replacement worker also holds automatic
 discovery, capture and initialization when the persisted intent is present,
 malformed or cannot be verified. No separate database or generic retry queue is
 introduced. This relies on the supported managed StateModule flush contract;
 it is not a power-loss guarantee or a multi-key transaction.
 
 Recovery is deliberate. Preserve the original failure and inspect canonical
-state before restarting a held worker. The authenticated exact `locate-source`
+state before restarting a held worker. If managed shutdown already reports
+`shutdown_failed`, read `/agentmemory/livez` without `notify` and retain
+the run ID, failure stage and `writeRecoveryRequired` value. The worker keeps
+the failed shutdown result and holds the processes. Source lookup can be
+unavailable in this state. Keep the current store and its pending intent for
+recovery review. A pre-upgrade backup predates observations collected since
+the upgrade.
+The authenticated exact `locate-source`
 lookup exposes only `captureMetadata.pendingMetadataVersion`, an opaque digest.
 After reviewing that exact pending state, use the existing metadata-only
 initializer with `dryRun: true` and that digest as `expectedVersion`, together

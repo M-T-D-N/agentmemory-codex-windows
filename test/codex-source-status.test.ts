@@ -42,7 +42,7 @@ describe("read-only native capture reporting", () => {
     const kv = mockKV(), before = structuredClone(kv.store);
     const base = await readCodexSourceStatus(kv as never, "mine");
     const keys = ["version", "hold_mode", "file_identity", "source_identity", "byte_offset", "ordinal", "anchor", "parser"];
-    const safe = [...keys.map(reason => `native_source_cursor_invalid_${reason}`), "native_source_missing",
+    const safe = ["native_source_metadata_finalization_pending", ...keys.map(reason => `native_source_cursor_invalid_${reason}`), "native_source_missing",
       "indexed_source_identity_changed", "project_directory_unavailable", "existing_project_does_not_match_source",
       "prior_source_lifecycle_exists", "message_without_turn_context"];
     const project = (reasons: unknown[]) => attachCodexCaptureBatch(base, { pipeline: {

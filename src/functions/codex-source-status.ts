@@ -22,7 +22,7 @@ const discoveryReasons = new Set<string>(["unsupported_source", "unsupported_thr
     "indexed_source_identity_changed", "project_directory_unavailable", "existing_project_does_not_match_source",
     "prior_source_lifecycle_exists", "message_without_turn_context",
     "native_source_read_failed", "source_not_created", "native_source_read_budget_exceeded", "native_source_inventory_incomplete",
-    "native_source_correspondence_unverified", "native_source_metadata_outcome_unknown", "native_source_hold_changed", "native_source_scope_mismatch", "native_source_discovery_failed", ...Object.values(codexDiscoveryCursorReasons)]);
+    "native_source_correspondence_unverified", "native_source_metadata_finalization_pending", "native_source_metadata_outcome_unknown", "native_source_hold_changed", "native_source_scope_mismatch", "native_source_discovery_failed", ...Object.values(codexDiscoveryCursorReasons)]);
 export const isCodexDiscoveryReason = (value: unknown): value is string => typeof value === "string" && discoveryReasons.has(value);
 
 const reasons = new Set(["native_source_missing", "native_source_read_failed", "native_source_read_budget_exceeded", "native_capture_correspondence_changed", "native_observation_too_large", "native_source_cursor_invalid", "native_source_correspondence_changed",

@@ -5,6 +5,8 @@ import { registerCodexSourceBacklog, startCodexSourceScheduler, codexDiscoveryFa
 import * as qwenLifecycle from "../src/providers/local-qwen-lifecycle.js";
 import { KV } from "../src/state/schema.js";
 import { CodexCursorValidationError } from "../src/replay/codex-window.js";
+import { CodexMetadataOnlyError } from "../src/functions/codex-source-metadata.js";
+import { isCodexDiscoveryReason } from "../src/functions/codex-source-status.js";
 import { CodexReadBudget, CodexReadBudgetError } from "../src/replay/codex-read-budget.js";
 import type { Session } from "../src/types.js";
 import { changeArchiveState } from "../src/functions/archive.js";
@@ -17,6 +19,21 @@ const drain = (overrides: object = {}) => ({ unknown: 0, captureUnknown: 0, requ
 afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("bounded native source backlog", () => {
+  it("distinguishes confirmed finalization pending without promoting historical unknown outcomes", () => {
+    const pending = new CodexMetadataOnlyError(false, "synthetic-private-token", true);
+    const reason = codexDiscoveryFailureReason(pending);
+    expect(reason).toBe("native_source_metadata_finalization_pending");
+    expect(isCodexDiscoveryReason(reason)).toBe(true);
+    expect(codexDiscoveryFailureReason(new CodexMetadataOnlyError(true))).toBe("native_source_metadata_outcome_unknown");
+    expect(codexDiscoveryFailureReason(new CodexMetadataOnlyError(false))).toBe("native_source_correspondence_unverified");
+    expect(codexDiscoveryFailureReason({code:"metadata_only_pending"})).toBe("native_source_discovery_failed");
+    expect(pending.message).not.toContain("synthetic-private-token");
+    const contradictory = new CodexMetadataOnlyError(true, "synthetic-private-token", true);
+    expect(contradictory.code).toBe("metadata_only_unknown");
+    expect(contradictory.message).toContain("outcome is unknown");
+    expect(codexDiscoveryFailureReason(contradictory)).toBe("native_source_metadata_outcome_unknown");
+  });
+
   it("does not reread a recovered source after its prior issue is cleared during fast continuations", async () => {
     vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", "C:/synthetic");
     const sdk = mockSdk(), kv = mockKV(), calls: string[] = [];

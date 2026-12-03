@@ -12,6 +12,11 @@ export function inObservationRecovery(): boolean {
   return current?.active === true && current.exclusive;
 }
 
+export class ObservationRecoveryBusyError extends Error {
+  readonly code = "observation_recovery_busy";
+  constructor() { super("Observation writers are active; recovery made no changes. Retry after they finish."); }
+}
+
 export async function withObservationWrite<T>(work: () => Promise<T>): Promise<T> {
   if (context.getStore()?.active) return work();
   while (exclusive) await exclusive;
@@ -27,7 +32,7 @@ export async function withObservationRecovery<T>(
 ): Promise<T> {
   const rejectBusy = () => {
     runtimeDiagnosticPhase("recovery.rejected", { writers, exclusive: exclusive ? 1 : 0, reentrant: context.getStore()?.active ? 1 : 0, mutationStarted: 0 });
-    return new Error("Observation writers are active; recovery made no changes. Retry after they finish.");
+    return new ObservationRecoveryBusyError();
   };
   if (context.getStore()?.active || exclusive || (writers > 0 && waitMs <= 0)) throw rejectBusy();
   let release!: () => void;

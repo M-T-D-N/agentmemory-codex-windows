@@ -1,3 +1,8 @@
+import * as lifecycleMutex from "../src/state/keyed-mutex.js";
+import { NativeSourceLifecycle, NativeSourceShutdownError, isNativeSourceShutdown } from "../src/shutdown.js";
+import { WorkerMutationLifecycle } from "../src/worker-lifecycle.js";
+import { createWorkerRuntimeShutdown } from "../src/worker-runtime-shutdown.js";
+import { managedShutdownBridge } from "../src/shutdown-bridge.js";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
@@ -7,7 +12,7 @@ import { createHash } from "node:crypto";
 import { METADATA_DIGEST_VERSION, canonicalMetadataJson, metadataAuditDigest } from "../src/functions/metadata-audit-digest.js";
 import { sessionLifecycleLockKey } from "../src/functions/session-lifecycle.js";
 import { withKeyedLock } from "../src/state/keyed-mutex.js";
-import { withObservationWrite } from "../src/state/observation-write.js";
+import { withObservationWrite, withObservationRecovery } from "../src/state/observation-write.js";
 import { initializeCodexSourceCapture, captureCodexSourceWindow } from "../src/functions/codex-source-capture.js";
 import { discoverCodexSession } from "../src/functions/codex-source-discovery.js";
 import { canonicalCodexCwd, codexSourceIdentityDigest } from "../src/functions/codex-source-identity.js";
@@ -16,6 +21,7 @@ import { readCodexWindow } from "../src/replay/codex-window.js";
 import { StateKV, isDeletedObservation } from "../src/state/kv.js";
 import { KV } from "../src/state/schema.js";
 import { mockKV } from "./helpers/mocks.js";
+import type { CompressedObservation } from "../src/types.js";
 import type { Session } from "../src/types.js";
 
 type IndexReader = typeof readCodexThreadIndex;
@@ -53,7 +59,8 @@ function fixtureKV() {
 describe("metadata-only source relocation through the official initializer", () => {
   let parent: string, root: string, transport: Transport;
   let kv: ReturnType<typeof fixtureKV>, readIndex: Mock<IndexReader>;
-  const managed = () => ({ sourceRoot: root, agentId });
+  let shutdownSignal: AbortSignal | undefined;
+  const managed = () => ({ sourceRoot: root, agentId, signal: shutdownSignal });
   const stored = () => kv.store.get(KV.sessions)!.get(scope.sessionId) as Session;
   const observationBucket = () => kv.store.get(KV.observations(scope.sessionId))!;
   const indexPage = (): Awaited<ReturnType<IndexReader>> => ({
@@ -134,6 +141,7 @@ describe("metadata-only source relocation through the official initializer", () 
     for (const value of [privateValue, root, oldPath, newPath]) expect((failure as Error).message).not.toContain(value);
   }
   beforeEach(async () => {
+    shutdownSignal = undefined;
     parent = await realpath(tmpdir()); root = await mkdtemp(join(parent, "codex-metadata-"));
     await mkdir(join(root, "sessions")); await mkdir(join(root, "archived_sessions"));
     await writeFile(join(root, oldPath), [
@@ -471,22 +479,26 @@ describe("metadata-only source relocation through the official initializer", () 
     await rejected(() => apply(preview.expectedVersion)); noWrites(writes); expect(kv.store).toEqual(before);
   });
 
-  function realState() {
+  function realState(transport: "clone" | "json" | "sorted" = "clone") {
+    const order = (v: any): any => Array.isArray(v) ? v.map(order) : v && typeof v === "object"
+      ? Object.fromEntries(Object.keys(v).sort().map(key => [key, order(v[key])])) : v;
+    const wire = <T>(v: T): T => transport === "clone" ? structuredClone(v) : v === undefined ? v
+      : JSON.parse(JSON.stringify(transport === "sorted" ? order(v) : v));
     const trigger = vi.fn(async ({ function_id: id, payload }: { function_id: string; payload: any }): Promise<any> => {
       if (id === "state::flush") return { durability: "file-flush-v1", flushedScopes: kv.store.size };
       if (id === "state::list_groups") return { groups: [...kv.store.keys()] };
       const bucket = kv.store.get(payload.scope) ?? new Map<string, unknown>();
-      if (id === "state::get") return structuredClone(bucket.get(payload.key) ?? null);
-      if (id === "state::list") return structuredClone([...bucket.values()]);
+      if (id === "state::get") return wire(bucket.get(payload.key) ?? null);
+      if (id === "state::list") return wire([...bucket.values()]);
       if (id === "state::list_page") {
         const { offset, limit } = payload;
         const keys = [...bucket.keys()].sort();
-        const entries = keys.slice(offset, offset + limit).map(key => ({ key, value: structuredClone(bucket.get(key)) }));
+        const entries = keys.slice(offset, offset + limit).map(key => ({ key, value: wire(bucket.get(key)) }));
         const next = offset + entries.length;
         return { entries, total: keys.length, next_offset: next < keys.length ? next : null };
       }
       if (id === "state::set") {
-        bucket.set(payload.key, structuredClone(payload.value)); kv.store.set(payload.scope, bucket); return structuredClone(payload.value);
+        bucket.set(payload.key, wire(payload.value)); kv.store.set(payload.scope, bucket); return wire(payload.value);
       }
       throw Error("Unexpected synthetic state function");
     });
@@ -756,6 +768,306 @@ describe("metadata-only source relocation through the official initializer", () 
     expect(await state.list(KV.observations(scope.sessionId))).toHaveLength(2);
     expect(await state.list(KV.observations(scope.sessionId), { includeDeleted: true })).toHaveLength(3);
   });
+
+  it.each(["lifecycle-mutex:clone", "global-barrier:clone", "lifecycle-mutex:json", "global-barrier:json", "lifecycle-mutex:sorted", "global-barrier:sorted"] as const)("incident post-audit %s contention must remain scoped pending without fencing unrelated writes", async scenario => {
+    const [kind, transport] = scenario.split(":");
+    await seed(); await relocate();
+    const { state, trigger } = realState(transport as "clone" | "json" | "sorted"); await state.initializeObservationRecovery();
+    const preview = await metadata({}, readCodexWindow, readIndex, state);
+    const originalRows = structuredClone(observationBucket());
+    let entered!: () => void, release!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let competing: Promise<unknown> | undefined;
+    const retryTimer = vi.spyOn(globalThis, "setTimeout");
+    let writesAtContention = -1;
+    const writeCount = () => trigger.mock.calls.filter(([r]) => r.function_id === "state::set").length;
+    interceptAuditFlush(state, async flush => {
+      await flush();
+      competing = kind === "lifecycle-mutex"
+        ? withKeyedLock(sessionLifecycleLockKey(scope.sessionId), async () => { entered(); await held; })
+        : withObservationRecovery(async () => { entered(); await held; });
+      await ready;
+      writesAtContention = writeCount();
+    });
+    let outcome: { value?: unknown; error?: unknown };
+    try {
+      outcome = await apply(preview.expectedVersion, readCodexWindow, readIndex, state)
+        .then(value => ({ value }), error => ({ error }));
+      const error = outcome.error as {code?: string};
+      expect(stored().codexNativeCapture!.metadataIntent).toBeDefined();
+      expect(stored().codexNativeCapture!.source.relativePath).toBe(newPath);
+      expect(observationBucket()).toEqual(originalRows);
+      expect(writeCount()).toBe(writesAtContention);
+      expect(error?.code).toBe("metadata_only_pending");
+      expect(retryTimer.mock.calls.filter(([, delay]) => delay === 25)).toHaveLength(1);
+      expect(state.requiresWriteRecovery()).toBe(false);
+    } finally {
+      release(); await competing;
+    }
+    await expect(state.set(KV.config, "unrelated-synthetic-key", { marker: "unrelated-can-progress" })).resolves.toBeDefined();
+    const writesBeforeReview = writeCount();
+    await rejected(() => metadata({}, readCodexWindow, readIndex, state), "metadata_only_unknown");
+    expect(writeCount()).toBe(writesBeforeReview);
+    expect(state.requiresWriteRecovery()).toBe(false);
+    const pending = metadataAuditDigest(stored().codexNativeCapture!.metadataIntent!);
+    const review = await metadata({ expectedVersion: pending }, readCodexWindow, readIndex, state);
+    await apply(review.expectedVersion, readCodexWindow, readIndex, state);
+    expect(stored().codexNativeCapture!.metadataIntent).toBeUndefined();
+    expect(state.requiresWriteRecovery()).toBe(false);
+    expect(observationBucket()).toEqual(originalRows);
+
+  });
+
+
+  it.each(["post-audit", "retry-wait", "callback-entry", "preclear-read", "clear-issued", "clear-flush"] as const)(
+    "preserves shutdown admission safety at %s finalization boundary", async phase => {
+      await seed(); await relocate();
+      const { state, trigger } = realState("json"); await state.initializeObservationRecovery();
+      const preview = await metadata({}, readCodexWindow, readIndex, state);
+      const observations = structuredClone(observationBucket());
+      const native = new NativeSourceLifecycle(), worker = new WorkerMutationLifecycle();
+      shutdownSignal = native.signal;
+      const exits: number[] = [], failedExit = vi.fn(), order: string[] = [];
+      const shutdown = createWorkerRuntimeShutdown({
+        managed: true, lifecycle: worker, stopTimers() {}, stopProducers: [() => native.stop()],
+        persistIndexes: async () => { order.push("indexes"); },
+        flushWrites: async () => { order.push("flush"); if (state.requiresWriteRecovery()) throw Error("synthetic unresolved durability"); await state.flush(); },
+        closeTransports: async () => { order.push("transports"); },
+        clearPidfile: () => { order.push("clear"); }, exit: code => { exits.push(code); }, markFailedExit: failedExit, warn() {},
+      });
+      let stopping: Promise<void> | undefined, competing: Promise<unknown> | undefined;
+      const stop = () => { stopping ??= shutdown.request(); };
+      let ready!: () => void, release!: () => void;
+      const entered = new Promise<void>(resolve => { ready = resolve; });
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let afterAudit = false, clearIssued = false, callsAtAudit = 0;
+      const backend = trigger.getMockImplementation()!;
+      const tryLock = lifecycleMutex.tryWithKeyedLock;
+      vi.spyOn(lifecycleMutex, "tryWithKeyedLock").mockImplementation(<T>(key: string, callback: () => Promise<T>) => tryLock(key, async () => {
+        if (afterAudit && phase === "callback-entry" && key === sessionLifecycleLockKey(scope.sessionId)) stop();
+        return callback();
+      }));
+      trigger.mockImplementation(async request => {
+        if (afterAudit && phase === "preclear-read" && request.function_id === "state::get") {
+          stop(); throw new NativeSourceShutdownError();
+        }
+        const capture = request.payload?.value?.codexNativeCapture;
+        const clear = afterAudit && request.function_id === "state::set" && request.payload.scope === KV.sessions &&
+          capture?.source?.relativePath === newPath && !capture.metadataIntent;
+        if (clear) {
+          clearIssued = true;
+          const result = await backend(request);
+          if (phase === "clear-issued") { stop(); throw new NativeSourceShutdownError(); }
+          return result;
+        }
+        if (clearIssued && phase === "clear-flush" && request.function_id === "state::flush") {
+          stop(); throw new NativeSourceShutdownError();
+        }
+        return backend(request);
+      });
+      interceptAuditFlush(state, async flush => {
+        await flush(); afterAudit = true; callsAtAudit = trigger.mock.calls.length;
+        if (phase === "post-audit") stop();
+        if (phase === "retry-wait") {
+          competing = withKeyedLock(sessionLifecycleLockKey(scope.sessionId), async () => { ready(); await held; });
+          await entered;
+        }
+      });
+      const timer = globalThis.setTimeout;
+      const retries = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, delay?: number, ...args: unknown[]) => {
+        if (delay !== 25) return timer(callback, delay, ...args);
+        return timer(() => { stop(); release(); void competing!.then(() => callback()); }, delay);
+      }) as typeof setTimeout);
+      try {
+        const result = await worker.run(() => native.run(() => apply(preview.expectedVersion, readCodexWindow, readIndex, state)))
+          .then(value => ({value, error:undefined}), error => ({value:undefined, error}));
+        await stopping;
+        const beforeClear = phase === "post-audit" || phase === "retry-wait" || phase === "callback-entry";
+        expect(observationBucket()).toEqual(observations);
+        expect(retries.mock.calls.filter(([, delay]) => delay === 25)).toHaveLength(phase === "retry-wait" ? 1 : 0);
+        if (beforeClear) {
+          expect(stored().codexNativeCapture!.metadataIntent).toBeDefined();
+          expect(stored().codexNativeCapture!.source.relativePath).toBe(newPath);
+          expect(clearIssued).toBe(false);
+          expect(trigger.mock.calls.slice(callsAtAudit).every(([request]) => request.function_id === "state::flush")).toBe(true);
+          expect.soft(isNativeSourceShutdown(result.error)).toBe(true);
+          expect.soft(state.requiresWriteRecovery()).toBe(false);
+          expect.soft(shutdown.status()).toMatchObject({state:"stopped", stage:"complete", failures:[]});
+          expect.soft(exits).toEqual([0]); expect.soft(failedExit).not.toHaveBeenCalled();
+          expect.soft(order).toEqual(["indexes","flush","transports","clear"]);
+        } else {
+          expect(result.error).toMatchObject({code:"metadata_only_unknown"});
+          expect(state.requiresWriteRecovery()).toBe(true);
+          expect(shutdown.status()).toMatchObject({state:"failed"});
+          expect(shutdown.status().failures.map(row => row.stage)).toEqual(["producers","producers","durability"]);
+          expect(exits).toEqual([]); expect(failedExit).toHaveBeenCalledOnce();
+          expect(order).toEqual(["indexes","flush"]);
+        }
+      } finally {
+        release(); await competing; managedShutdownBridge().request = undefined;
+      }
+    });
+
+  it.each(["lifecycle-mutex", "global-barrier"] as const)(
+    "completes on the single bounded retry after confirmed %s contention clears", async kind => {
+      await seed(); await relocate();
+      const { state, trigger } = realState("json"); await state.initializeObservationRecovery();
+      const preview = await metadata({}, readCodexWindow, readIndex, state);
+      const rows = structuredClone(observationBucket());
+      let ready!: () => void, release!: () => void, competing: Promise<unknown> | undefined;
+      const entered = new Promise<void>(resolve => { ready = resolve; });
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const count = () => trigger.mock.calls.filter(([r]) => r.function_id === "state::set").length;
+      let confirmedWrites = -1;
+      interceptAuditFlush(state, async flush => {
+        await flush();
+        competing = kind === "lifecycle-mutex"
+          ? withKeyedLock(sessionLifecycleLockKey(scope.sessionId), async () => { ready(); await held; })
+          : withObservationRecovery(async () => { ready(); await held; });
+        await entered; confirmedWrites = count();
+      });
+      const timer = globalThis.setTimeout;
+      const retryTimer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, delay?: number, ...args: unknown[]) => {
+        if (delay !== 25) return timer(callback, delay, ...args);
+        return timer(() => { release(); void competing!.then(() => callback()); }, delay);
+      }) as typeof setTimeout);
+      try {
+        await apply(preview.expectedVersion, readCodexWindow, readIndex, state);
+        expect(retryTimer.mock.calls.filter(([, delay]) => delay === 25)).toHaveLength(1);
+        expect(count() - confirmedWrites).toBe(1);
+        expect(stored().codexNativeCapture!.metadataIntent).toBeUndefined();
+        expect(stored().codexNativeCapture!.source.relativePath).toBe(newPath);
+        expect(observationBucket()).toEqual(rows);
+        expect(state.requiresWriteRecovery()).toBe(false);
+      } finally { release(); await competing; }
+    });
+
+  it.each(["set-before", "set-after", "flush", "readback", "observation-after", "exclusion-after"] as const)(
+    "never retries or hides %s uncertainty during second-attempt finalization", async fault => {
+      await seed(); await relocate();
+      const { state, trigger } = realState("json"); await state.initializeObservationRecovery();
+      const preview = await metadata({}, readCodexWindow, readIndex, state);
+      const backend = trigger.getMockImplementation()!;
+      let ready!: () => void, release!: () => void, competing: Promise<unknown> | undefined;
+      const entered = new Promise<void>(resolve => { ready = resolve; });
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let armed = false, clearing = false, injected = false, clearCalls = 0;
+      trigger.mockImplementation(async request => {
+        const capture = request.payload?.value?.codexNativeCapture;
+        const cleanSet = armed && request.function_id === "state::set" && request.payload.scope === KV.sessions &&
+          capture?.source?.relativePath === newPath && !capture.metadataIntent;
+        if (cleanSet) {
+          clearing = true; clearCalls++;
+          if (fault === "set-before") { injected = true; throw Error("synthetic clear not acknowledged"); }
+          const result = await backend(request);
+          if (fault === "set-after") { injected = true; throw Error("synthetic clear acknowledgement lost"); }
+          if (fault === "observation-after") {
+            injected = true; (observationBucket().values().next().value as CompressedObservation).narrative += " changed";
+          }
+          if (fault === "exclusion-after") {
+            injected = true; const bucket = kv.store.get(KV.codexCaptureExclusions) ?? new Map();
+            bucket.set("changed-exclusion", {id:"changed-exclusion", sessionId:scope.sessionId});
+            kv.store.set(KV.codexCaptureExclusions, bucket);
+          }
+          return result;
+        }
+        if (clearing && fault === "flush" && request.function_id === "state::flush") {
+          injected = true; throw Error("synthetic clear flush uncertainty");
+        }
+        if (clearing && fault === "readback" && request.function_id === "state::get" && request.payload.scope === KV.sessions) {
+          injected = true; throw Error("synthetic clear readback uncertainty");
+        }
+        return backend(request);
+      });
+      interceptAuditFlush(state, async flush => {
+        await flush(); armed = true;
+        competing = withKeyedLock(sessionLifecycleLockKey(scope.sessionId), async () => { ready(); await held; });
+        await entered;
+      });
+      const timer = globalThis.setTimeout;
+      const retryTimer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, delay?: number, ...args: unknown[]) => {
+        if (delay !== 25) return timer(callback, delay, ...args);
+        return timer(() => { release(); void competing!.then(() => callback()); }, delay);
+      }) as typeof setTimeout);
+      try {
+        await rejected(() => apply(preview.expectedVersion, readCodexWindow, readIndex, state), "metadata_only_unknown");
+        expect(injected).toBe(true);
+        expect(clearCalls).toBe(1);
+        expect(retryTimer.mock.calls.filter(([, delay]) => delay === 25)).toHaveLength(1);
+        expect(state.requiresWriteRecovery()).toBe(true);
+        await expect(state.set(KV.config, "unsafe-unrelated-write", {})).rejects.toThrow("uncertain");
+      } finally { release(); await competing; }
+    });
+
+  it.each(["owner", "project", "native-checkedAt", "observation", "exclusion", "hidden-intent"] as const)(
+    "revalidates %s drift before the single retry can clear an intent", async drift => {
+      await seed(); await relocate();
+      const { state, trigger } = realState("json"); await state.initializeObservationRecovery();
+      const preview = await metadata({}, readCodexWindow, readIndex, state);
+      let ready!: () => void, release!: () => void, competing: Promise<unknown> | undefined;
+      const entered = new Promise<void>(resolve => { ready = resolve; });
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const count = () => trigger.mock.calls.filter(([r]) => r.function_id === "state::set").length;
+      let confirmedWrites = -1;
+      interceptAuditFlush(state, async flush => {
+        await flush();
+        competing = withKeyedLock(sessionLifecycleLockKey(scope.sessionId), async () => { ready(); await held; });
+        await entered; confirmedWrites = count();
+      });
+      const timer = globalThis.setTimeout;
+      const retryTimer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, delay?: number, ...args: unknown[]) => {
+        if (delay !== 25) return timer(callback, delay, ...args);
+        return timer(() => {
+          if (drift === "owner") stored().agentId = "different-owner";
+          if (drift === "project") stored().project = "different-project";
+          if (drift === "native-checkedAt") stored().codexNativeCapture!.checkedAt = "2026-01-05T00:00:00.000Z";
+          if (drift === "observation") (observationBucket().values().next().value as CompressedObservation).narrative += " changed";
+          if (drift === "exclusion") {
+            const bucket = kv.store.get(KV.codexCaptureExclusions) ?? new Map();
+            bucket.set("changed-exclusion", {id:"changed-exclusion", sessionId:scope.sessionId});
+            kv.store.set(KV.codexCaptureExclusions, bucket);
+          }
+          if (drift === "hidden-intent") delete stored().codexNativeCapture!.metadataIntent;
+          release(); void competing!.then(() => callback());
+        }, delay);
+      }) as typeof setTimeout);
+      try {
+        await rejected(() => apply(preview.expectedVersion, readCodexWindow, readIndex, state), "metadata_only_unknown");
+        expect(retryTimer.mock.calls.filter(([, delay]) => delay === 25)).toHaveLength(1);
+        expect(count()).toBe(confirmedWrites);
+        expect(state.requiresWriteRecovery()).toBe(true);
+      } finally { release(); await competing; }
+    });
+
+  it.each(["owner", "project", "native-checkedAt", "observation", "exclusion", "hidden-intent"] as const)(
+    "incident post-audit %s drift remains uncertain and fenced", async drift => {
+      await seed(); await relocate();
+      const { state, trigger } = realState(); await state.initializeObservationRecovery();
+      const preview = await metadata({}, readCodexWindow, readIndex, state);
+      let beforeFinalization = -1;
+      const count = () => trigger.mock.calls.filter(([r]) => r.function_id === "state::set").length;
+      interceptAuditFlush(state, async flush => {
+        await flush();
+        if (drift === "owner") stored().agentId = "different-owner";
+        if (drift === "project") stored().project = "different-project";
+        if (drift === "native-checkedAt") stored().codexNativeCapture!.checkedAt = "2026-01-05T00:00:00.000Z";
+        if (drift === "observation") (observationBucket().values().next().value as CompressedObservation).narrative += " changed";
+        if (drift === "exclusion") {
+          const bucket = kv.store.get(KV.codexCaptureExclusions) ?? new Map();
+          bucket.set("synthetic-changed-exclusion", { id: "synthetic-changed-exclusion", sessionId: scope.sessionId });
+          kv.store.set(KV.codexCaptureExclusions, bucket);
+        }
+        if (drift === "hidden-intent") delete stored().codexNativeCapture!.metadataIntent;
+        beforeFinalization = count();
+      });
+      await rejected(() => apply(preview.expectedVersion, readCodexWindow, readIndex, state), "metadata_only_unknown");
+      expect(state.requiresWriteRecovery()).toBe(true);
+      expect(count()).toBe(beforeFinalization);
+      if (drift !== "hidden-intent") expect(stored().codexNativeCapture!.metadataIntent).toBeDefined();
+      await expect(state.set(KV.config, "unsafe-unrelated-write", {})).rejects.toThrow("uncertain");
+    });
+
 });
 
 describe("canonical-json-v1 metadata audit digest", () => {

@@ -5,7 +5,7 @@ import type { CodexCaptureExclusion, CompressedObservation, Session } from "../t
 import type { StateKV } from "../state/kv.js";
 import { isDeletedObservation } from "../state/kv.js";
 import { KV } from "../state/schema.js";
-import { withObservationRecovery, withObservationWrite } from "../state/observation-write.js";
+import { ObservationRecoveryBusyError, withObservationRecovery, withObservationWrite } from "../state/observation-write.js";
 import { withKeyedLock, tryWithKeyedLock } from "../state/keyed-mutex.js";
 import { sessionLifecycleLockKey } from "./session-lifecycle.js";
 import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
@@ -15,7 +15,7 @@ import { readCodexInventory } from "../replay/codex-inventory.js";
 import { readCodexWindow, readCodexWindowFromFile, validCodexCursorParser } from "../replay/codex-window.js";
 import { matchCodexMessages, unmatchedCodexCaptures } from "../replay/codex-match.js";
 import { CodexReadBudget } from "../replay/codex-read-budget.js";
-import { throwIfNativeSourceStopping } from "../shutdown.js";
+import { isNativeSourceShutdown, throwIfNativeSourceStopping } from "../shutdown.js";
 import { recordAudit } from "./audit.js";
 import { METADATA_DIGEST_VERSION, metadataAuditDigest } from "./metadata-audit-digest.js";
 
@@ -70,12 +70,12 @@ function validFailure(value: unknown): boolean {
 }
 
 export class CodexMetadataOnlyError extends Error {
-  readonly code: "metadata_only_rejected" | "metadata_only_unknown";
-  constructor(unknownOutcome = false, readonly pendingVersion?: string) {
-    super(unknownOutcome ? "Metadata-only source reconciliation outcome is unknown; preserve evidence and do not automatically retry" :
+  readonly code: "metadata_only_rejected" | "metadata_only_unknown" | "metadata_only_pending";
+  constructor(unknownOutcome = false, readonly pendingVersion?: string, completionPending = false) {
+    super(completionPending && !unknownOutcome ? "Metadata-only source and audit are durably confirmed; exact-session intent remains pending finalization; deliberate review is required" : unknownOutcome ? "Metadata-only source reconciliation outcome is unknown; preserve evidence and do not automatically retry" :
       "Metadata-only source reconciliation rejected; no changes were requested");
     this.name = "CodexMetadataOnlyError";
-    this.code = unknownOutcome ? "metadata_only_unknown" : "metadata_only_rejected";
+    this.code = unknownOutcome ? "metadata_only_unknown" : completionPending ? "metadata_only_pending" : "metadata_only_rejected";
   }
 }
 
@@ -99,11 +99,15 @@ async function reconcileCodexSourceMetadata(
   readWindow: typeof readCodexWindow, readIndex: typeof readCodexThreadIndex,
 ) {
   let mutationStarted = false;
+  let shutdownPending = false;
   let pendingDetected = false;
   let pendingVersion: string | undefined;
   let committedState: NonNullable<Session["codexNativeCapture"]> | undefined;
   let committedIntent: NonNullable<NonNullable<Session["codexNativeCapture"]>["metadataIntent"]> | undefined;
   let auditDetails: Record<string, unknown> | undefined;
+  let committedScope: Pick<Session, "id" | "project" | "agentId" | "cwd"> | undefined;
+  let committedObservations: CompressedObservation[] | undefined;
+  let committedExclusions: CodexCaptureExclusion[] | undefined;
   try {
     if (input.metadataOnly !== true || typeof input.dryRun !== "boolean" ||
         ![input.project, managed.agentId].every(exact) ||
@@ -267,6 +271,8 @@ async function reconcileCodexSourceMetadata(
       // confirmation. Keep it through source verification AND the audit flush.
       next.codexNativeCapture = { ...nextState, metadataIntent: intent };
       committedState = nextState; committedIntent = intent;
+      committedScope = { id: initial.id, project: initial.project, agentId: initial.agentId, cwd: initial.cwd };
+      committedObservations = observations; committedExclusions = exclusions;
       await kv.set(KV.sessions, initial.id, next);
       await kv.flush();
       if (!isDeepStrictEqual(next, await kv.get(KV.sessions, initial.id)) ||
@@ -285,23 +291,56 @@ async function reconcileCodexSourceMetadata(
       // Otherwise an ordinary audit holding that mutex while waiting to write could deadlock.
       await recordAudit(kv, "observe", "mem::codex-source-initialize", [input.sessionId], auditDetails!);
       await kv.flush();
-      await withObservationRecovery(async () => {
-        const cleared = await tryWithKeyedLock(sessionLifecycleLockKey(input.sessionId), async () => {
-          const current = await kv.get<Session>(KV.sessions, input.sessionId);
-          if (!current?.codexNativeCapture || !isDeepStrictEqual(current.codexNativeCapture.metadataIntent, committedIntent)) return reject();
-          const state = { ...current.codexNativeCapture }; delete state.metadataIntent;
-          if (!isDeepStrictEqual(state, committedState)) reject();
-          // Preserve activity and other unrelated fields changed after the
-          // source lock was released for audit's month-index mutex.
-          const clean = { ...current, codexNativeCapture: state };
-          await kv.set(KV.sessions, input.sessionId, clean); await kv.flush();
-          if (!isDeepStrictEqual(clean, await kv.get(KV.sessions, input.sessionId))) reject();
-        });
-        if (!cleared.acquired) reject();
-      });
+      const stopBeforeFinalizationIO = () => {
+        if (!managed.signal?.aborted) return;
+        if (kv.requiresWriteRecovery()) reject();
+        shutdownPending = true;
+        throwIfNativeSourceStopping(managed.signal);
+      };
+      stopBeforeFinalizationIO();
+      const finalizationOnce = async (): Promise<boolean> => {
+        let entered = false;
+        try {
+          return await withObservationRecovery(async () => {
+            const cleared = await tryWithKeyedLock(sessionLifecycleLockKey(input.sessionId), async () => {
+              entered = true;
+              stopBeforeFinalizationIO();
+              if (kv.requiresWriteRecovery() || await kv.get(KV.graphWritePlan, "current")) reject();
+              const current = await kv.get<Session>(KV.sessions, input.sessionId);
+              if (!current?.codexNativeCapture || !isDeepStrictEqual(current.codexNativeCapture.metadataIntent, committedIntent)) return reject();
+              const rowsUnchanged = async () =>
+                isDeepStrictEqual(sorted(committedObservations!), sorted(await kv.list<CompressedObservation>(KV.observations(input.sessionId), { includeDeleted: true }))) &&
+                isDeepStrictEqual(sorted(committedExclusions!), sorted((await kv.list<CodexCaptureExclusion>(KV.codexCaptureExclusions)).filter(row => row.sessionId === input.sessionId)));
+              if (!isDeepStrictEqual({ id: current.id, project: current.project, agentId: current.agentId, cwd: current.cwd }, committedScope) ||
+                  isExcludedCodexAmbientSession(current) || !await rowsUnchanged()) reject();
+              const state = { ...current.codexNativeCapture }; delete state.metadataIntent;
+              if (!isDeepStrictEqual(state, committedState)) reject();
+              const clean = { ...current, codexNativeCapture: state };
+              await kv.set(KV.sessions, input.sessionId, clean); await kv.flush();
+              if (!isDeepStrictEqual(clean, await kv.get(KV.sessions, input.sessionId)) || !await rowsUnchanged()) reject();
+            });
+            return cleared.acquired;
+          }, 0);
+        } catch (error) {
+          if (!(error instanceof ObservationRecoveryBusyError) || entered || kv.requiresWriteRecovery()) throw error;
+          return false;
+        }
+      };
+      if (!await finalizationOnce()) {
+        if (kv.requiresWriteRecovery()) reject();
+        stopBeforeFinalizationIO();
+        await new Promise<void>(resolve => setTimeout(resolve, 25));
+        stopBeforeFinalizationIO();
+        if (!await finalizationOnce()) {
+          if (kv.requiresWriteRecovery()) reject();
+          throw new CodexMetadataOnlyError(false, metadataAuditDigest(committedIntent!), true);
+        }
+      }
     }
     return result;
-  } catch {
+  } catch (error) {
+    if (shutdownPending && isNativeSourceShutdown(error)) throw error;
+    if (error instanceof CodexMetadataOnlyError && error.code === "metadata_only_pending") throw error;
     if (mutationStarted) kv.markWriteRecoveryRequired();
     throw new CodexMetadataOnlyError(mutationStarted || pendingDetected, pendingVersion);
   }

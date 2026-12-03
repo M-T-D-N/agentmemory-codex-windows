@@ -20,6 +20,7 @@ import { CodexMetadataOnlyError } from "./codex-source-metadata.js";
 
 // Stable reasons preserve useful diagnostics without returning source text or paths.
 export function codexDiscoveryFailureReason(error: unknown): string {
+  if (error instanceof CodexMetadataOnlyError && error.code === "metadata_only_pending") return "native_source_metadata_finalization_pending";
   if (error instanceof CodexMetadataOnlyError) return error.code === "metadata_only_unknown"
     ? "native_source_metadata_outcome_unknown" : "native_source_correspondence_unverified";
   if (error instanceof CodexReadBudgetError) return "native_source_read_budget_exceeded";
