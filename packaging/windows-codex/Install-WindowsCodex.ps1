@@ -589,7 +589,19 @@ public static class AgentMemoryCutoverAdapterFile {
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool SetFileInformationByHandle(SafeFileHandle h, int kind, ref byte value, uint size);
 
-    static string Verify(FileStream file, string path, string sha) {
+    public static FileStream OpenEngineFile(string path, bool write, bool allowWriter) {
+        var handle = CreateFile(path, write ? 0xC0000000U : 0x80000000U, allowWriter ? 3U : 1U,
+                                IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        if (handle.IsInvalid) {
+            int error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new IOException(new Win32Exception(error).Message, unchecked((int)(0x80070000U | (uint)error)));
+        }
+        try { return new FileStream(handle, write ? FileAccess.ReadWrite : FileAccess.Read); }
+        catch { handle.Dispose(); throw; }
+    }
+
+    public static string Verify(FileStream file, string path, string sha) {
         Info info;
         if (!GetFileInformationByHandle(file.SafeFileHandle, out info)) throw new Win32Exception();
         var final = new StringBuilder(32768);
@@ -633,8 +645,65 @@ public static class AgentMemoryCutoverAdapterFile {
 '@
 }
 
+function Sync-CutoverEngineFile {
+    param([string]$Source, [string]$Destination, [string]$SourceHash, [string]$ExpectedHash, [hashtable]$State)
+    if ($SourceHash -notmatch '^[0-9a-fA-F]{64}$' -or $ExpectedHash -notmatch '^[0-9a-fA-F]{64}$') { throw 'Missing cutover engine digest.' }
+    Assert-AgentMemoryRetentionPath $Source
+    Assert-AgentMemoryRetentionPath $Destination
+    Initialize-CutoverAdapterFile
+    $inputFile = $pin = $writer = $null
+    try {
+        $inputFile = [AgentMemoryCutoverAdapterFile]::OpenEngineFile($Source, $false, $false)
+        [void][AgentMemoryCutoverAdapterFile]::Verify($inputFile, $Source, $SourceHash)
+        $needsWrite = $SourceHash -ine $ExpectedHash
+        # Keep the same physical file pinned while acquiring exclusive write access.
+        $pin = [AgentMemoryCutoverAdapterFile]::OpenEngineFile($Destination, $false, $needsWrite)
+        $id = [AgentMemoryCutoverAdapterFile]::Verify($pin, $Destination, $ExpectedHash)
+        if ($State['id'] -and $State['id'] -cne $id) { throw 'Installed cutover engine identity changed.' }
+        $State['id'] = $id
+        if ($needsWrite) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            while ($true) {
+                try {
+                    if (-not $writer) {
+                        $writer = [AgentMemoryCutoverAdapterFile]::OpenEngineFile($Destination, $true, $false)
+                        if ([AgentMemoryCutoverAdapterFile]::Verify($writer, $Destination, $ExpectedHash) -cne $id) { throw 'Cutover engine changed before write.' }
+                    }
+                    # Only truncation or opening a mapped file is retriable. Never replay a partial write.
+                    $writer.SetLength(0)
+                    break
+                } catch {
+                    $cause = $_.Exception.GetBaseException()
+                    $remaining = 5000L - $clock.ElapsedMilliseconds
+                    if ($cause.HResult -ne -2147023672 -or $remaining -le 0) { throw $cause }
+                    Start-Sleep -Milliseconds ([int][Math]::Min(200L, $remaining))
+                }
+            }
+            $inputFile.Position = 0
+            $writer.Position = 0
+            $inputFile.CopyTo($writer)
+            $writer.Flush($true)
+            [void][AgentMemoryCutoverAdapterFile]::Verify($writer, $Destination, $SourceHash)
+        }
+        $State['hash'] = $SourceHash
+    } catch { throw $_.Exception.GetBaseException() }
+    finally {
+        if ($writer) { $writer.Dispose() }
+        if ($pin) { $pin.Dispose() }
+        if ($inputFile) { $inputFile.Dispose() }
+    }
+}
+
+function Restore-CutoverEngineFile {
+    param([string]$Root, [string]$BackupRoot, $Inventory, [hashtable]$State)
+    if (-not $Inventory.Contains('bin/iii.exe')) { return }
+    $backupHash = $Inventory['bin/iii.exe']
+    $expectedHash = if ($State['hash']) { $State['hash'] } else { $backupHash }
+    Sync-CutoverEngineFile (Join-Path $BackupRoot 'bin\iii.exe') (Join-Path $Root 'bin\iii.exe') $backupHash $expectedHash $State
+}
+
 function Copy-CutoverAdapterFile {
-    param([string]$Root, [string]$Payload, $File, $Before, $Added)
+    param([string]$Root, [string]$Payload, $File, $Before, $Added, [hashtable]$EngineState = @{})
     $relative = [string]$File.path
     if ($relative -cnotmatch '^(scripts|src|bin|licenses)/' -or $relative -match '[:\\]|(^|/)\.{1,2}(/|$)|[. ](/|$)|//') {
         throw "Invalid adapter file path: $relative"
@@ -649,6 +718,10 @@ function Copy-CutoverAdapterFile {
     Assert-AgentMemoryRetentionPath $parent
     if ($Before.Contains($relative)) {
         Assert-AgentMemoryRetentionPath $destination
+        if ($relative -ceq 'bin/iii.exe') {
+            Sync-CutoverEngineFile $source $destination $File.sha256 $Before[$relative] $EngineState
+            return
+        }
         Copy-FileWhenChanged -Source $source -Destination $destination
         return
     }
@@ -1201,6 +1274,7 @@ $distinctRevision = [string]$previousReleaseManifest.release_revision -cne [stri
 $cutoverLock = $null
 $cutoverWatchdogLease = @{ root = $root; handle = $null }
 $addedAdapterFiles = [Collections.Generic.List[object]]::new()
+$engineState = @{}
 $cutoverTouched = $false
 $candidateStartAttempted = $false
 $cutoverPhase = 'stop-and-backup'
@@ -1277,7 +1351,7 @@ try {
         $relative = [string]$file.path
         if ($relative -cnotmatch '^(scripts|src|bin|licenses)/') { continue }
         if ($preserveHiddenLauncher -and $relative -ieq 'bin/agentmemory-hidden-launcher.exe') { continue }
-        Copy-CutoverAdapterFile -Root $root -Payload $payload -File $file -Before $generatedBackupFiles -Added $addedAdapterFiles
+        Copy-CutoverAdapterFile -Root $root -Payload $payload -File $file -Before $generatedBackupFiles -Added $addedAdapterFiles -EngineState $engineState
     }
     foreach ($name in @('iii-config.yaml', 'hook-spec.json', 'third-party-inputs.json', 'upstream-source.json', 'mcp-launcher-environment.json')) {
         Copy-Item -LiteralPath (Join-Path $payload "config\$name") -Destination (Join-Path $root "config\$name") -Force
@@ -1363,6 +1437,7 @@ catch {
         throw "Cutover failed after a data-contract transition or candidate start. Automatic rollback was withheld; canonical data and candidate files were preserved and the owned runtime stopped. Complete or repair a compatible release, or review recovery using $backupRoot. $($failure.Exception.Message)"
     }
     Invoke-RollbackRestoration -OriginalFailure $failure -Phase $cutoverPhase -BackupRoot $backupRoot -Installed $installed -InstallManifestPath $installManifestPath -Action {
+    Restore-CutoverEngineFile $root $backupRoot $generatedBackupFiles $engineState
     Undo-CutoverAdapterAdditions $addedAdapterFiles
     $scriptsBackup = Join-Path $backupRoot 'scripts'
     if (Test-Path -LiteralPath $scriptsBackup) {
@@ -1372,6 +1447,7 @@ catch {
     if (Test-Path -LiteralPath $binBackup) {
         foreach ($file in @(Get-ChildItem -File -LiteralPath $binBackup)) {
             if ($preserveHiddenLauncher -and $file.Name -eq 'agentmemory-hidden-launcher.exe') { continue }
+            if ($file.Name -ieq 'iii.exe') { continue }
             Copy-FileWhenChanged -Source $file.FullName -Destination (Join-Path $root "bin\$($file.Name)")
         }
     }

@@ -101,10 +101,118 @@ try {
     $tokens=$null; $errors=$null
     $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $product 'Install-WindowsCodex.ps1'),[ref]$tokens,[ref]$errors)
     Check ($errors.Count -eq 0) 'Installer syntax invalid'
-    foreach($name in @('ConvertTo-WindowsManifestPath','Copy-FileWhenChanged','Initialize-CutoverAdapterFile','Copy-CutoverAdapterFile','Undo-CutoverAdapterAdditions','Write-Utf8NoBom','Get-ManagedDataContractVersion','Set-ObjectProperty','Set-InstalledNodeIdentity','Invoke-RollbackRestoration','Write-CutoverOutcome','Get-OwnedInstallSidForCutover','Open-OwnedWatchdogLockForCutover','Stop-OwnedRuntimeForCutover','Wait-OwnedTaskReadyForCutover','Start-OwnedTasks','Get-CutoverProcessRoles','Test-OwnedCutoverCandidateRun','Wait-OwnedCutoverReadiness')) {
+    foreach($name in @('ConvertTo-WindowsManifestPath','Copy-FileWhenChanged','Initialize-CutoverAdapterFile','Sync-CutoverEngineFile','Restore-CutoverEngineFile','Copy-CutoverAdapterFile','Undo-CutoverAdapterAdditions','Write-Utf8NoBom','Get-ManagedDataContractVersion','Set-ObjectProperty','Set-InstalledNodeIdentity','Invoke-RollbackRestoration','Write-CutoverOutcome','Get-OwnedInstallSidForCutover','Open-OwnedWatchdogLockForCutover','Stop-OwnedRuntimeForCutover','Wait-OwnedTaskReadyForCutover','Start-OwnedTasks','Get-CutoverProcessRoles','Test-OwnedCutoverCandidateRun','Wait-OwnedCutoverReadiness')) {
         $fn=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$false))
         Check ($fn.Count -eq 1) 'Rollback helper is ambiguous'
         . ([scriptblock]::Create($fn[0].Extent.Text))
+    }
+    Case 'stopped engine retries only the mapped file and pins both directions of cutover' {
+        $rel = 'bin/iii.exe'
+        $trial = Join-Path $root 'engine-mapping'
+        $live = Join-Path $trial 'installed'
+        $cold = Join-Path $trial 'backup'
+        $payload = Join-Path $trial 'payload'
+        $dest = Join-Path $live $rel
+        $src = Join-Path $payload $rel
+        Put 'engine-mapping/installed/bin/iii.exe' 'original'
+        Put 'engine-mapping/payload/bin/iii.exe' 'longer synthetic candidate'
+        [void][IO.Directory]::CreateDirectory($cold)
+        $before = New-AgentMemoryColdRecovery $live $cold $manifest -PassThru
+        $oldHash = $before[$rel]
+        $file = [pscustomobject]@{path=$rel;sha256=(Get-FileHash $src).Hash}
+        $added = [Collections.Generic.List[object]]::new()
+        $script:foreignWriteCode = 0
+        function Start-Sleep([int]$Milliseconds) {
+            $script:enginePolls++
+            if ($mode -eq 'held') { [Threading.Thread]::Sleep($Milliseconds); return }
+            try { [IO.File]::WriteAllText($dest,'foreign bytes') } catch { $script:foreignWriteCode = $_.Exception.GetBaseException().HResult -band 65535 }
+            if ($mode -eq 'last') { [Threading.Thread]::Sleep(5000) }
+            $view.Dispose(); $map.Dispose(); $stream.Dispose()
+        }
+        try {
+            foreach ($mode in 'release','last','held','sharing','restore','unchanged') {
+                [IO.File]::WriteAllText($dest,'original')
+                $state = @{}
+                $script:enginePolls = 0
+                $script:foreignWriteCode = 0
+                $failure = $null
+                if ($mode -eq 'restore') { Copy-CutoverAdapterFile $live $payload $file $before $added $state }
+                $stream = $map = $view = $null
+                try {
+                    if ($mode -in 'sharing','unchanged') {
+                        $stream = [IO.File]::Open($dest,'Open','Read','Read')
+                    } else {
+                        $stream = [IO.File]::Open($dest,'Open','Read','ReadWrite')
+                        $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($stream,[guid]::NewGuid().ToString(),0,'Read','None',$true)
+                        $view = $map.CreateViewAccessor(0,0,'Read')
+                    }
+                    if ($mode -in 'restore','unchanged') { Restore-CutoverEngineFile $live $cold $before $state }
+                    else { Copy-CutoverAdapterFile $live $payload $file $before $added $state }
+                } catch { $failure = $_.Exception }
+                finally { if ($view) {$view.Dispose()}; if ($map) {$map.Dispose()}; if ($stream) {$stream.Dispose()} }
+                if ($mode -in 'held','sharing') {
+                    $errorCode = if ($mode -eq 'held') { 1224 } else { 32 }
+                    Check ($failure -and ($failure.HResult -band 65535) -eq $errorCode -and (Get-FileHash $dest).Hash -eq $oldHash) "Lost Windows error or original engine: $mode"
+                    Check (($mode -eq 'held') -eq ($script:enginePolls -gt 0)) 'Waited for an unrelated error'
+                } else {
+                    if ($failure) { throw $failure }
+                    $expected = if ($mode -in 'restore','unchanged') { $oldHash } else { $file.sha256 }
+                    Check ((Get-FileHash $dest).Hash -eq $expected -and $state['hash'] -eq $expected) "Final engine differs: $mode"
+                    if ($mode -eq 'unchanged') { Check ($script:enginePolls -eq 0) 'Unchanged engine required a write' }
+                    else { Check ($script:enginePolls -eq 1 -and $script:foreignWriteCode -eq 32) 'Concurrent writer entered or map release was missed' }
+                }
+            }
+        } finally { Remove-Item Function:\Start-Sleep }
+    }
+    Case 'unproven engine input and rollback targets retain their bytes and failure outcome' {
+        foreach ($mode in 'source-bytes','source-link','source-junction','backup-bytes','target-bytes','target-link','target-junction','target-replaced','target-missing') {
+            $prefix = "engine-refusal/$mode"
+            $trial = Join-Path $root $prefix
+            $live = Join-Path $trial 'installed'
+            $cold = Join-Path $trial 'cold'
+            $payload = Join-Path $trial 'payload'
+            $rel = 'bin/iii.exe'
+            $dest = Join-Path $live $rel
+            $src = Join-Path $payload $rel
+            Put "$prefix/installed/$rel" 'original'
+            Put "$prefix/payload/$rel" 'candidate'
+            [void][IO.Directory]::CreateDirectory($cold)
+            $before = New-AgentMemoryColdRecovery $live $cold $manifest -PassThru
+            $file = [pscustomobject]@{path=$rel;sha256=(Get-FileHash $src).Hash}
+            $state = @{}
+            $added = [Collections.Generic.List[object]]::new()
+            if ($mode -eq 'source-bytes') { [IO.File]::WriteAllText($src,'unexpected source') }
+            if ($mode -eq 'source-link') { [void](New-Item -ItemType HardLink -Path ($src+'.link') -Target $src) }
+            if ($mode -eq 'source-junction') {
+                Move-Item -LiteralPath (Join-Path $payload 'bin') -Destination (Join-Path $trial 'source-elsewhere')
+                [void](New-Item -ItemType Junction -Path (Join-Path $payload 'bin') -Target (Join-Path $trial 'source-elsewhere'))
+            }
+            if ($mode -like 'source-*') {
+                Reject { Copy-CutoverAdapterFile $live $payload $file $before $added $state } 'content changed|redirect|reparse'
+                Check ((Get-FileHash $dest).Hash -eq $before[$rel]) 'Unverified source changed the predecessor'
+                continue
+            }
+            Copy-CutoverAdapterFile $live $payload $file $before $added $state
+            if ($mode -eq 'backup-bytes') { [IO.File]::WriteAllText((Join-Path $cold $rel),'changed backup') }
+            if ($mode -eq 'target-bytes') { [IO.File]::WriteAllText($dest,'third party') }
+            if ($mode -eq 'target-link') { [void](New-Item -ItemType HardLink -Path ($dest+'.link') -Target $dest) }
+            if ($mode -eq 'target-junction') {
+                Move-Item -LiteralPath (Join-Path $live 'bin') -Destination (Join-Path $trial 'elsewhere')
+                [void](New-Item -ItemType Junction -Path (Join-Path $live 'bin') -Target (Join-Path $trial 'elsewhere'))
+            }
+            if ($mode -in 'target-replaced','target-missing') {
+                Move-Item -LiteralPath $dest -Destination ($dest+'.preserved')
+                if ($mode -eq 'target-replaced') { [IO.File]::WriteAllText($dest,'candidate') }
+            }
+            $expected = if (Test-Path -LiteralPath $dest) { (Get-FileHash $dest).Hash }
+            $record = Join-Path $trial 'result.json'
+            $status = [pscustomobject]@{installation_status='cutover'}
+            try { throw 'synthetic later pre-start failure' } catch { $original = $_ }
+            Reject { Invoke-RollbackRestoration -OriginalFailure $original -Phase 'copy-adapter' -BackupRoot $cold -Installed $status -InstallManifestPath $record -Action { Restore-CutoverEngineFile $live $cold $before $state } } 'automatic rollback is incomplete'
+            Check ((Get-Content -LiteralPath $record -Raw | ConvertFrom-Json).cutover_failure.outcome -eq 'rollback_failed') 'Refusal marked restored'
+            if ($expected) { Check ((Get-FileHash $dest).Hash -eq $expected) 'Rollback overwrote unknown bytes' }
+            else { Check (-not (Test-Path -LiteralPath $dest)) 'Rollback recreated an unowned target' }
+        }
     }
     Case 'pre-start restores only the manifest adapter additions created by this copy' {
         $trial = Join-Path $root 'adapter-proof'
