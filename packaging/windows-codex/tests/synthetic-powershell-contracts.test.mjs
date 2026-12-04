@@ -46,6 +46,8 @@ test('Windows PowerShell synthetic product contracts', async t => {
       assert.equal(result.live_gates, '0');
       const expectedLegacyCases = { install: 157, archive: 7, lifecycle: 17, 'hidden-launcher': 3, 'user-libvips': 10 }[name];
       const addedCases = name === 'install' ? [
+        'stopped engine retries only the mapped file and pins both directions of cutover',
+        'unproven engine input and rollback targets retain their bytes and failure outcome',
         'pre-start restores only the manifest adapter additions created by this copy',
         'pre-start restoration preserves changed, replaced and unproven additions',
         'unknown adapter after a partial copy records incomplete restoration and keeps bytes',
