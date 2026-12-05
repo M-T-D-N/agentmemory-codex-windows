@@ -36,7 +36,30 @@ test("independent synthetic source and loopback contracts", async (t) => {
       const body = raw ? JSON.parse(raw) : {};
       const url = new URL(request.url, "http://127.0.0.1");
       const project = body.project ?? url.searchParams.get("project");
-      requests.push({ path: url.pathname, project, mode });
+      requests.push({ path: url.pathname, project, mode, action: body.action, cwd: body.cwd });
+      const lateOwner = mode.startsWith("late-");
+      if (url.pathname === "/agentmemory/sessions" && url.searchParams.get("project") === "*" && (mode.startsWith("owner-") || lateOwner)) {
+        const ownerLookups = requests.filter(row => row.mode === mode && row.path === url.pathname && row.project === "*").length;
+        if (lateOwner && (ownerLookups === 1 || mode === "late-missing")) {
+          response.setHeader("Content-Type", "application/json");
+          response.end(JSON.stringify({ sessions: [] })); return;
+        }
+        if (mode === "owner-unavailable") {
+          response.writeHead(503); response.end("Synthetic owner unavailable"); return;
+        }
+        const id = mode === "owner-mismatch" ? "other-session" : "shared-session";
+        response.setHeader("Content-Type", "application/json");
+        const owner = { id, project: projectB, cwd: join(root, projectB), agentId: process.env.AGENT_ID || "synthetic-agent",
+          codexNativeCapture: { version: 1, source: { sessionId: id } } };
+        const owners = mode === "owner-duplicate" ? [owner, { ...owner, project: projectA }] : [owner];
+        response.end(JSON.stringify({ sessions: owners.slice(0, Number(url.searchParams.get("limit"))),
+          ...(mode === "owner-total" ? { total: 2 } : {}) }));
+        return;
+      }
+      if ((lateOwner || mode === "owner-success") && url.pathname === "/agentmemory/session/start" && body.action === "capture-source") {
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify({ status: "caught_up", promptCaptured: true })); return;
+      }
       if (url.pathname === "/agentmemory/search" && mode === "timeout") {
         response.once("close", () => aborted.push("search"));
         return;
@@ -45,6 +68,10 @@ test("independent synthetic source and loopback contracts", async (t) => {
         response.writeHead(503); response.end("synthetic unavailable"); return;
       }
       if (url.pathname === "/agentmemory/observe") {
+        if (lateOwner) {
+          response.setHeader("Content-Type", "application/json");
+          response.end(JSON.stringify({ status: "accepted", state: "completed", skipped: true, reason: "native_source_managed" })); return;
+        }
         response.writeHead(503); response.end("synthetic capture failure"); return;
       }
       const data = url.pathname === "/agentmemory/search"
@@ -56,6 +83,10 @@ test("independent synthetic source and loopback contracts", async (t) => {
           ? { mode: "expanded", truncated: false, results: [entry(project), entry(project === projectA ? projectB : projectA)] }
         : url.pathname === "/agentmemory/observations" ? { observations: [], total: 0, nextOffset: null }
         : url.pathname === "/agentmemory/sessions" ? { sessions: [] }
+        : url.pathname === "/agentmemory/session/exclude" ? { success: true, preservedActiveSession: true }
+        : url.pathname === "/agentmemory/graph/query" ? { nodes: [], edges: [] }
+        : url.pathname === "/agentmemory/memories" ? { memories: [] }
+        : url.pathname === "/agentmemory/lessons" ? { lessons: [] }
         : url.pathname === "/agentmemory/graph/stats" ? { totalNodes: 0, totalEdges: 0 }
         : null;
       if (data === null) { response.writeHead(404); response.end(); return; }
@@ -113,7 +144,7 @@ test("independent synthetic source and loopback contracts", async (t) => {
       assert.ok(requests.every(row => row.project !== "*"));
     });
 
-    await t.test("hook preserves recalled original pointers when its synthetic capture endpoint fails", async () => {
+    async function submitPrompt(prompt = "aurora valve current project only") {
       const previousWrite = process.stdout.write;
       const output = [];
       try {
@@ -127,13 +158,94 @@ test("independent synthetic source and loopback contracts", async (t) => {
           return previousWrite.call(this, chunk, ...args);
         };
         await product.handleTurn({ session_id: "shared-session", turn_id: "synthetic-turn",
-          cwd: join(root, projectA), prompt: "aurora valve current project only" }, "UserPromptSubmit");
+          cwd: join(root, projectA), prompt }, "UserPromptSubmit");
       } finally { process.stdout.write = previousWrite; }
-      const outputValue = JSON.parse(output.join(""));
+      return JSON.parse(output.join(""));
+    }
+
+    await t.test("hook preserves recalled original pointers when its synthetic capture endpoint fails", async () => {
+      const outputValue = await submitPrompt();
       assert.match(outputValue.systemMessage, /수집/);
       assert.ok(outputValue.hookSpecificOutput.additionalContext.includes('"obsId":"shared-observation"'));
       assert.ok(!outputValue.hookSpecificOutput.additionalContext.includes(projectB));
       assert.equal(requests.at(-1).path, "/agentmemory/observe");
+    });
+
+    await t.test("native session keeps its owner for recall and capture after cwd changes", async () => {
+      mode = "owner-present";
+      const start = requests.length;
+      const output = await submitPrompt();
+      const calls = requests.slice(start);
+      assert.match(output.systemMessage, /수집/);
+      assert.ok(output.hookSpecificOutput.additionalContext.includes(`project="${projectB}"`));
+      assert.ok(output.hookSpecificOutput.additionalContext.includes('"obsId":"shared-observation"'));
+      assert.ok(!output.hookSpecificOutput.additionalContext.includes(projectA));
+      assert.equal(calls.filter(row => row.path === "/agentmemory/sessions" && row.project === "*").length, 1);
+      assert.ok(calls.some(row => row.path === "/agentmemory/search" && row.project === projectB));
+      assert.ok(calls.some(row => row.action === "capture-source" && row.project === projectB));
+      assert.ok(!calls.some(row => row.project === projectA || row.path === "/agentmemory/observe"));
+    });
+
+    await t.test("unknown or mismatched owner starts neither recall nor capture under cwd", async () => {
+      for (mode of ["owner-unavailable", "owner-mismatch", "owner-duplicate", "owner-total"]) {
+        const start = requests.length;
+        await assert.rejects(submitPrompt());
+        const calls = requests.slice(start);
+        assert.ok(calls.some(row => row.path === "/agentmemory/sessions" && row.project === "*"));
+        assert.ok(!calls.some(row => ["/agentmemory/search", "/agentmemory/smart-search", "/agentmemory/observe", "/agentmemory/session/start"].includes(row.path)));
+      }
+    });
+
+    await t.test("late native ownership never emits provisional cwd evidence", async () => {
+      for (mode of ["late-owner", "late-missing"]) {
+        const start = requests.length;
+        const output = await submitPrompt();
+        const calls = requests.slice(start);
+        const context = output.hookSpecificOutput.additionalContext;
+        assert.ok(context.includes('status="unavailable"'));
+        assert.ok(!context.includes(projectA) && !context.includes("shared-observation"));
+        assert.equal(calls.filter(row => row.path === "/agentmemory/sessions" && row.project === "*").length, 2);
+        const afterRegistration = calls.slice(calls.findIndex(row => row.path === "/agentmemory/observe") + 1);
+        assert.ok(!afterRegistration.some(row => row.project === projectA));
+        const targets = calls.filter(row => row.action === "capture-source").map(row => row.project);
+        assert.deepEqual(targets, mode === "late-owner" ? [projectB] : []);
+      }
+    });
+
+    await t.test("successful native capture scopes graph, curation, bypass and Stop to the owner", async () => {
+      mode = "owner-success";
+      const event = { session_id: "shared-session", turn_id: "synthetic-turn", cwd: join(root, projectA) };
+      let start = requests.length;
+      const output = await submitPrompt();
+      let calls = requests.slice(start);
+      assert.ok(output.hookSpecificOutput.additionalContext.includes(`project="${projectB}"`));
+      for (const path of ["/agentmemory/graph/query", "/agentmemory/memories", "/agentmemory/lessons"])
+        assert.ok(calls.some(row => row.path === path && row.project === projectB), path);
+      assert.ok(!calls.some(row => row.project === projectA));
+      start = requests.length;
+      const bypassed = await submitPrompt("stop");
+      assert.ok(bypassed.hookSpecificOutput.additionalContext.includes('status="bypassed"'));
+      assert.ok(!requests.slice(start).some(row => row.path === "/agentmemory/search" || row.project === projectA));
+      for (mode of ["owner-success", "late-stop", "owner-unavailable"]) {
+        start = requests.length;
+        const stop = product.handleTurn({ ...event, last_assistant_message: "synthetic final" }, "Stop");
+        if (mode === "owner-unavailable") await assert.rejects(stop);
+        else await stop;
+        calls = requests.slice(start);
+        assert.deepEqual(calls.filter(row => row.action === "capture-source").map(row => row.project),
+          mode === "owner-unavailable" ? [] : [projectB]);
+      }
+    });
+
+    await t.test("internal prompt exclusion uses the session owner's cwd and project", async () => {
+      mode = "owner-success";
+      const start = requests.length;
+      await product.handleTurn({ session_id: "shared-session", turn_id: "synthetic-turn", cwd: join(root, projectA),
+        prompt: "This is an app-generated request for a suggested next user message. The user did not write this message." }, "UserPromptSubmit");
+      const calls = requests.slice(start);
+      const exclusions = calls.filter(row => row.path === "/agentmemory/session/exclude");
+      assert.deepEqual(exclusions.map(row => [row.project, row.cwd]), [[projectB, join(root, projectB)]]);
+      assert.ok(!calls.some(row => row.path === "/agentmemory/search" || row.project === projectA));
     });
 
     await t.test("failed lookup after success never reuses earlier originals or reports no-match", async () => {

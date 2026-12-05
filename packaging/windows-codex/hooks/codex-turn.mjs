@@ -1043,9 +1043,12 @@ function requireSessionId(event) {
 }
 
 export async function nativeCaptureScope(sessionId) {
-  const result = await getJson(`/agentmemory/sessions?project=*&sessionId=${encodeURIComponent(sessionId)}&limit=1`, 2000);
+  const result = await getJson(`/agentmemory/sessions?project=*&sessionId=${encodeURIComponent(sessionId)}&limit=2`, 2000);
   if (!Array.isArray(result?.sessions) || result.error || result.success === false) throw Error("Native session ownership lookup failed");
-  const session = result.sessions.find(row => row.id === sessionId);
+  const [session] = result.sessions;
+  if (result.sessions.length > 1 || (result.sessions.length === 1 && session?.id !== sessionId)
+      || (result.total !== undefined && result.total !== result.sessions.length))
+    throw Error("Native session ownership is inconsistent");
   if (!session?.codexNativeCapture) return null;
   const owner = process.env.AGENT_ID?.trim();
   if (session.codexNativeCapture.source?.sessionId !== sessionId || ![1, 2].includes(session.codexNativeCapture.version)
@@ -1279,7 +1282,6 @@ async function handleTurnWithinBudget(event, eventName) {
   const sessionId = requireSessionId(event);
   const isPrompt = eventName === "UserPromptSubmit";
   const cwd = resolve(typeof event.cwd === "string" && event.cwd.trim() ? event.cwd : process.cwd());
-  const project = projectFor(cwd);
   const rawTurnId = event.turn_id ?? event.turnId;
   const turnId = typeof rawTurnId === "string" ? rawTurnId.trim() : "";
   const rawPrompt = isPrompt ? event.prompt ?? event.userPrompt : null;
@@ -1291,7 +1293,8 @@ async function handleTurnWithinBudget(event, eventName) {
     if (isIncidentalHostEvent(prompt)) return;
     const ambientOnly = prompt.trim() && !stripCodexAmbientUiBlocks(prompt).trim();
     if (isInternalCodexAmbientPrompt(prompt) || ambientOnly) {
-      await markSessionExcluded(sessionId, project, cwd, "codex_internal_prompt", turnId);
+      const owner = await nativeCaptureScope(sessionId);
+      await markSessionExcluded(sessionId, owner?.project ?? projectFor(cwd), owner?.cwd ?? cwd, "codex_internal_prompt", turnId);
     }
     return;
   }
@@ -1299,6 +1302,8 @@ async function handleTurnWithinBudget(event, eventName) {
   if (!turnId || turnId.length > 512) throw new Error("Hook payload is missing a valid turn_id");
 
   const observedAt = new Date().toISOString();
+  let source = await nativeCaptureScope(sessionId);
+  const project = source?.project ?? projectFor(cwd);
   const bypass = isPrompt ? recallBypass(text) : null;
   if (isPrompt && !bypass) await adaptPromptBudget();
   const request = recallRequestText(text);
@@ -1320,8 +1325,8 @@ async function handleTurnWithinBudget(event, eventName) {
   }
   const recallResult = isPrompt ? turnRecallContext(recall, project, turnId, topic, request) : null;
   let observeResult, systemMessage, captureUnconfirmed = false;
+  let recallOwnerConfirmed = true;
   try {
-  const source = await nativeCaptureScope(sessionId);
   if (source) observeResult = { nativeSourceManaged: true };
   else {
   const observeResponse = await post("/agentmemory/observe", {
@@ -1349,7 +1354,14 @@ async function handleTurnWithinBudget(event, eventName) {
   }
   }
   if (observeResult?.nativeSourceManaged === true) {
-    const capture = await post("/agentmemory/session/start", { action: "capture-source", project: source?.project ?? project, sessionId, ...(isPrompt ? { promptTurnId: turnId, promptTextDigest: createHash("sha256").update(stripPrivateData(text)).digest("hex") } : {}) });
+    if (!source) {
+      // The session became managed after the first lookup. Its original recall may belong to another project.
+      recallOwnerConfirmed = false;
+      source = await nativeCaptureScope(sessionId);
+      if (!source) throw new Error("Native session owner unavailable after registration");
+      recallOwnerConfirmed = source.project === project;
+    }
+    const capture = await post("/agentmemory/session/start", { action: "capture-source", project: source.project, sessionId, ...(isPrompt ? { promptTurnId: turnId, promptTextDigest: createHash("sha256").update(stripPrivateData(text)).digest("hex") } : {}) });
     const result = await capture.json();
     if (result?.success === false || result?.error || result?.status === "unknown") throw new Error("Native source capture requires reconciliation");
     if (isPrompt && result?.promptCaptured === false) throw new Error("Current prompt not yet present in native source; scheduled follow-up required");
@@ -1364,10 +1376,21 @@ async function handleTurnWithinBudget(event, eventName) {
   } catch (error) {
     if (!isPrompt) throw error;
     captureUnconfirmed = true;
-    process.stderr.write("[agentmemory] Capture unconfirmed; preserving independent recalled evidence.\n");
-    systemMessage = "AgentMemory: 이번 입력의 자동 수집은 아직 확인하지 못했습니다. 회수한 과거 기억은 유지하며, 수집 완료는 원문 대조 상태에서 확인해야 합니다. Codex 작업은 계속할 수 있습니다.";
+    if (!recallOwnerConfirmed) {
+      process.stderr.write("[agentmemory] Native ownership changed; prior recall cannot be used.\n");
+    } else {
+      process.stderr.write("[agentmemory] Capture unconfirmed; preserving independent recalled evidence.\n");
+      systemMessage = "AgentMemory: 이번 입력의 자동 수집은 아직 확인하지 못했습니다. 회수한 과거 기억은 유지하며, 수집 완료는 원문 대조 상태에서 확인해야 합니다. Codex 작업은 계속할 수 있습니다.";
+    }
   }
 
+  if (isPrompt && !recallOwnerConfirmed) {
+    const additionalContext = turnRecallContext({ status: bypass ? "bypassed" : "unavailable", context: null },
+      source?.project ?? "unknown", turnId);
+    if (captureUnconfirmed) systemMessage = "AgentMemory: 이번 입력의 자동 수집을 확인하지 못했습니다.";
+    process.stdout.write(JSON.stringify({ systemMessage, hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext } }));
+    return;
+  }
   if (isPrompt) {
     const graphResult = captureUnconfirmed || bypass || ["reused", "unavailable"].includes(recall.status) ? null : await graphContext(topic, project, continuation);
     const backlog = captureUnconfirmed || bypass || ["reused", "unavailable"].includes(recall.status) ? [] : await curationBacklogSources(project, String(turnId));
