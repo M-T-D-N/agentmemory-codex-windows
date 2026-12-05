@@ -298,8 +298,6 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
       message: `The native collector failed ${native.pipeline.schedulerFailures} consecutive refresh attempts; current source metadata does not prove collector progress.` });
     if (native?.pipeline?.graphFailures) problems.push({ level: "warn", code: "native-graph-extraction-failed",
       message: `The latest native drain reported ${native.pipeline.graphFailures} graph failures. This historical snapshot does not establish current extraction health.` });
-    if (native?.status !== "disabled" && native?.currentGraph && !native.currentGraph.complete) problems.push({ level: "warn", code: "native-current-graph-unverified",
-      message: "Current canonical native graph failure counts could not be verified." });
     if (native?.currentGraph?.failureSessions) problems.push({ level: "warn", code: "native-current-graph-extraction-failed",
       message: `Current canonical native graph state has ${native.currentGraph.failureSessions} failed sessions in the selected managed-session scope.` });
     if (native?.complete && native.status === "attention") problems.push({ level: "warn", code: "native-capture-attention",
@@ -307,6 +305,8 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
         `Unknown: ${native.components?.unknownSessions ?? 0}; reconciliation: ${native.components?.reconciliationSessions ?? 0}; retained failed captures: ${native.components?.failureSessions ?? 0}. ` +
         `Reasons on this page: ${[...new Set(native.issues.map(issue => issue.reason))].join(", ")}.`,
       fix: "Inspect the listed targets and follow nextOffset for additional details. Component counts can overlap within one session." });
+    if (native && native.status !== "disabled" && native.currentGraph?.complete !== true) problems.push({ level: "warn", code: "native-current-graph-unverified",
+      message: "Current canonical native graph failure counts could not be verified." });
   }
 
 

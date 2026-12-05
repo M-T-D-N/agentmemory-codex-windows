@@ -51,6 +51,17 @@ function codes(report: ReturnType<typeof evaluateStatus>): string[] {
 }
 
 describe("evaluateStatus", () => {
+  it("reports current graph health as unverified for an older managed status response", () => {
+    const native = { readOnly: true as const, readAt: "2026-09-24T12:00:00Z", status: "checking" as const,
+      complete: true, components: null, uniqueSessionCount: 0, uniqueEventCount: 0, issueCount: 0,
+      limit: 10, offset: 0, nextOffset: null, issues: [],
+      pipeline: { scope: "server_discovery_and_graph" as const, discoveryIssues: 0, schedulerFailures: 0,
+        graphFailures: 0, observedAt: null, discoveryCycleCompletedAt: null, discoveryIssueCount: 0,
+        discoveryTargetCount: 0, discoveryDetailsComplete: true, discoveryRecords: [], nextOffset: null } };
+    expect(codes(evaluateStatus(inputs({ nativeCapture: native })))).toContain("native-current-graph-unverified");
+    expect(codes(evaluateStatus(inputs({ nativeCapture: { ...native, status: "disabled" } })))).not.toContain("native-current-graph-unverified");
+  });
+
   it.each(["disabled", "unavailable"] as const)("distinguishes %s graph measurement from an unconfigured owner", status => {
     const native = { readOnly: true as const, readAt: "2026-09-24T12:00:00Z", status,
       complete: status === "disabled", components: null, uniqueSessionCount: null, uniqueEventCount: null,
@@ -102,7 +113,9 @@ describe("evaluateStatus", () => {
     expect(evaluateStatus(inputs({ nativeCapture: { ...native, status: "unavailable", complete: false,
       components: null, uniqueSessionCount: null, issueCount: null, issues: [] } })).problems)
       .toContainEqual(expect.objectContaining({ code: "native-capture-unverified" }));
-    const healthy = evaluateStatus(inputs({ nativeCapture: { ...native, status: "checking", components: {
+    const healthy = evaluateStatus(inputs({ nativeCapture: { ...native, status: "checking",
+      currentGraph: { scope: "current_canonical_managed_sessions", project: null, complete: true,
+        sessionCount: 1, failureSessions: 0, heldTransportHistorySessions: 0, deferredSessions: 0 }, components: {
       unknownSessions: 0, reconciliationSessions: 0, failureSessions: 0 }, uniqueSessionCount: 0, issueCount: 0, issues: [] } }));
     expect(healthy.status).toBe("ok");
     expect(healthy.problems).not.toContainEqual(expect.objectContaining({ code: "native-capture-attention" }));
