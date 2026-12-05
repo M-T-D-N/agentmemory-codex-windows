@@ -167,7 +167,7 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
       stateReader = createNativeFixtureStateReader({ scope, plan: fixturePlan.state, deadlineMs: fixturePlan.budget.deadlineMs }, { ...common, read: (scope, options) => sdk.trigger({ function_id: "state::list", payload: { scope } }, options) });
     }
   const installed = await json(join(install, "config/install-manifest.json"));
-  let preservationOptions, before;
+  let preservationOptions, before, baselineSha256;
   if (scoped) {
     const serviceConfig = await json(join(install, "data/iii-config.managed.yaml"));
     const managers = serviceConfig.workers.filter(worker => worker.name === "iii-worker-manager");
@@ -187,7 +187,8 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
       assert(installedManifest === config.preservationPredecessorManifestSha256, "Preservation baseline requires the expected predecessor");
     } else {
       const bytes = await readFile(config.baselinePath);
-      assert(hash(bytes) === config.preservationBaselineSha256, "PRESERVATION_BASELINE_PIN_MISMATCH");
+      baselineSha256 = hash(bytes);
+      assert(baselineSha256 === config.preservationBaselineSha256, "PRESERVATION_BASELINE_PIN_MISMATCH");
       before = JSON.parse(bytes);
       assert(installedManifest !== config.preservationPredecessorManifestSha256 &&
         before.manifestSha256 === config.preservationPredecessorManifestSha256 && before.release && before.release !== installed.release_revision &&
@@ -336,7 +337,8 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
     const verifyAdditional = async ({ signal, observeWorker }) => {
       let preserved = 0, protectedPreservation;
       if (scoped) {
-        protectedPreservation = await verifyProtectedPreservation({ ...preservationOptions, before: before.protectedPreservation }, preservationReader, signal);
+        const verified = await verifyProtectedPreservation({ ...preservationOptions, before: before.protectedPreservation }, preservationReader, signal);
+        protectedPreservation = { ...verified, selectionSha256: before.protectedPreservation.selectionSha256, baselineSha256 };
         preserved = protectedPreservation.observations;
       } else {
         const baseline = await json(config.baselinePath);

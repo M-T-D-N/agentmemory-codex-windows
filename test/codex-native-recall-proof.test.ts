@@ -93,8 +93,12 @@ describe("bounded actual-source recall proof", () => {
       ...(variant === "duplicate mirror" ? [mirror] : []), developer(), model];
     const f = await fixture(rows);
     f.input.userPin.uiItemId = "app-user-id";
-    if (variant === "valid") expect(isNativeRecallProof(await readNativeRecallProof(f.input))).toBe(true);
-    else await rejected(f.input, ["invalid world", "other context"].includes(variant) ? "invalid_record" : "intervening_user");
+    if (variant === "valid") {
+      const proof = await readNativeRecallProof(f.input);
+      expect(isNativeRecallProof(proof)).toBe(true);
+      expect(proof.uiItemIdSha256).toBe(sha("app-user-id"));
+      expect(proof.userMessageIdSha256).toBe(sha(nativeMessageId));
+    } else await rejected(f.input, ["invalid world", "other context"].includes(variant) ? "invalid_record" : "intervening_user");
   });
   it.each([false, true])("reads actual physical boundary; developer before user=%s", async before => {
     const f = await fixture(before ? [start, developer(), user(), model] : undefined);

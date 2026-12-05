@@ -32,6 +32,7 @@ export interface NativeRecallProof {
   readonly projectSha256: string;
   readonly agentIdSha256: string;
   readonly turnIdSha256: string;
+  readonly uiItemIdSha256: string;
   readonly userMessageIdSha256: string;
   readonly sourceIdentityDigest: string;
   readonly userSourceKey: string;
@@ -229,7 +230,8 @@ export async function readNativeRecallProof(input: NativeRecallProofInput, signa
         sourceSnapshotSha256: hash(JSON.stringify([physicalIdentity.dev, physicalIdentity.ino, before.size, before.mtimeMs])) };
     }, budget);
     const proof: NativeRecallProof = Object.freeze({ kind: "codex-native-recall-prefix-v1", sessionIdSha256: hash(scope.sessionId), projectSha256: hash(scope.project),
-      agentIdSha256: hash(scope.agentId), turnIdSha256: hash(pin.turnId), userMessageIdSha256: hash(wireId), sourceIdentityDigest: scope.sourceIdentityDigest,
+      agentIdSha256: hash(scope.agentId), turnIdSha256: hash(pin.turnId), uiItemIdSha256: hash(pin.uiItemId),
+      userMessageIdSha256: hash(wireId), sourceIdentityDigest: scope.sourceIdentityDigest,
       userSourceKey: key, userTextDigest: textDigest, userBodyDigest: pin.bodyDigest, promptDigest: pin.promptDigest, ...measured, coverage: "bounded-pre-model-prefix", hookStatus: "candidates",
       wholeTurnVerified: false, retrievalExecutionVerified: false, semanticVerification: false, rawBodyExported: false, authenticationExported: false });
     issued.add(proof); return proof;

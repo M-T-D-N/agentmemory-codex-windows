@@ -363,6 +363,8 @@ test("scoped operating entry checks the natural original and the matching local 
         assert.deepEqual(record.stages.qualification.result.automaticRecall, proof);
         assert.equal(record.stages.qualification.result.localQwen.extractionRunId, firstRun);
         assert.equal(record.stages.qualification.result.protectedPreservation.observations, 85);
+        assert.equal(record.stages.qualification.result.protectedPreservation.selectionSha256, hash(await s.dependencies.readFile(config.selectionPath)));
+        assert.equal(record.stages.qualification.result.protectedPreservation.baselineSha256, hash(await s.dependencies.readFile(config.baselinePath)));
         assert.equal(record.stages.qualification.result.protectedPreservation.wholeDatabaseEquivalence, false);
         assertNoAuthFingerprints(record);
       }
