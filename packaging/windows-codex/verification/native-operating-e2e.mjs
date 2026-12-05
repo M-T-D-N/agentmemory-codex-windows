@@ -3,11 +3,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { resolve, join, relative, win32 } from "node:path";
+import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { TARGET_WITH_PRETRANSITION_HOLDS, runNativeCaptureE2e } from "./native-capture-e2e.mjs";
 import { readNativeEvent, readPinnedNativeEventInput, boundedEventJson } from "./native-event-read.mjs";
 import { saveUnconfirmedEvidence } from "./native-evidence-store.mjs";
 import { stripCodexAmbientUiBlocks } from "../hooks/codex-visibility.mjs";
+import { recallRequestText } from "../hooks/codex-turn.mjs";
+import { promptDigest } from "../hooks/codex-recall-evidence.mjs";
 import { createNativeDispatchBudget, MAX_NATIVE_GRAPH_REQUESTS, validateNativeFixture } from "./native-dispatch-budget.mjs";
 import { createNativeFixtureStateReader } from "./native-fixture-state.mjs";
 import { captureProtectedPreservation, verifyProtectedPreservation } from "./protected-preservation.mjs";
@@ -17,6 +20,7 @@ const childPath = (root, path) => {
 };
 const nativeDependencies = {
   readFile, writeFile, fetch: (...args) => fetch(...args), save: saveUnconfirmedEvidence, secret: () => process.env.AGENTMEMORY_SECRET,
+  loadDiagnostics: path => import(pathToFileURL(path)),
   registerWorker: async (packageRoot, engineUrl) => {
     const { registerWorker } = await import(pathToFileURL(join(packageRoot, "node_modules/iii-sdk/dist/index.mjs")));
     return registerWorker(engineUrl);
@@ -237,7 +241,7 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
       assert.equal(identity.releaseManifestHash, fixturePlan.budget.fixture.releaseManifestHash);
     }
     const request = budget?.request ?? rawRequest;
-    let observations, row, natural, naturalExtraction, localQwen, expectedWorkerStartedAt;
+    let observations, row, natural, naturalExtraction, localQwen, expectedWorkerStartedAt, automaticRecall;
     if (scoped) {
       const pin = config.nativeEventPin;
       assert.equal(pin.activated_at, identity.activationAt, "Native original belongs to a different activation");
@@ -261,6 +265,39 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
       row = await canonicalGet("mem:obs:" + config.sessionId, id);
       assert(row?.codexSource?.key === natural.observation.source_key && hash(row.narrative) === natural.observation.body_sha256,
         "Natural observation changed before qualification");
+      // The app's user item ID and the rollout message ID can differ on the same real turn.
+      const recallPin = pin.recall, user = native.user;
+      assert(recallPin && user?.id === recallPin.ui_message_id && typeof user.id === "string" && user.id.length > 0 &&
+        user.textTruncated === false && typeof user.text === "string" && user.text.trim() &&
+        user.text.length < native.maxOutputCharsPerItem && hash(user.text) === recallPin.body_sha256 &&
+        /^obs_codex_[a-f0-9]{64}$/.test(recallPin.observation_id), "Native user input differs from its recall pin");
+      const session = await canonicalGet("mem:sessions", config.sessionId);
+      const userRow = await canonicalGet("mem:obs:" + config.sessionId, recallPin.observation_id);
+      const requestText = recallRequestText(user.text);
+      assert(requestText && userRow?.id === recallPin.observation_id && userRow?.codexSource?.kind === "user" && typeof userRow.narrative === "string" &&
+        hash(userRow.narrative) === userRow.codexSource.textDigest &&
+        Date.parse(userRow.timestamp) >= Math.max(Date.parse(identity.activationAt), native.turn.startedAt * 1000) &&
+        Date.parse(userRow.timestamp) <= Date.parse(row.timestamp), "Canonical user input is outside the pinned turn");
+      const workspace = await json(join(install, "config/codex-workspace.json"));
+      const sourceRoot = workspace.codex_source_root ?? join(homedir(), ".codex");
+      assert(win32.isAbsolute(sourceRoot) && typeof config.sourceRoot === "string" &&
+        win32.resolve(config.sourceRoot).toLowerCase() === win32.resolve(sourceRoot).toLowerCase(),
+        "Recall source root differs from the managed profile");
+      const diagnosticRelative = join(installed.package_relative_path, "dist/diagnostics.mjs");
+      const diagnosticPath = childPath(install, diagnosticRelative);
+      const diagnosticEntry = manifest.immutable_files?.find(file => file.path === diagnosticRelative.replaceAll("\\", "/"));
+      assert(diagnosticEntry && hash(await readFile(diagnosticPath)) === diagnosticEntry.sha256.toLowerCase(),
+        "Installed recall reader differs from the candidate manifest");
+      const diagnostics = await dependencies.loadDiagnostics(diagnosticPath);
+      automaticRecall = await diagnostics.readNativeRecallProof({
+        sourceRoot, relativePath: session?.codexNativeCapture?.source?.relativePath,
+        scope: { sessionId: config.sessionId, project: config.project, agentId: pin.agent_id,
+          cwd: session?.cwd, sourceIdentityDigest: recallPin.source_identity_sha256 },
+        session, observation: userRow,
+        userPin: { turnId: native.turn.id, uiItemId: user.id, observationId: userRow.id, bodyDigest: hash(user.text), promptDigest: promptDigest(requestText) },
+        filePin: { dev: recallPin.dev, ino: recallPin.ino },
+      }, AbortSignal.timeout(10000));
+      assert(diagnostics.isNativeRecallProof(automaticRecall), "Missing native recall source evidence");
       // Discovery and drain can schedule graph work. The sample must already be complete before either can run.
       const expected = nativeGraphInput(row, config.project, config.sessionId, id);
       naturalExtraction = await canonicalGet("mem:graph:results:" + config.sessionId, id);
@@ -383,7 +420,7 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
         }
       }
       return { preserved, authenticationPreserved: true, existingGraph: preservedGraph, freshGraph: freshGraph ?? { status: "not-executed", reason: "Qwen startup not authorized" },
-        ...(scoped ? { natural, localQwen, protectedPreservation } : {}) };
+        ...(scoped ? { natural, automaticRecall, localQwen, protectedPreservation } : {}) };
     };
     const result = await runNativeCaptureE2e({ executionId, profile: config.profile, expectedWorkerStartedAt, deadlineMs: config.deadlineMs ?? 300000, identity,
       target: { project: config.project, sessionId: config.sessionId, observationId: row.id, sourceKey: row.codexSource.key, query: config.query, narrativeDigest: hash(JSON.stringify(row.narrative)) }, trigger, request, verifyAdditional,

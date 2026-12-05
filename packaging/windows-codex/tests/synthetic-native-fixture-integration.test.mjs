@@ -28,7 +28,9 @@ const linkedNodes = observations => observations.map((o, index) => ({
 }));
 function scenario(options = {}) {
   const fixture = { isolationRoot: "X:/synthetic/tasks/native-01", installRoot: "X:/synthetic/tasks/native-01/install", workspaceRoot: "X:/synthetic/tasks/native-01/workspace", sourceRoot: "X:/synthetic/tasks/native-01/install/home/.codex", project: "native-fixture", sessionId: "synthetic-native-session", query: "SYNTHETIC_QUERY_MARKER", apiUrl: "http://127.0.0.1:12651/agentmemory/", engineUrl: "ws://127.0.0.1:58674/", sourceCommit: "1".repeat(40), releaseManifestHash: "", runtime: "r100", ownerSid: "S-1-5-21-1001", installNonce: "3".repeat(32), workerPid: 1234, workerCreationFiletime: "134000000000000001" };
-  const manifest = Buffer.from(JSON.stringify({ source_commit: fixture.sourceCommit })); fixture.releaseManifestHash = hash(manifest);
+  const manifest = Buffer.from(JSON.stringify({ source_commit: fixture.sourceCommit, immutable_files: [
+    { path: "runtime/pkg/dist/diagnostics.mjs", sha256: hash("synthetic diagnostics module") },
+  ] })); fixture.releaseManifestHash = hash(manifest);
   const config = { installRoot: fixture.installRoot, workspaceRoot: fixture.workspaceRoot, sourceRoot: fixture.sourceRoot, releaseRoot: fixture.workspaceRoot + "/release", baselinePath: fixture.workspaceRoot + "/baseline.json", selectionPath: fixture.workspaceRoot + "/selection.json", evidenceRoot: fixture.workspaceRoot + "/evidence", project: fixture.project, sessionId: fixture.sessionId, query: fixture.query, engineUrl: fixture.engineUrl, apiUrl: fixture.apiUrl, expectedRevision: fixture.runtime, deadlineMs: options.coreTimeout ? 200 : 10000, existingGraphObservationId: "obs_existing", requireFreshGraph: true };
   const old = { id: "obs_existing", project: fixture.project, sessionId: fixture.sessionId, title: "Synthetic title 🌱", type: "discovery", files: [], concepts: ["fixture"], narrative: "Synthetic preserved old text", timestamp: "2026-01-01T00:00:00Z", codexSource: { key: "source_old" }, deleted: false };
   const fresh = { ...clone(old), id: "obs_fresh", narrative: options.ambient ? '<agentmemory-ambient-ui-state>UI</agentmemory-ambient-ui-state>' + fixture.query : fixture.query, timestamp: "2026-01-02T00:00:00Z", codexSource: { key: "source_new" } };
@@ -209,7 +211,7 @@ async function prepareProtectedBaseline(t, s) {
 }
 
 test("scoped operating entry checks the natural original and the matching local Qwen event", async t => {
-  for (const fault of [null, "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "different local engine", "different local REST", "different selection", "different baseline", "later baseline", "protected archive changed", "graph pending", "missing analyzer", "partial coverage", "last excerpt", "wrong provider", "array model", "wrong fingerprint", "different observation", "late audit", "different extraction", "changed worker", "replaced extraction"]) {
+  for (const fault of ["wrong app user", "other user text", "wrong recall root", "different recall reader", "unissued recall", null, "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "different local engine", "different local REST", "different selection", "different baseline", "later baseline", "protected archive changed", "graph pending", "missing analyzer", "partial coverage", "last excerpt", "wrong provider", "array model", "wrong fingerprint", "different observation", "late audit", "different extraction", "changed worker", "replaced extraction"]) {
     await t.test(fault ?? "matching event", async t => {
       const firstRun = "00000000-0000-4000-8000-000000000011", otherRun = "00000000-0000-4000-8000-000000000012";
       let dispatched = false, statusCalls = 0;
@@ -230,9 +232,15 @@ test("scoped operating entry checks the natural original and the matching local 
       fresh.codexSource = { version: 1, kind: "assistant_final", key: sourceKey, nativeMessageId: messageId,
         timestamp: fresh.timestamp, textDigest: hash(fresh.narrative) };
       const time = Date.parse(fresh.timestamp) / 1000;
+      const user = { id: "app-user-item", text: "Synthetic plain user prompt", textTruncated: false };
+      const userRow = { ...fresh, narrative: user.text, id: "obs_codex_" + hash("synthetic wire user key"),
+        codexSource: { kind: "user", nativeMessageId: "rollout-user-id", textDigest: hash(user.text) } };
+      const sessionRow = { id: config.sessionId, cwd: "X:/synthetic", agentId, project: config.project,
+        codexNativeCapture: { source: { relativePath: "sessions/synthetic.jsonl" } } };
+      const sourceDigest = hash("synthetic source identity");
       const native = { provider: "codex-app-read-thread", synthetic: false, sessionId: config.sessionId, maxOutputCharsPerItem: 1024,
         turn: { id: turnId, startedAt: time, completedAt: time, status: "completed" },
-        message: { id: messageId, phase: "final_answer", text: fresh.narrative, textTruncated: false } };
+        user, message: { id: messageId, phase: "final_answer", text: fresh.narrative, textTruncated: false } };
       config.profile = "native-target-with-pretransition-holds-v1";
       if (!["missing execution", "empty execution", "remote engine", "remote API", "remote baseline"].includes(fault)) {
         const held = await prepareProtectedBaseline(t, s);
@@ -256,7 +264,26 @@ test("scoped operating entry checks the natural original and the matching local 
       config.nativeEventPin = { session_id: config.sessionId, native_message_id: messageId, native_turn_id: turnId,
         turn_started_at_epoch_seconds: time, turn_completed_at_epoch_seconds: time, query_sha256: hash(config.query),
         body_sha256: hash(fresh.narrative), agent_id: agentId, activated_at: "2026-01-01T00:00:00Z",
-        observation_id: fresh.id, project: config.project, executionId };
+        observation_id: fresh.id, project: config.project, executionId,
+        recall: { ui_message_id: user.id, observation_id: userRow.id, body_sha256: hash(user.text),
+          source_identity_sha256: sourceDigest, dev: "7", ino: "12345678901234567890" } };
+      if (fault === "wrong app user") config.nativeEventPin.recall.ui_message_id = userRow.codexSource.nativeMessageId;
+      if (fault === "other user text") userRow.narrative = "other";
+      s.put(join(config.installRoot, "config/codex-workspace.json"), { codex_source_root: fault === "wrong recall root" ? "X:/other" : config.sourceRoot });
+      const diagnosticsPath = join(config.installRoot, "runtime/pkg/dist/diagnostics.mjs");
+      s.put(diagnosticsPath, Buffer.from(fault === "different recall reader" ? "changed" : "synthetic diagnostics module"));
+      const proof = { kind: "codex-native-recall-prefix-v1", hookStatus: "candidates", wholeTurnVerified: false };
+      s.dependencies.loadDiagnostics = async path => {
+        assert.equal(path, resolve(diagnosticsPath));
+        return { async readNativeRecallProof(input) {
+          assert.equal(input.userPin.turnId, turnId); assert.equal(input.userPin.observationId, userRow.id);
+          assert.equal(input.userPin.bodyDigest, hash(user.text)); assert.equal(input.userPin.promptDigest, hash(user.text));
+          assert.equal(input.scope.sourceIdentityDigest, sourceDigest);
+          assert.equal(input.observation.codexSource.nativeMessageId, "rollout-user-id");
+          assert.equal(input.session.id, config.sessionId); assert.equal(dispatched, false);
+          return proof;
+        }, isNativeRecallProof: value => value === proof && fault !== "unissued recall" };
+      };
       const fetchFixture = s.dependencies.fetch, registerFixture = s.dependencies.registerWorker;
       s.dependencies.fetch = async (url, init) => {
         const path = new URL(url).pathname;
@@ -280,6 +307,8 @@ test("scoped operating entry checks the natural original and the matching local 
       s.dependencies.registerWorker = async (...args) => {
         const sdk = await registerFixture(...args);
         return { ...sdk, async trigger(call, opts) {
+          if (call.function_id === "state::get" && call.payload.scope === "mem:sessions" && call.payload.key === config.sessionId) return sessionRow;
+          if (call.function_id === "state::get" && call.payload.scope === "mem:obs:" + config.sessionId && call.payload.key === userRow.id) return userRow;
           if (call.function_id === "mem::codex-source-capture") {
             dispatched = true;
             s.calls.sdk.push({ id: call.function_id });
@@ -303,6 +332,9 @@ test("scoped operating entry checks the natural original and the matching local 
       } else if (fault === "different local engine" || fault === "different local REST") {
         await assert.rejects(result, /differs from the installed listener/);
         assert.equal(s.calls.connects, 1);
+        assert.equal(dispatched, false);
+      } else if (["wrong app user", "other user text", "wrong recall root", "different recall reader", "unissued recall"].includes(fault)) {
+        await assert.rejects(result, /recall pin|outside the pinned turn|differs from the managed profile|differs from the candidate manifest|Missing native recall/);
         assert.equal(dispatched, false);
       } else if (["different selection", "different baseline", "later baseline"].includes(fault)) {
         await assert.rejects(result, /PIN_MISMATCH|must predate/);
@@ -328,6 +360,7 @@ test("scoped operating entry checks the natural original and the matching local 
         assert.equal(record.full_native_e2e, "not_qualified");
         assert.deepEqual(record.stages.qualification.result.natural.automatic_collection.triggered_capture, false);
         assert.equal(record.stages.qualification.result.localQwen.observationId, fresh.id);
+        assert.deepEqual(record.stages.qualification.result.automaticRecall, proof);
         assert.equal(record.stages.qualification.result.localQwen.extractionRunId, firstRun);
         assert.equal(record.stages.qualification.result.protectedPreservation.observations, 85);
         assert.equal(record.stages.qualification.result.protectedPreservation.wholeDatabaseEquivalence, false);

@@ -1,0 +1,286 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { readNativeRecallProof, isNativeRecallProof, NativeRecallProofError, type NativeRecallProofInput } from "../src/functions/codex-native-recall-proof.js";
+import { codexSourceIdentityDigest, parseCodexSourceIdentity } from "../src/functions/codex-source-identity.js";
+import { parseRecallTranscript } from "../packaging/windows-codex/hooks/codex-recall-evidence.mjs";
+
+const effects = vi.hoisted(() => ({ afterRead: undefined as undefined | (() => Promise<void>), beforeFinalStat: undefined as undefined | (() => Promise<void>) }));
+vi.mock("../src/functions/codex-source-identity.js", async importOriginal => {
+  const owner = await importOriginal<typeof import("../src/functions/codex-source-identity.js")>();
+  return { ...owner, withReadOnlyCodexPhysicalSource: (...args: Parameters<typeof owner.withReadOnlyCodexPhysicalSource>) => {
+    const callback = args[3];
+    args[3] = async (source, file, headerBytes, physicalIdentity) => {
+      let statCalls = 0;
+      const guarded = { ...file, stat: async () => {
+        if (++statCalls === 2) await effects.beforeFinalStat?.();
+        return file.stat();
+      } };
+      const value = await callback(source, guarded, headerBytes, physicalIdentity);
+      await effects.afterRead?.();
+      return value;
+    };
+    return owner.withReadOnlyCodexPhysicalSource(...args);
+  } };
+});
+
+const sha = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
+const sessionId = "synthetic-session", turnId = "synthetic-turn", nativeMessageId = "synthetic-user", project = "synthetic-project", agentId = "synthetic-agent";
+const timestamp = "2026-12-01T00:00:01.000Z", prompt = "synthetic question only", cwd = "D:\\synthetic-project";
+const metadata = { type: "session_meta", payload: { id: sessionId, source: "cli", cwd, timestamp: "2026-12-01T00:00:00.000Z" } };
+const start = { type: "event_msg", payload: { type: "task_started", turn_id: turnId } };
+const user = (text = prompt, id = nativeMessageId) => ({ type: "response_item", timestamp, payload: { type: "message", role: "user", id, content: [{ type: "input_text", text }] } });
+const model = { type: "response_item", payload: { type: "reasoning", summary: [] } };
+const marker = (overrides: { project?: string; turnId?: string; promptDigest?: string; query?: string; complete?: boolean } = {}) => {
+  const p = overrides.project ?? project;
+  const plan = JSON.stringify({ version: 1, project: p, query: overrides.query ?? "synthetic query", promptDigest: overrides.promptDigest ?? sha(prompt), complete: overrides.complete ?? true, retainSources: false });
+  return `<agentmemory-turn-recall turn_id="${overrides.turnId ?? turnId}" project="${p}" status="candidates" coverage="bounded">bounded candidates only</agentmemory-turn-recall>\n<agentmemory-recall-plan>${plan}</agentmemory-recall-plan>`;
+};
+const developer = (text = marker(), role = "developer") => ({ type: "response_item", payload: { type: "message", role, content: [{ type: "input_text", text }] } });
+const lines = (rows: unknown[]) => rows.map(row => JSON.stringify(row) + "\n");
+const fixtureRoots: string[] = [];
+
+async function fixture(rows: unknown[] = [start, user(), developer(), model], options: { prompt?: string; anchorIndex?: number; suffix?: string } = {}) {
+  const fixtureRoot = await mkdtemp(join(tmpdir(), "recall-proof-fixture-"));
+  fixtureRoots.push(fixtureRoot);
+  const root = join(fixtureRoot, "profile");
+  const relativePath = "sessions/2026/12/01/rollout-synthetic.jsonl", path = join(root, relativePath);
+  await mkdir(join(root, "sessions/2026/12/01"), { recursive: true });
+  const serialized = lines([metadata, ...rows]);
+  const anchorIndex = options.anchorIndex ?? rows.findIndex(row => (row as { payload?: { id?: string } })?.payload?.id === nativeMessageId);
+  const offset = serialized.slice(0, anchorIndex + 1).reduce((total, line) => total + Buffer.byteLength(line), 0);
+  await writeFile(path, serialized.join("") + (options.suffix ?? ""), { flag: "wx" });
+  const file = await stat(path, { bigint: true }), source = parseCodexSourceIdentity(metadata, sessionId, relativePath);
+  const text = options.prompt ?? prompt, key = sha(JSON.stringify(["codex-native-v1", sessionId, "user", nativeMessageId]));
+  const input: NativeRecallProofInput = {
+    sourceRoot: root, relativePath,
+    scope: { sessionId, project, agentId, cwd, sourceIdentityDigest: codexSourceIdentityDigest(source) },
+    userPin: { turnId, uiItemId: "app-user-id", observationId: "obs_codex_" + key, bodyDigest: sha(text), promptDigest: sha(text.trim()) },
+    filePin: { dev: file.dev.toString(), ino: file.ino.toString() },
+    session: { id: sessionId, project, agentId, cwd, startedAt: timestamp, status: "active", observationCount: 1,
+      codexNativeCapture: { version: 2, source, status: "caught_up", initializedAt: timestamp } },
+    observation: { id: "obs_codex_" + key, sessionId, project, agentId, timestamp, type: "conversation", title: "prompt_submit", facts: [], concepts: [], files: [], importance: 5, narrative: text,
+      codexSource: { version: 1, kind: "user", key, nativeMessageId, timestamp, ordinal: anchorIndex + 2, byteOffset: offset, textDigest: sha(text) } },
+  };
+  return { input, path, rows, root };
+}
+
+async function rejected(input: NativeRecallProofInput, reason: string) {
+  let failure: unknown;
+  try { await readNativeRecallProof(input); } catch (error) { failure = error; }
+  expect(failure).toBeInstanceOf(NativeRecallProofError);
+  expect((failure as NativeRecallProofError).reason).toBe(reason);
+  expect(String(failure)).not.toContain("SENSITIVE_SYNTHETIC");
+  expect(isNativeRecallProof(failure)).toBe(false);
+}
+
+afterEach(async () => {
+  effects.afterRead = undefined;
+  effects.beforeFinalStat = undefined;
+  for (const root of fixtureRoots.splice(0)) await rm(root, { recursive: true });
+});
+
+describe("bounded actual-source recall proof", () => {
+  it.each(["valid", "other item", "other turn", "other text", "duplicate mirror", "invalid world", "other context"])("reads desktop user item and intervening metadata (%s)", async variant => {
+    const mirror = { type: "event_msg", payload: { type: "item_completed", turn_id: variant === "other turn" ? "another-turn" : turnId,
+      item: { type: "UserMessage", id: variant === "other item" ? "other-app-item" : "app-user-id",
+        content: [{ type: "text", text: variant === "other text" ? "different" : prompt }] } } };
+    const rows = [start, { type: "world_state", payload: { full: true, state: variant === "invalid world" ? [] : {} } },
+      { type: "turn_context", payload: { turn_id: variant === "other context" ? "another-turn" : turnId } },
+      { type: "event_msg", payload: { type: "thread_goal_updated" } }, user(), mirror,
+      ...(variant === "duplicate mirror" ? [mirror] : []), developer(), model];
+    const f = await fixture(rows);
+    if (variant === "valid") expect(isNativeRecallProof(await readNativeRecallProof(f.input))).toBe(true);
+    else await rejected(f.input, ["invalid world", "other context"].includes(variant) ? "invalid_record" : "intervening_user");
+  });
+  it.each([false, true])("reads actual physical boundary; developer before user=%s", async before => {
+    const f = await fixture(before ? [start, developer(), user(), model] : undefined);
+    const proof = await readNativeRecallProof(f.input);
+    expect(isNativeRecallProof(proof)).toBe(true);
+    expect(Object.isFrozen(proof)).toBe(true);
+    expect(proof).toMatchObject({ promptDigest: sha(prompt), querySha256: sha("synthetic query"), hookStatus: "candidates", coverage: "bounded-pre-model-prefix", wholeTurnVerified: false, retrievalExecutionVerified: false, semanticVerification: false });
+    const output = JSON.stringify(proof);
+    for (const value of [prompt, "synthetic query", sessionId, project, turnId, nativeMessageId, f.path, cwd]) expect(output).not.toContain(value);
+    expect(isNativeRecallProof({ ...proof })).toBe(false);
+    expect(isNativeRecallProof(JSON.parse(output))).toBe(false);
+    expect(isNativeRecallProof({ records: f.rows, success: true })).toBe(false);
+  });
+
+  it("reproduces the wrong-project plan accepted by the tail parser, rejects identical turn and prompt digest", async () => {
+    const f = await fixture([start, user(), developer(marker({ project: "new-chat-2" })), model]);
+    const parsed = parseRecallTranscript((await readFile(f.path, "utf8")).split("\n"), (text: string) => text);
+    expect(parsed.plan).toMatchObject({ project: "new-chat-2", promptDigest: sha(prompt) });
+    await rejected(f.input, "hook_mismatch");
+  });
+
+  it("counts actual UTF8 wire byte offsets and header-relative ordinals in native order", async () => {
+    const text = "한글 합성 질문 🧪", f = await fixture([start, developer(marker({ promptDigest: sha(text) })), user(text), model], { prompt: text });
+    const bytes = await readFile(f.path), at = f.input.observation.codexSource!.byteOffset;
+    expect(bytes[at - 1]).toBe(10);
+    expect(JSON.parse(bytes.subarray(at, bytes.indexOf(10, at)).toString()).payload.id).toBe(nativeMessageId);
+    const proof = await readNativeRecallProof(f.input);
+    expect(proof.userOrdinalVerified).toBe(true);
+    f.input.observation.codexSource!.ordinal++;
+    await rejected(f.input, "canonical_mismatch");
+  });
+
+  it("allows append before measurement without pinning an old EOF", async () => {
+    const f = await fixture(), original = await readNativeRecallProof(f.input);
+    await writeFile(f.path, JSON.stringify({ type: "event_msg", payload: { type: "token_count" } }) + "\n", { flag: "a" });
+    const appended = await readNativeRecallProof(f.input);
+    expect(isNativeRecallProof(appended)).toBe(true);
+    expect(appended.sourceSnapshotSha256).not.toBe(original.sourceSnapshotSha256);
+    expect(appended.promptDigest).toBe(original.promptDigest);
+  });
+
+  it("reports ordinal coverage honestly when the bounded prefix starts after the header", async () => {
+    const padding = { type: "event_msg", payload: { type: "token_count", padding: "x".repeat(550 * 1024) } };
+    const f = await fixture([padding, start, user(), developer(), model]);
+    expect((await readNativeRecallProof(f.input)).userOrdinalVerified).toBe(false);
+  });
+
+  it("uses the hook's normal request normalization for Files mentioned wrappers", async () => {
+    const text = "# Files mentioned by the user:\n\nfixture.ts\n\n## My request:\n\n" + prompt;
+    const f = await fixture([start, user(text), developer(), model], { prompt: text });
+    f.input.userPin.promptDigest = sha(prompt);
+    expect((await readNativeRecallProof(f.input)).promptDigest).toBe(sha(prompt));
+  });
+
+  it("requires independently fixed complete user bytes as well as the normalized question digest", async () => {
+    const text = "  " + prompt + "  ", f = await fixture([start, user(text), developer(), model], { prompt: text });
+    expect((await readNativeRecallProof(f.input)).userBodyDigest).toBe(sha(text));
+    f.input.userPin.bodyDigest = sha(prompt);
+    await rejected(f.input, "user_mismatch");
+  });
+
+  it.each(["user", "assistant", "tool"])("does not trust %s-role hook text", async role => {
+    const f = await fixture(role === "user" ? [start, user(marker()), model] : [start, user(), developer(marker(), role), model], role === "user" ? { prompt: marker() } : {});
+    await rejected(f.input, "missing_hook");
+  });
+
+  it.each([
+    ["wrong turn", { turnId: "other-turn" }], ["wrong prompt digest", { promptDigest: sha("other question") }],
+    ["incomplete plan", { complete: false }],
+  ])("rejects %s", async (_label, change) => {
+    const f = await fixture([start, user(), developer(marker(change as {})), model]);
+    await rejected(f.input, "hook_mismatch");
+  });
+
+  it("does not attach a hook from a prior turn", async () => {
+    const f = await fixture([{ ...start, payload: { type: "task_started", turn_id: "old-turn" } }, developer(), start, user(), model]);
+    await rejected(f.input, "missing_hook");
+  });
+
+  it.each(["before", "after", "mirror"])("rejects another user %s the hook", async order => {
+    const foreign = user("SENSITIVE_SYNTHETIC_OTHER_QUESTION", "other-user");
+    const rows = order === "before" ? [start, user(), foreign, developer(), model] : order === "after" ? [start, user(), developer(), foreign, model]
+      : [start, user(), developer(), { type: "event_msg", payload: { type: "user_message", message: "SENSITIVE_SYNTHETIC_OTHER_QUESTION" } }, model];
+    await rejected((await fixture(rows)).input, "intervening_user");
+  });
+
+  it("accepts only an exact matching user mirror", async () => {
+    const f = await fixture([start, user(), { type: "event_msg", payload: { type: "user_message", message: prompt } }, developer(), model]);
+    expect(isNativeRecallProof(await readNativeRecallProof(f.input))).toBe(true);
+  });
+
+  it.each(["rows", "same-content", "multiple-parts"])("rejects duplicate/ambiguous markers: %s", async kind => {
+    const d = kind === "multiple-parts" ? { type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text: marker() }, { type: "input_text", text: "extra" }] } } : developer(kind === "same-content" ? marker() + "\n" + marker() : marker());
+    const f = await fixture([start, user(), d, ...(kind === "rows" ? [developer()] : []), model]);
+    await rejected(f.input, "ambiguous_hook");
+  });
+
+  it.each([
+    { type: "compacted", payload: {} },
+    { type: "event_msg", payload: { type: "context_compacted" } },
+    { type: "response_item", payload: { type: "compaction" } },
+    { type: "event_msg", payload: { type: "item_completed", item: { type: "ContextCompaction" } } },
+  ])("rejects compaction inside the proved prefix: %j", async compacted => {
+    await rejected((await fixture([start, user(), compacted, developer(), model])).input, "compaction");
+  });
+
+  it("rejects an unterminated record before the model boundary", async () => {
+    const f = await fixture([start, user(), developer()], { suffix: '{"type":"SENSITIVE_SYNTHETIC' });
+    await rejected(f.input, "incomplete_window");
+  });
+
+  it("rejects a complete-looking prefix without a model boundary", async () => {
+    await rejected((await fixture([start, user(), developer()])).input, "incomplete_window");
+  });
+
+  it("requires the task start and hook within the 1MiB window", async () => {
+    const padding = { type: "event_msg", payload: { type: "token_count", padding: "x".repeat(550 * 1024) } };
+    await rejected((await fixture([start, padding, user(), developer(), model])).input, "turn_mismatch");
+  });
+
+  it.each(["project", "agent", "session", "user-id", "body", "offset", "source-header"])("rejects changed independent/canonical binding: %s", async field => {
+    const f = await fixture();
+    if (field === "project") f.input.scope.project = "other-project";
+    if (field === "agent") f.input.scope.agentId = "other-agent";
+    if (field === "session") f.input.scope.sessionId = "other-session";
+    if (field === "user-id") f.input.observation.codexSource!.nativeMessageId = "other-wire-user";
+    if (field === "body") f.input.observation.narrative = "other text";
+    if (field === "offset") f.input.observation.codexSource!.byteOffset++;
+    if (field === "source-header") f.input.scope.sourceIdentityDigest = sha("different source identity");
+    await rejected(f.input, field === "offset" ? "intervening_user" : "canonical_mismatch");
+  });
+
+  it.each(["fork", "continuation"])("holds unsupported logical source layout: %s", async field => {
+    const f = await fixture();
+    Object.assign(f.input.session.codexNativeCapture!.source, field === "fork" ? { fork: { parentSessionId: "parent", endOrdinalExclusive: 1, endByteOffset: 1 } } : { continuation: { endOrdinalExclusive: 1, endByteOffset: 1 } });
+    await rejected(f.input, "unsupported_layout");
+  });
+
+  it("rejects a file replaced before reading even when all bytes are identical", async () => {
+    const f = await fixture(), bytes = await readFile(f.path);
+    await rename(f.path, f.path + ".preserved"); await writeFile(f.path, bytes, { flag: "wx" });
+    await rejected(f.input, "file_changed");
+  });
+
+  it("uses the actual owner's final path identity check before issuing proof", async () => {
+    const f = await fixture(), bytes = await readFile(f.path);
+    effects.afterRead = async () => { await rename(f.path, f.path + ".preserved"); await writeFile(f.path, bytes, { flag: "wx" }); };
+    await rejected(f.input, "source_boundary");
+  });
+
+  it("rejects mutation during the bounded read", async () => {
+    const f = await fixture();
+    effects.beforeFinalStat = async () => { await writeFile(f.path, "\n", { flag: "a" }); };
+    await rejected(f.input, "file_changed");
+  });
+
+  it("rejects traversal even when caller edits the locator in canonical input", async () => {
+    const f = await fixture(); f.input.relativePath = "sessions/../outside/rollout-synthetic.jsonl";
+    f.input.session.codexNativeCapture!.source.relativePath = f.input.relativePath;
+    await rejected(f.input, "source_boundary");
+  });
+
+  it("rejects a linked configured root through the real source boundary", async () => {
+    const f = await fixture(), linked = f.root + ".linked";
+    await symlink(f.root, linked, "junction"); f.input.sourceRoot = linked;
+    await rejected(f.input, "source_boundary");
+  });
+
+  it("checks the actual file header rather than only its supplied canonical identity", async () => {
+    const f = await fixture(), bytes = await readFile(f.path, "utf8");
+    await writeFile(f.path, bytes.replace('"id":"synthetic-session"', '"id":"synthetic-foreign"'));
+    await rejected(f.input, "source_boundary");
+  });
+
+  it("consumes a canonical wire ID distinct from an app UI item ID", async () => {
+    const f = await fixture();
+    expect(f.input.observation.codexSource!.nativeMessageId).not.toBe("app-ui-item-id");
+    expect((await readNativeRecallProof(f.input)).userMessageIdSha256).toBe(sha(nativeMessageId));
+    f.input.observation.codexSource!.nativeMessageId = "app-ui-item-id";
+    await rejected(f.input, "canonical_mismatch");
+  });
+
+  it("fails without exposing malicious parser/path values", async () => {
+    const f = await fixture([start, user(), developer(marker({ project: "SENSITIVE_SYNTHETIC_FOREIGN" })), model]);
+    let failure: unknown; try { await readNativeRecallProof(f.input); } catch (error) { failure = error; }
+    expect(String(failure)).toBe("NativeRecallProofError: Native recall proof unavailable: hook_mismatch");
+    expect(JSON.stringify(failure)).not.toContain("SENSITIVE_SYNTHETIC");
+    expect(JSON.stringify(failure)).not.toContain(f.root);
+  });
+});

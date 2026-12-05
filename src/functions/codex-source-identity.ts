@@ -175,7 +175,7 @@ export async function withReadOnlyCodexSource<T>(
 
 export async function withReadOnlyCodexPhysicalSource<T>(
   sourceRoot: string, relativePath: string, sessionId: string,
-  read: (source: CodexSourceIdentity, file: CodexSourceFile, headerBytes: number) => Promise<T>,
+  read: (source: CodexSourceIdentity, file: CodexSourceFile, headerBytes: number, physicalIdentity: { dev: string; ino: string }) => Promise<T>,
   budget = new CodexReadBudget(),
 ): Promise<T> {
   budget.check();
@@ -213,7 +213,7 @@ export async function withReadOnlyCodexPhysicalSource<T>(
   }
   const { path, compressed, file } = prepared;
   try {
-    const identity = await file.stat();
+    const identity = await file.stat({ bigint: true });
     if (!identity.isFile()) throw new Error("Codex source is not a regular file");
     const inspect = async (logical: CodexSourceFile) => {
       const originalSize = (await logical.stat()).size;
@@ -232,15 +232,15 @@ export async function withReadOnlyCodexPhysicalSource<T>(
       const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, end)).replace(/^\uFEFF/, ""));
       const source = parseCodexSourceIdentity(parsed, sessionId, segments.join("/"));
       if (source.fork && parsed.payload.thread_source === "user") logical.desktopUserForkParentId = source.fork.parentSessionId;
-      return read(source, logical, end + 1);
+      return read(source, logical, end + 1, { dev: identity.dev.toString(), ino: identity.ino.toString() });
     };
     const physical = budget.physical(file);
     const result = compressed ? await withCodexCompressedFile(physical, path, inspect, budget) : await inspect(physical);
     await rejectLinkedComponents(path);
     if (canonicalCodexCwd(await realpath(path)) !== canonicalCodexCwd(path)) throw new Error("Codex source path identity changed");
-    const current = await lstat(path);
+    const current = await lstat(path, { bigint: true });
     if (current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino ||
-        compressed && (current.size !== identity.size || current.mtimeMs !== identity.mtimeMs)) {
+        compressed && (current.size !== identity.size || current.mtimeNs !== identity.mtimeNs)) {
       throw new Error("Codex source file changed while reading identity");
     }
     budget.check();
