@@ -57,7 +57,7 @@ async function fixture(rows: unknown[] = [start, user(), developer(), model], op
   const input: NativeRecallProofInput = {
     sourceRoot: root, relativePath,
     scope: { sessionId, project, agentId, cwd, sourceIdentityDigest: codexSourceIdentityDigest(source) },
-    userPin: { turnId, uiItemId: "app-user-id", observationId: "obs_codex_" + key, bodyDigest: sha(text), promptDigest: sha(text.trim()) },
+    userPin: { turnId, uiItemId: nativeMessageId, observationId: "obs_codex_" + key, bodyDigest: sha(text), promptDigest: sha(text.trim()) },
     filePin: { dev: file.dev.toString(), ino: file.ino.toString() },
     session: { id: sessionId, project, agentId, cwd, startedAt: timestamp, status: "active", observationCount: 1,
       codexNativeCapture: { version: 2, source, status: "caught_up", initializedAt: timestamp } },
@@ -92,6 +92,7 @@ describe("bounded actual-source recall proof", () => {
       { type: "event_msg", payload: { type: "thread_goal_updated" } }, user(), mirror,
       ...(variant === "duplicate mirror" ? [mirror] : []), developer(), model];
     const f = await fixture(rows);
+    f.input.userPin.uiItemId = "app-user-id";
     if (variant === "valid") expect(isNativeRecallProof(await readNativeRecallProof(f.input))).toBe(true);
     else await rejected(f.input, ["invalid world", "other context"].includes(variant) ? "invalid_record" : "intervening_user");
   });
@@ -268,12 +269,12 @@ describe("bounded actual-source recall proof", () => {
     await rejected(f.input, "source_boundary");
   });
 
-  it("consumes a canonical wire ID distinct from an app UI item ID", async () => {
-    const f = await fixture();
-    expect(f.input.observation.codexSource!.nativeMessageId).not.toBe("app-ui-item-id");
-    expect((await readNativeRecallProof(f.input)).userMessageIdSha256).toBe(sha(nativeMessageId));
-    f.input.observation.codexSource!.nativeMessageId = "app-ui-item-id";
-    await rejected(f.input, "canonical_mismatch");
+  it.each(["absent", "after model"])("requires a pre-model app item when its ID differs from the rollout ID (%s)", async variant => {
+    const mirror = { type: "event_msg", payload: { type: "item_completed", turn_id: turnId,
+      item: { type: "UserMessage", id: "app-user-id", content: [{ type: "text", text: prompt }] } } };
+    const f = await fixture([start, user(), developer(), model, ...(variant === "after model" ? [mirror] : [])]);
+    f.input.userPin.uiItemId = "app-user-id";
+    await rejected(f.input, "user_mismatch");
   });
 
   it("fails without exposing malicious parser/path values", async () => {

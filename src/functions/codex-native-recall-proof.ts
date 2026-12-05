@@ -223,6 +223,7 @@ export async function readNativeRecallProof(input: NativeRecallProofInput, signa
         fail("invalid_record");
       }
       check(userSeen && hookSeen && boundarySeen, "incomplete_window");
+      check(pin.uiItemId === wireId || uiMirrorSeen, "user_mismatch");
       check(sameFile(await file.stat(), before), "file_changed");
       return { querySha256, hookRecordSha256, userOrdinalVerified: start === headerBytes,
         sourceSnapshotSha256: hash(JSON.stringify([physicalIdentity.dev, physicalIdentity.ino, before.size, before.mtimeMs])) };
