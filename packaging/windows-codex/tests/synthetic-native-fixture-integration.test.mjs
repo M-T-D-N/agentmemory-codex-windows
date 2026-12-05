@@ -114,10 +114,14 @@ function scenario(options = {}) {
 const captureCalls = s => s.calls.sdk.filter(c => c.id === "mem::codex-source-capture");
 
 test("scoped operating entry checks the natural original and the matching local Qwen event", async t => {
-  for (const fault of [null, "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "graph pending", "missing analyzer", "partial coverage", "wrong provider", "array model", "wrong fingerprint", "different observation"]) {
+  for (const fault of [null, "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "graph pending", "missing analyzer", "partial coverage", "last excerpt", "wrong provider", "array model", "wrong fingerprint", "different observation", "late audit", "different extraction", "changed worker", "replaced extraction"]) {
     await t.test(fault ?? "matching event", async () => {
+      const firstRun = "00000000-0000-4000-8000-000000000011", otherRun = "00000000-0000-4000-8000-000000000012";
+      let dispatched = false, statusCalls = 0;
       const s = scenario({ ambient: true, resultRow(result) {
+        result.extractionRunId = fault === "replaced extraction" && dispatched ? otherRun : firstRun;
         if (fault === "partial coverage") result.coverage.nextOffset--;
+        else if (fault !== "last excerpt") delete result.coverage;
         if (fault === "missing analyzer") delete result.analyzer;
         return result;
       } });
@@ -144,15 +148,20 @@ test("scoped operating entry checks the natural original and the matching local 
       const fetchFixture = s.dependencies.fetch, registerFixture = s.dependencies.registerWorker;
       s.dependencies.fetch = async (url, init) => {
         const path = new URL(url).pathname;
+        if (path.endsWith("/status") && ++statusCalls === 1 && fault === "changed worker") {
+          return Response.json({ nativeCapture: { batch: { workerStartedAt: "2025-12-31T23:59:59Z" } } });
+        }
         if (path.endsWith("/sessions")) return Response.json({ total: 1, sessions: [{ id: config.sessionId, project: config.project, agentId }] });
         if (path.endsWith("/observations")) return Response.json({ observations: [fresh] });
         if (path.endsWith("/search") && JSON.parse(init.body).format === "compact") {
           return Response.json({ format: "compact", truncated: false, results: [{ obsId: fresh.id, sessionId: config.sessionId, project: config.project, sourceKind: "assistant" }] });
         }
-        if (path.endsWith("/audit")) return Response.json({ entries: [{ functionId: "mem::graph-extract",
+        if (path.endsWith("/audit") && fault === "late audit" && !dispatched) return Response.json({ entries: [] });
+        if (path.endsWith("/audit")) return Response.json({ entries: [{ id: "audit_synthetic", functionId: "mem::graph-extract",
           targetIds: [fault === "different observation" ? "other-id" : fresh.id],
           timestamp: "2026-02-01T00:00:01Z", details: { sessionId: config.sessionId, project: config.project, semanticCompleted: true,
-            processingCompleted: true, providerRuntime: { provider: fault === "wrong provider" ? "other" : "local-qwen",
+            processingCompleted: true, extractionRunId: fault === "different extraction" ? otherRun : firstRun,
+            providerRuntime: { provider: fault === "wrong provider" ? "other" : "local-qwen",
               model: fault === "array model" ? ["synthetic-qwen"] : "synthetic-qwen", fingerprint: fault === "wrong fingerprint" ? "different" : "synthetic-local-provider" } } }] });
         return fetchFixture(String(url), init);
       };
@@ -160,6 +169,7 @@ test("scoped operating entry checks the natural original and the matching local 
         const sdk = await registerFixture(...args);
         return { ...sdk, async trigger(call, opts) {
           if (call.function_id === "mem::codex-source-capture") {
+            dispatched = true;
             s.calls.sdk.push({ id: call.function_id });
             return { sessionId: config.sessionId, status: "caught_up", bytesReadThrough: 10, snapshotBytes: 10, issue: null,
               sourceHoldCount: 0, unresolvedCaptureCount: 0, indexPending: false, inserted: 0, captured: 0 };
@@ -178,20 +188,26 @@ test("scoped operating entry checks the natural original and the matching local 
         await assert.rejects(result, /exact loopback endpoints/);
         assert.equal(s.calls.connects, 0);
         assert.equal(s.calls.secrets, 0);
-      } else if (fault === "graph pending" || fault === "partial coverage" || fault === "missing analyzer") {
-        await assert.rejects(result, /Ordinary (local extraction|extraction has not covered)/);
+      } else if (fault === "graph pending" || fault === "partial coverage" || fault === "last excerpt" || fault === "missing analyzer") {
+        await assert.rejects(result, /Ordinary local extraction|single full-input extraction/);
         assert(!s.calls.sdk.some(call => call.id.startsWith("mem::codex-source-")));
-      } else if (fault) {
+      } else if (fault === "replaced extraction" || fault === "changed worker") {
         await assert.rejects(result, error => {
-          assert.match(error.message, /No matching post-extraction local Qwen audit/);
+          assert.match(error.message, /extraction changed|Worker restarted/i);
+          assert(error.result);
           assert(!JSON.stringify(error.result).includes(config.query));
           return true;
         });
+        assert.equal(dispatched, fault === "replaced extraction");
+      } else if (fault) {
+        await assert.rejects(result, /No matching post-extraction local Qwen audit/);
+        assert.equal(dispatched, false);
       } else {
         const record = await result;
         assert.equal(record.full_native_e2e, "not_qualified");
         assert.deepEqual(record.stages.qualification.result.natural.automatic_collection.triggered_capture, false);
         assert.equal(record.stages.qualification.result.localQwen.observationId, fresh.id);
+        assert.equal(record.stages.qualification.result.localQwen.extractionRunId, firstRun);
       }
       for (const record of s.calls.saved) {
         assert.equal(record.target.queryDigest, hash(config.query));

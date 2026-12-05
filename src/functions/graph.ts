@@ -3660,6 +3660,7 @@ export function registerGraphFunction(
             })
           : Promise.resolve({ newNodeCount: 0, newEdgeCount: 0 });
         let persisted: { newNodeCount: number; newEdgeCount: number };
+        const extractionRunId = completion && (semanticCompleted || semanticChunkCompleted) ? crypto.randomUUID() : undefined;
         if (completion) {
           const current = await kv.get<Session>(KV.sessions, sessionId);
           if (!current || current.project !== project || current.semanticGraphCompletionVersion !== 1) throw Error("Graph completion session changed");
@@ -3680,7 +3681,7 @@ export function registerGraphFunction(
               const sourceKeyDigest = graphSourceKeyDigest(observation);
               const row: GraphObservationResult = { version: 1, id: observation.id, sessionId, project,
                 inputDigest: graphObservationDigest(observation), ...(sourceKeyDigest ? { sourceKeyDigest } : {}),
-                graphEpoch: epoch, completedAt, analyzer,
+                graphEpoch: epoch, completedAt, analyzer, extractionRunId,
                 outcome: excludedObservationIds.includes(observation.id) ? "excluded" : "extracted",
                 ...(bounded.coverage && !excludedObservationIds.includes(observation.id) ? { coverage: bounded.coverage } : {}) };
               await store.set(KV.graphObservationResults(sessionId), observation.id, row);
@@ -3788,6 +3789,7 @@ export function registerGraphFunction(
           nodesExtracted: nodes.length,
           edgesExtracted: edges.length,
           processingCompleted,
+          ...(extractionRunId ? { extractionRunId } : {}),
           ...(excludedObservationIds.length ? { excludedObservationIds, exclusionReason } : {}),
           semanticCompleted,
           ...(semanticPolicy ? { semanticStatus } : {}),

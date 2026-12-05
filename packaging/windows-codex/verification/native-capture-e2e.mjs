@@ -3,7 +3,7 @@ import { randomUUID, createHash } from "node:crypto";
 
 const integer = value => Number.isSafeInteger(value) && value >= 0;
 export const TARGET_WITH_PRETRANSITION_HOLDS = "native-target-with-pretransition-holds-v1";
-export async function runNativeCaptureE2e({ target, identity, trigger, request, save, verifyAdditional, profile, deadlineMs = 120000, executionId = randomUUID() }) {
+export async function runNativeCaptureE2e({ target, identity, trigger, request, save, verifyAdditional, profile, expectedWorkerStartedAt, deadlineMs = 120000, executionId = randomUUID() }) {
   const scoped = profile === TARGET_WITH_PRETRANSITION_HOLDS;
   assert(profile === undefined || profile === "full" || scoped, "Unsupported native verification profile");
   assert(target.project && target.sessionId && target.observationId && target.sourceKey && target.narrativeDigest);
@@ -40,6 +40,7 @@ export async function runNativeCaptureE2e({ target, identity, trigger, request, 
     assert.equal(response.status, 200);
     const worker = response.body?.nativeCapture?.batch?.workerStartedAt;
     assert(typeof worker === "string" && Number.isFinite(Date.parse(worker)), "Missing or invalid worker identity");
+    if (expectedWorkerStartedAt !== undefined) assert.equal(worker, expectedWorkerStartedAt, "Worker restarted since the native preflight");
     if (workerIdentity === undefined) { workerIdentity = worker; record.workerIdentity = worker; }
     else assert.equal(worker, workerIdentity, "Worker restarted during this execution");
     record.workerChecks ??= []; record.workerChecks.push({ at: new Date().toISOString(), worker });
@@ -156,9 +157,7 @@ export async function runNativeCaptureE2e({ target, identity, trigger, request, 
           extraction.sourceKeyDigest === createHash("sha256").update(target.sourceKey).digest("hex") &&
           typeof extraction.inputDigest === "string" && /^[a-f0-9]{64}$/.test(extraction.inputDigest) && typeof extraction.analyzer === "string" && extraction.analyzer.length > 0 &&
           Date.parse(extraction.completedAt) >= Date.parse(identity.activationAt), "Scoped target fresh extraction identity is unverified");
-        if (extraction.coverage !== undefined) assert(extraction.coverage?.version === 1 && integer(extraction.coverage.totalLength) &&
-          extraction.coverage.totalLength > 0 && extraction.coverage.nextOffset === extraction.coverage.totalLength,
-          "Scoped target extraction input coverage is incomplete");
+        assert(extraction.coverage === undefined, "Scoped Qwen proof requires a single full-input extraction");
       }
       await observeWorker(); return result;
     });

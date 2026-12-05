@@ -38,6 +38,8 @@ export interface GraphWritePlanPages {
 }
 
 export interface GraphObservationResult {
+  /** Matches the audit for the extraction that wrote this row. Older rows have no run ID. */
+  extractionRunId?: string;
   coverage?: { version: 1; nextOffset: number; totalLength: number };
   version: 1;
   id: string;

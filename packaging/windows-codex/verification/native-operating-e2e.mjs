@@ -193,12 +193,16 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
       assert.equal(identity.releaseManifestHash, fixturePlan.budget.fixture.releaseManifestHash);
     }
     const request = budget?.request ?? rawRequest;
-    let observations, row, natural, naturalExtraction;
+    let observations, row, natural, naturalExtraction, localQwen, expectedWorkerStartedAt;
     if (scoped) {
       const pin = config.nativeEventPin;
       assert.equal(pin.activated_at, identity.activationAt, "Native original belongs to a different activation");
       const { native, query } = await readPinnedNativeEventInput(nativeInput, pin);
       assert.equal(query, config.query, "Native verification query differs");
+      const statusBefore = await request("status?nativeLimit=100");
+      expectedWorkerStartedAt = statusBefore.body?.nativeCapture?.batch?.workerStartedAt;
+      assert(statusBefore.status === 200 && typeof expectedWorkerStartedAt === "string" && Number.isFinite(Date.parse(expectedWorkerStartedAt)),
+        "Operating worker identity unavailable before native preflight");
       const canonicalGet = (scope, key) => sdk.trigger({ function_id: "state::get", payload: { scope, key } }, { signal: AbortSignal.timeout(20000) });
       natural = await readNativeEvent({ native, query, project: config.project, sessionId: config.sessionId,
         agentId: pin.agent_id, activatedAt: identity.activationAt }, { canonicalGet, request: async ({ method, path, body }) => {
@@ -223,10 +227,23 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
         typeof naturalExtraction.analyzer === "string" && naturalExtraction.analyzer.length > 0 &&
         Date.parse(naturalExtraction.completedAt) >= Date.parse(row.timestamp) &&
         Date.parse(naturalExtraction.completedAt) <= Date.now(), "Ordinary local extraction of the exact source has not been observed");
-      if (naturalExtraction.coverage !== undefined) {
-        assert(naturalExtraction.coverage?.version === 1 && naturalExtraction.coverage.totalLength === expected.totalLength &&
-          naturalExtraction.coverage.nextOffset === expected.totalLength, "Ordinary extraction has not covered the full input");
-      }
+      assert(naturalExtraction.coverage === undefined, "Scoped Qwen proof requires a single full-input extraction");
+      const runId = naturalExtraction.extractionRunId;
+      assert(typeof runId === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(runId),
+        "Native extraction has no run identity");
+      const params = new URLSearchParams({ operation: "observe", q: id, dateFrom: identity.activationAt, limit: "100" });
+      const auditPage = await request("audit?" + params);
+      assert.equal(auditPage.status, 200, "Qwen audit query failed");
+      const audit = auditPage.body.entries?.find(entry => entry.functionId === "mem::graph-extract" && Array.isArray(entry.targetIds) &&
+        entry.targetIds.includes(id) && entry.details?.sessionId === config.sessionId && entry.details.project === config.project &&
+        entry.details.extractionRunId === runId && entry.details.semanticCompleted === true && entry.details.processingCompleted === true &&
+        !entry.details.semanticError && entry.details.providerRuntime?.provider === "local-qwen" &&
+        entry.details.providerRuntime.fingerprint === naturalExtraction.analyzer && typeof entry.details.providerRuntime.model === "string" &&
+        /qwen/i.test(entry.details.providerRuntime.model) && Date.parse(entry.timestamp) >= Date.parse(naturalExtraction.completedAt) &&
+        Date.parse(entry.timestamp) <= Date.now());
+      assert(audit, "No matching post-extraction local Qwen audit for the native observation");
+      localQwen = { provider: "local-qwen", analyzer: naturalExtraction.analyzer, model: audit.details.providerRuntime.model,
+        auditedAt: audit.timestamp, completedAt: naturalExtraction.completedAt, observationId: id, extractionRunId: runId };
       observations = [row, await canonicalGet("mem:obs:" + config.sessionId, config.existingGraphObservationId)];
       assert(observations[1], "Preserved graph observation missing");
     } else {
@@ -297,6 +314,7 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
         if (status === "verified-extraction") {
           evidence.extraction = { version: 1, id: sourceId, sessionId: config.sessionId, project: config.project,
             outcome: "extracted", completedAt: result.completedAt, analyzer: result.analyzer, graphEpoch,
+            ...(scoped && fresh ? { extractionRunId: result.extractionRunId } : {}),
             inputDigest: expected.inputDigest, sourceKeyDigest: expected.sourceKeyDigest,
             ...(result.importedGraphVerified === true ? { importedGraphVerified: true } : {}),
             ...(result.coverage ? { coverage: { version: 1, nextOffset: expected.totalLength, totalLength: expected.totalLength } } : {}) };
@@ -308,31 +326,16 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
       for (const evidence of [preservedGraph, freshGraph].filter(Boolean)) {
         Object.assign(evidence, await active.confirm(evidence.sourceId, selected.get(evidence.sourceId)));
       }
-      let localQwen;
       if (scoped) {
-        const params = new URLSearchParams({ operation: "observe", q: row.id, dateFrom: identity.activationAt, limit: "100" });
-        const { status, body } = await request("audit?" + params, undefined, { signal });
-        assert.equal(status, 200, "Qwen audit query failed");
         const extraction = freshGraph.extraction;
-        for (const key of ["completedAt", "analyzer", "inputDigest", "sourceKeyDigest", "graphEpoch"]) {
+        for (const key of ["extractionRunId", "completedAt", "analyzer", "inputDigest", "sourceKeyDigest", "graphEpoch"]) {
           assert.equal(extraction[key], naturalExtraction[key], "Observed extraction changed during qualification");
         }
-        const completedAt = Date.parse(extraction.completedAt);
-        assert(completedAt >= Date.parse(natural.observation.timestamp), "Graph extraction predates its original");
-        const audit = body.entries?.find(entry => entry.functionId === "mem::graph-extract" && Array.isArray(entry.targetIds) &&
-          entry.targetIds.includes(row.id) && entry.details?.sessionId === config.sessionId && entry.details.project === config.project &&
-          entry.details.semanticCompleted === true && entry.details.processingCompleted === true && !entry.details.semanticError &&
-          entry.details.providerRuntime?.provider === "local-qwen" && entry.details.providerRuntime.fingerprint === extraction.analyzer &&
-          typeof entry.details.providerRuntime.model === "string" && /qwen/i.test(entry.details.providerRuntime.model) &&
-          Date.parse(entry.timestamp) >= completedAt && Date.parse(entry.timestamp) <= Date.now());
-        assert(audit, "No matching post-extraction local Qwen audit for the native observation");
-        localQwen = { provider: "local-qwen", analyzer: extraction.analyzer, model: audit.details.providerRuntime.model,
-          auditedAt: audit.timestamp, completedAt: extraction.completedAt, observationId: row.id };
       }
       return { preserved, authenticationPreserved: true, existingGraph: preservedGraph, freshGraph: freshGraph ?? { status: "not-executed", reason: "Qwen startup not authorized" },
         ...(scoped ? { natural, localQwen } : {}) };
     };
-    const result = await runNativeCaptureE2e({ executionId, profile: config.profile, deadlineMs: config.deadlineMs ?? 300000, identity,
+    const result = await runNativeCaptureE2e({ executionId, profile: config.profile, expectedWorkerStartedAt, deadlineMs: config.deadlineMs ?? 300000, identity,
       target: { project: config.project, sessionId: config.sessionId, observationId: row.id, sourceKey: row.codexSource.key, query: config.query, narrativeDigest: hash(JSON.stringify(row.narrative)) }, trigger, request, verifyAdditional,
       save: (record, context) => save(config.evidenceRoot, record, context) });
     return fixturePlan ? { result, budget: budget.snapshot(), stateReads: stateReader.snapshot(), actualFixtureExecutionAllowed: false, physicalOwnershipProven: false, durableOnceOnlyProven: false, workerSchedulerModelRequestsBounded: false } : result;

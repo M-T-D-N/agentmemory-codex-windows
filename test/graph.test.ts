@@ -997,6 +997,11 @@ describe("Graph Functions", () => {
       }
       const audit = (await localKv.list<{ functionId: string; details: Record<string, unknown> }>(`mem:audit:${new Date().toISOString().slice(0, 7)}`))
         .find(row => row.functionId === "mem::graph-extract" && typeof row.details.semanticRepairAttempted === "boolean")!;
+      if (kind === "valid") {
+        expect(audit.details.extractionRunId).toEqual(expect.stringMatching(/^[a-f0-9-]{36}$/));
+        const stored = await localKv.list<{ extractionRunId: string }>("mem:graph:results:ses_1");
+        expect(stored.map(row => row.extractionRunId)).toEqual([audit.details.extractionRunId, audit.details.extractionRunId]);
+      }
       const parserReason = ({ "missing roots": "missing_roots", "invalid batch before transport error": "missing_roots",
         "invalid batch before valid response": "missing_roots", "foreign citation": "foreign_citation",
         "duplicate attributes": "duplicate_attribute", "entity limit": "entity_limit" } as Record<string, string>)[kind];

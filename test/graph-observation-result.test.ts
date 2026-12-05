@@ -287,6 +287,10 @@ it("binds fresh completions to the official UTF-8 Codex key after the provider r
   expect(graphObservationComplete(session, official, { ...context, results: new Map([[legacy.id, legacy]]) })).toBe(true);
   expect(legacy).not.toHaveProperty("sourceKeyDigest");
   expect(() => validateGraphObservationResult({ ...row, sourceKeyDigest: "not a digest" }, session)).toThrow();
+  expect(() => validateGraphObservationResult({ ...row, extractionRunId: "not a run" }, session)).toThrow();
+  const earlier = { ...row };
+  delete earlier.extractionRunId;
+  expect(validateGraphObservationResult(earlier, session)).toEqual(earlier);
   await f.kv.set(KV.observations("s"), f.row.id, changed);
   f.provider.compress.mockImplementationOnce(async () => {
     await f.kv.set(KV.observations("s"), f.row.id, { ...changed, codexSource: source("same text but replaced while running") });

@@ -32,6 +32,8 @@ export function validateGraphObservationResult(row: GraphObservationResult, sess
   if (!row || row.version !== 1 || row.sessionId !== session.id || row.project !== session.project ||
       typeof row.id !== "string" || !row.id || row.id === "*" || row.id.includes("\0") || row.id.trim() !== row.id || row.id.length > 512 ||
       typeof row.inputDigest !== "string" || !/^[a-f0-9]{64}$/.test(row.inputDigest) ||
+      (row.extractionRunId !== undefined && (typeof row.extractionRunId !== "string" ||
+        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.extractionRunId))) ||
       (row.sourceKeyDigest !== undefined && (typeof row.sourceKeyDigest !== "string" || !/^[a-f0-9]{64}$/.test(row.sourceKeyDigest))) ||
       !validGraphEpoch(row.graphEpoch) ||
       typeof row.completedAt !== "string" || !Number.isFinite(Date.parse(row.completedAt)) ||

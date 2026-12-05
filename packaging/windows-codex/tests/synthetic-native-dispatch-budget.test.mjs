@@ -225,7 +225,7 @@ const scopedGraph = target => ({ freshGraph: { status: "verified-extraction", so
   sourceKey: target.sourceKey, nodes: ["node_synthetic"], graphEpoch: "generation:synthetic", graphRevision: "b".repeat(64),
   extraction: { version: 1, id: target.observationId, project: target.project, sessionId: target.sessionId, outcome: "extracted",
     completedAt: "2026-01-02T00:00:00Z", analyzer: "synthetic-only", graphEpoch: "generation:synthetic", inputDigest: "c".repeat(64),
-    sourceKeyDigest: createHash("sha256").update(target.sourceKey).digest("hex"), coverage: { version: 1, nextOffset: 10, totalLength: 10 } } } });
+    sourceKeyDigest: createHash("sha256").update(target.sourceKey).digest("hex") } } });
 const scopedScenario = options => nativeScenario({ profile: scopedProfile, identity: { activationAt: "2026-01-01T00:00:00Z" },
   qualificationResult: scopedGraph, ...options });
 
@@ -278,7 +278,9 @@ for (const edit of [
   q => { q.freshGraph.sourceKey = "other"; }, q => { q.freshGraph.nodes = []; },
   q => { q.freshGraph.extraction.sessionId = "other"; }, q => { q.freshGraph.extraction.inputDigest = ["c".repeat(64)]; },
   q => { q.freshGraph.extraction.completedAt = "2025-01-01T00:00:00Z"; }, q => { q.freshGraph.extraction.importedGraphVerified = true; },
-  q => { q.freshGraph.extraction.coverage.nextOffset = 9; }, q => { q.freshGraph.extraction.graphEpoch = "other"; },
+  q => { q.freshGraph.extraction.coverage = { version: 1, nextOffset: 9, totalLength: 10 }; },
+  q => { q.freshGraph.extraction.coverage = { version: 1, nextOffset: 10, totalLength: 10 }; },
+  q => { q.freshGraph.extraction.graphEpoch = "other"; },
 ]) test("scoped execution rejects incomplete or mismatched fresh graph proof " + edit.toString(), async () => {
   const s = scopedScenario({ qualificationResult(target) { const q = scopedGraph(target); edit(q); return q; } });
   await assert.rejects(s.run(), error => error.result.failedStage === "qualification" && error.result.success === false);
