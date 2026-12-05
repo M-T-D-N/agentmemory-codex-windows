@@ -6,6 +6,25 @@ import { readArchiveVisibility } from "./archive.js";
 import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
 import { validateCodexSourceHolds } from "../replay/codex-source-hold.js";
 import { unresolvedCodexCapture } from "../replay/codex-unresolved-capture.js";
+import { localQwenBackgroundDeferral } from "../providers/local-qwen-lifecycle.js";
+
+export const sourceUnavailable = (session: Session) => session.codexNativeCapture?.status === "unknown" &&
+  session.codexNativeCapture.issue === "native_source_missing";
+
+export const archivedUnavailableCodexSource = (session: Session, archived: (target: { kind: "session"; id: string }) => boolean) =>
+  session.codexNativeCapture?.metadataIntent === undefined && sourceUnavailable(session) && archived({ kind: "session", id: session.id });
+
+export function codexGraphCounts(sessions: Session[], backgroundHeld: boolean) {
+  let failureSessions = 0, heldTransportHistorySessions = 0, deferredSessions = 0;
+  for (const session of sessions) {
+    if (session.semanticGraphStatus !== "deferred") continue;
+    const error = session.semanticGraphLastError;
+    if (backgroundHeld && /^local_qwen_transport_failed:ECONNREFUSED(?::|$)/.test(error ?? "")) heldTransportHistorySessions++;
+    else if (error && !error.startsWith("local_qwen_deferred:")) failureSessions++;
+    else deferredSessions++;
+  }
+  return { failureSessions, heldTransportHistorySessions, deferredSessions };
+}
 
 export const codexDiscoveryCursorReasons = Object.freeze({
   version: "native_source_cursor_invalid_version",
@@ -46,6 +65,9 @@ export interface NativeCaptureReport {
   uniqueSessionCount: number | null; uniqueEventCount: number | null; issueCount: number | null;
   issues: NativeCaptureIssue[]; limit: number; offset: number; nextOffset: number | null;
   verificationFailure?: string;
+  currentGraph?: { scope: "current_canonical_managed_sessions"; project: string | null; complete: boolean;
+    sessionCount: number | null;
+    failureSessions: number | null; heldTransportHistorySessions: number | null; deferredSessions: number | null };
   pipeline?: { scope: "server_discovery_and_graph"; discoveryIssues: number; schedulerFailures: number; graphFailures: number;
     observedAt: string | null; discoveryCycleCompletedAt: string | null; discoveryIssueCount: number; discoveryTargetCount: number;
     discoveryDetailsComplete: boolean; discoveryRecords: Array<{ sessionId: string | null; category: string; reason: string; observedAt: string }>;
@@ -68,7 +90,9 @@ export async function readCodexSourceStatus(kv: StateKV, owner: string, options:
       options.project !== undefined && !exact(options.project) ||
       options.includeHistory !== undefined && typeof options.includeHistory !== "boolean") throw Error("Invalid capture status selection");
   const base = { readOnly: true as const, readAt: new Date().toISOString(), limit, offset, nextOffset: null,
-    components: null, uniqueSessionCount: null, uniqueEventCount: null, issueCount: null, issues: [] };
+    components: null, uniqueSessionCount: null, uniqueEventCount: null, issueCount: null, issues: [],
+    currentGraph: { scope: "current_canonical_managed_sessions" as const, project: options.project ?? null, complete: false,
+      sessionCount: null, failureSessions: null, heldTransportHistorySessions: null, deferredSessions: null } };
   if (!owner) return { ...base, status: "disabled", complete: true };
   try {
     const archiveRows = await kv.list<ArchiveState>(KV.archiveStates);
@@ -77,6 +101,9 @@ export async function readCodexSourceStatus(kv: StateKV, owner: string, options:
       row.codexNativeCapture && !isExcludedCodexAmbientSession(row) && (!options.project || row.project === options.project));
     const projects = new Set(sessions.map(row => row.project));
     if (archiveRows.some(row => projects.has(row.project) && row.importPendingDigest)) throw Error("archive_verification_pending");
+    const graphSessions = sessions.filter(row => !archivedUnavailableCodexSource(row, archived));
+    const currentGraph = { ...base.currentGraph, complete: true, sessionCount: graphSessions.length,
+      ...codexGraphCounts(graphSessions, localQwenBackgroundDeferral() === "background_held") };
     const issues: NativeCaptureIssue[] = [];
     const affected = new Set<string>();
     const components = { unknownSessions: 0, reconciliationSessions: 0, failureSessions: 0 };
@@ -176,7 +203,7 @@ export async function readCodexSourceStatus(kv: StateKV, owner: string, options:
     ]))).size;
     const page = issues.slice(offset, offset + limit);
     return { ...base, status: issues.length ? "attention" : "checking", complete: true,
-      components, uniqueSessionCount: affected.size, uniqueEventCount, issueCount: issues.length, issues: page,
+      components, currentGraph, uniqueSessionCount: affected.size, uniqueEventCount, issueCount: issues.length, issues: page,
       nextOffset: offset + page.length < issues.length ? offset + page.length : null,
       ...(options.includeHistory ? { history: { ...history, reviewedLegacyTotal: history.reviewedLegacy.length,
         reviewedLegacy: history.reviewedLegacy.slice(offset, offset + limit),

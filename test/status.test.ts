@@ -51,6 +51,31 @@ function codes(report: ReturnType<typeof evaluateStatus>): string[] {
 }
 
 describe("evaluateStatus", () => {
+  it.each(["disabled", "unavailable"] as const)("distinguishes %s graph measurement from an unconfigured owner", status => {
+    const native = { readOnly: true as const, readAt: "2026-09-24T12:00:00Z", status,
+      complete: status === "disabled", components: null, uniqueSessionCount: null, uniqueEventCount: null,
+      issueCount: null, limit: 10, offset: 0, nextOffset: null, issues: [],
+      currentGraph: { scope: "current_canonical_managed_sessions" as const, project: null, complete: false,
+        sessionCount: null, failureSessions: null, heldTransportHistorySessions: null, deferredSessions: null } };
+    const report = evaluateStatus(inputs({ nativeCapture: native }));
+    expect(codes(report)).toEqual(status === "disabled" ? [] : ["native-capture-unverified", "native-current-graph-unverified"]);
+  });
+
+  it.each([
+    [true, 0, 0, undefined], [true, 0, 1, undefined],
+    [true, 1, 0, "native-current-graph-extraction-failed"], [false, null, null, "native-current-graph-unverified"],
+  ])("distinguishes current complete=%s failures=%s held=%s from the historical pipeline", (complete, failureSessions, heldTransportHistorySessions, code) => {
+    const native = { readOnly: true as const, readAt: "2026-09-24T12:00:00Z", status: "checking" as const,
+      complete: true, components: { unknownSessions: 0, reconciliationSessions: 0, failureSessions: 0 },
+      uniqueSessionCount: 0, uniqueEventCount: 0, issueCount: 0, limit: 10, offset: 0, nextOffset: null, issues: [],
+      currentGraph: { scope: "current_canonical_managed_sessions" as const, project: null, complete,
+        sessionCount: complete ? 1 : null,
+        failureSessions, heldTransportHistorySessions, deferredSessions: complete ? 0 : null } };
+    const report = evaluateStatus(inputs({ nativeCapture: native }));
+    expect(codes(report).filter(value => value.startsWith("native-current-graph"))).toEqual(code ? [code] : []);
+    expect(report.nativeCapture?.currentGraph).toEqual(native.currentGraph);
+  });
+
   it("does not hide discovery, scheduler or graph pipeline failures behind a clean capture inventory", () => {
     const native = { readOnly: true as const, readAt: "2026-09-24T12:00:00Z", status: "checking" as const,
       complete: true, components: { unknownSessions: 0, reconciliationSessions: 0, failureSessions: 0 },

@@ -1,10 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mockKV } from "./helpers/mocks.js";
 import { KV } from "../src/state/schema.js";
 import type { CompressedObservation, Session } from "../src/types.js";
 import { changeArchiveState } from "../src/functions/archive.js";
 import { unresolvedCodexCapture } from "../src/replay/codex-unresolved-capture.js";
 import { attachCodexCaptureBatch, readCodexSourceStatus } from "../src/functions/codex-source-status.js";
+import * as qwenLifecycle from "../src/providers/local-qwen-lifecycle.js";
 
 const session = (id: string, extra = {}): Session => ({ id, project: "p", agentId: "mine", cwd: "C:/source",
   startedAt: "2026-01-01T00:00:00Z", observationCount: 1, status: "active", codexNativeCapture: {
@@ -12,6 +13,88 @@ const session = (id: string, extra = {}): Session => ({ id, project: "p", agentI
     source: { sessionId: id, cwd: "C:/source", source: "cli", createdAt: "2026-01-01T00:00:00Z", relativePath: "private/path" },
     status: "caught_up", cursor: { byteOffset: 0 } as never,
   }, ...extra });
+
+describe("current canonical native graph reporting", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("preserves disabled status without reading canonical state when no owner is configured", async () => {
+    const kv = mockKV(), list = vi.spyOn(kv, "list");
+    expect(await readCodexSourceStatus(kv as never, "")).toMatchObject({ status: "disabled", complete: true,
+      currentGraph: { complete: false, failureSessions: null } });
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it("measures current zero from the same canonical reads and excludes foreign, ambient and non-native sessions", async () => {
+    const kv = mockKV();
+    for (const [id, extra] of [
+      ["done", { semanticGraphStatus: "complete", semanticGraphLastError: "old private failure" }],
+      ["waiting", { semanticGraphStatus: "deferred", semanticGraphLastError: "local_qwen_deferred:slot_busy" }],
+      ["waiting-empty", { semanticGraphStatus: "deferred" }],
+      ["foreign", { agentId: "foreign", semanticGraphStatus: "deferred", semanticGraphLastError: "private error" }],
+      ["ambient", { captureExcluded: true, captureExclusionReason: "codex_internal_prompt", semanticGraphStatus: "deferred", semanticGraphLastError: "private error" }],
+      ["non-native", { codexNativeCapture: undefined, semanticGraphStatus: "deferred", semanticGraphLastError: "private error" }],
+    ] as const) await kv.set(KV.sessions, id, session(id, extra));
+    const before = structuredClone(kv.store), list = vi.spyOn(kv, "list"), get = vi.spyOn(kv, "get");
+    const report = await readCodexSourceStatus(kv as never, "mine", { project: "p", limit: 1, offset: 500 });
+    expect(report.currentGraph).toEqual({ scope: "current_canonical_managed_sessions", project: "p", complete: true,
+      sessionCount: 3, failureSessions: 0, heldTransportHistorySessions: 0, deferredSessions: 2 });
+    expect(list.mock.calls.map(call => call[0])).toEqual([KV.archiveStates, KV.sessions]);
+    expect(get).not.toHaveBeenCalled(); expect(kv.store).toEqual(before);
+    expect(JSON.stringify(report.currentGraph)).not.toContain("private");
+  });
+
+  it("does not hide a current failure behind a zero last-drain snapshot or pagination", async () => {
+    const kv = mockKV();
+    await kv.set(KV.sessions, "failed", session("failed", { semanticGraphStatus: "deferred", semanticGraphLastError: "private graph failure" }));
+    await kv.set(KV.sessions, "other-project", session("other-project", { project: "q", semanticGraphStatus: "deferred", semanticGraphLastError: "private graph failure" }));
+    const report = attachCodexCaptureBatch(await readCodexSourceStatus(kv as never, "mine", { project: "p", offset: 100 }), {
+      pipeline: { discoveryIssues: 0, schedulerFailures: 0, graphFailures: 0, observedAt: null,
+        discoveryCycleCompletedAt: null, discoveryIssueCount: 0, discoveryTargetCount: 0,
+        discoveryDetailsComplete: true, discoveryRecords: [], nextOffset: null },
+    });
+    expect(report.pipeline?.graphFailures).toBe(0);
+    expect(report.currentGraph).toMatchObject({ project: "p", complete: true, sessionCount: 1, failureSessions: 1 });
+    expect((await readCodexSourceStatus(kv as never, "mine")).currentGraph).toMatchObject({ project: null, failureSessions: 2 });
+    expect(JSON.stringify(report)).not.toContain("private");
+  });
+
+  it("separates held ECONNREFUSED only while the existing background policy is held", async () => {
+    const kv = mockKV(), policy = vi.spyOn(qwenLifecycle, "localQwenBackgroundDeferral").mockReturnValue("background_held");
+    for (const [id, error] of [["held", "local_qwen_transport_failed:ECONNREFUSED:127.0.0.1:8000"],
+      ["reset", "local_qwen_transport_failed:ECONNRESET"], ["xml", "local_qwen_graph_xml_invalid"],
+      ["yield", "local_qwen_deferred:foreground_requested"]]) {
+      await kv.set(KV.sessions, id!, session(id!, { semanticGraphStatus: "deferred", semanticGraphLastError: error }));
+    }
+    const before = structuredClone(kv.store);
+    expect((await readCodexSourceStatus(kv as never, "mine")).currentGraph).toMatchObject({
+      failureSessions: 2, heldTransportHistorySessions: 1, deferredSessions: 1 });
+    policy.mockReturnValue(undefined);
+    expect((await readCodexSourceStatus(kv as never, "mine")).currentGraph).toMatchObject({
+      failureSessions: 3, heldTransportHistorySessions: 0, deferredSessions: 1 });
+    expect(kv.store).toEqual(before);
+  });
+
+  it("retires only archived unavailable sources while keeping available and pending-metadata archives visible", async () => {
+    const kv = mockKV();
+    for (const id of ["missing", "available", "pending-metadata"]) {
+      const row = session(id, { semanticGraphStatus: "deferred", semanticGraphLastError: "private graph failure" });
+      if (id !== "available") Object.assign(row.codexNativeCapture!, { status: "unknown", issue: "native_source_missing" });
+      if (id === "pending-metadata") row.codexNativeCapture!.metadataIntent = { version: 99 } as never;
+      await kv.set(KV.sessions, id, row); await archive(kv, { kind: "session", id });
+    }
+    expect((await readCodexSourceStatus(kv as never, "mine")).currentGraph).toMatchObject({
+      complete: true, sessionCount: 2, failureSessions: 2 });
+  });
+
+  it.each([KV.archiveStates, KV.sessions])("reports unknown, never zero, when canonical %s reading fails", async scope => {
+    const kv = mockKV(), list = kv.list;
+    vi.spyOn(kv, "list").mockImplementation(async (...args) => { if (args[0] === scope) throw Error("private read failure"); return list(...args); });
+    const report = await readCodexSourceStatus(kv as never, "mine");
+    expect(report.currentGraph).toEqual({ scope: "current_canonical_managed_sessions", project: null, complete: false,
+      sessionCount: null, failureSessions: null, heldTransportHistorySessions: null, deferredSessions: null });
+    expect(JSON.stringify(report)).not.toContain("private");
+  });
+});
 const archive = async (kv: ReturnType<typeof mockKV>, target: { kind: "session" | "observation"; id: string; sessionId?: string }) => {
   const request = { project: "p", target, action: "archive" as const };
   const preview = await changeArchiveState(kv as never, request);

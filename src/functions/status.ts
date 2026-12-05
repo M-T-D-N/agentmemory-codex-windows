@@ -297,7 +297,11 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
     if (native?.pipeline?.schedulerFailures) problems.push({ level: "warn", code: "native-scheduler-failed",
       message: `The native collector failed ${native.pipeline.schedulerFailures} consecutive refresh attempts; current source metadata does not prove collector progress.` });
     if (native?.pipeline?.graphFailures) problems.push({ level: "warn", code: "native-graph-extraction-failed",
-      message: `Native graph extraction has ${native.pipeline.graphFailures} unresolved failures. Graph inventory checks do not establish extraction completion.` });
+      message: `The latest native drain reported ${native.pipeline.graphFailures} graph failures. This historical snapshot does not establish current extraction health.` });
+    if (native?.status !== "disabled" && native?.currentGraph && !native.currentGraph.complete) problems.push({ level: "warn", code: "native-current-graph-unverified",
+      message: "Current canonical native graph failure counts could not be verified." });
+    if (native?.currentGraph?.failureSessions) problems.push({ level: "warn", code: "native-current-graph-extraction-failed",
+      message: `Current canonical native graph state has ${native.currentGraph.failureSessions} failed sessions in the selected managed-session scope.` });
     if (native?.complete && native.status === "attention") problems.push({ level: "warn", code: "native-capture-attention",
       message: `Codex source collection needs attention in ${native.uniqueSessionCount} unique sessions (${native.issueCount} issue categories). ` +
         `Unknown: ${native.components?.unknownSessions ?? 0}; reconciliation: ${native.components?.reconciliationSessions ?? 0}; retained failed captures: ${native.components?.failureSessions ?? 0}. ` +

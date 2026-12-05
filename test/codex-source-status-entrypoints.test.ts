@@ -22,13 +22,27 @@ beforeEach(() => {
   vi.spyOn(config, "getAgentId").mockReturnValue("mine");
   kv = mockKV(); sdk = mockSdk({ looseTrigger: true });
   registerApiTriggers(sdk as never, kv as never, (() => ({})) as never, "test-secret", undefined, undefined, undefined,
-    () => ({ captureSnapshot: { observedAt: new Date().toISOString(), cycleComplete: true, freshness: "current",
+    () => ({ pipeline: { scope: "server_discovery_and_graph", discoveryIssues: 0, schedulerFailures: 0, graphFailures: 0,
+      observedAt: null, discoveryCycleCompletedAt: null, discoveryIssueCount: 0, discoveryTargetCount: 0,
+      discoveryDetailsComplete: true, discoveryRecords: [], nextOffset: null },
+      captureSnapshot: { observedAt: new Date().toISOString(), cycleComplete: true, freshness: "current",
       components: { unknownSessions: 0, reconciliationSessions: 0, batchFailureEvents: 0 } } }));
   registerMcpEndpoints(sdk as never, kv as never, "test-secret", () => ({ captureSnapshot: {
     observedAt: new Date().toISOString(), cycleComplete: true, freshness: "current",
     components: { unknownSessions: 0, reconciliationSessions: 0, batchFailureEvents: 0 } } }));
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+
+it("exposes current canonical failures through authenticated status despite a zero scheduler snapshot", async () => {
+  await kv.set(KV.sessions, "failed", { ...row("failed"), semanticGraphStatus: "deferred", semanticGraphLastError: "private current graph failure" });
+  const before = structuredClone(kv.store);
+  const result = await sdk.trigger("api::status", request({ format: "json" })) as { body: Record<string, any> };
+  expect(result.body.nativeCapture.pipeline.graphFailures).toBe(0);
+  expect(result.body.nativeCapture.currentGraph).toMatchObject({ complete: true, failureSessions: 1 });
+  expect(result.body.problems).toContainEqual(expect.objectContaining({ code: "native-current-graph-extraction-failed" }));
+  expect(JSON.stringify(result)).not.toContain("private current graph failure");
+  expect(kv.store).toEqual(before);
+});
 async function seedClosed() {
   const session = row("closed");
   const original = { id: "legacy", sessionId: session.id, agentId: "mine", type: "conversation", title: "prompt_submit",

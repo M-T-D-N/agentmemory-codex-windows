@@ -13,7 +13,7 @@ import { iterateCodexThreadIndex, lookupCodexSourceIndex, readCodexThreadIndex }
 import { discoverCodexSession, existingCodexDiscoveryStatus } from "./codex-source-discovery.js";
 import { projectFor, readProjectRegistry } from "../../packaging/windows-codex/hooks/codex-project.mjs";
 import { readArchiveVisibility } from "./archive.js";
-import { codexDiscoveryCursorReasons, isCodexDiscoveryReason, readCodexSourceStatus } from "./codex-source-status.js";
+import { archivedUnavailableCodexSource, codexDiscoveryCursorReasons, codexGraphCounts, isCodexDiscoveryReason, readCodexSourceStatus, sourceUnavailable } from "./codex-source-status.js";
 import { CodexCursorValidationError } from "../replay/codex-window.js";
 import { CodexReadBudgetError } from "../replay/codex-read-budget.js";
 import { CodexMetadataOnlyError } from "./codex-source-metadata.js";
@@ -37,9 +37,6 @@ export function codexDiscoveryFailureReason(error: unknown): string {
   if (["Source cwd reconciliation requires the same source identity and complete matching current cwd", "Native capture cwd does not match the canonical session"].includes(message)) return "native_source_scope_mismatch";
   return "native_source_discovery_failed";
 }
-
-const sourceUnavailable = (session: Session) => session.codexNativeCapture?.status === "unknown" &&
-  session.codexNativeCapture.issue === "native_source_missing";
 
 export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId: () => string, lifecycle = new NativeSourceLifecycle()) {
   const checkStopping = () => throwIfNativeSourceStopping(lifecycle.signal);
@@ -148,8 +145,7 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     const archived = await readArchiveVisibility(kv);
     const ownedSessions = (await kv.list<Session>(KV.sessions)).filter(session => session.agentId === owner &&
       session.codexNativeCapture !== undefined && !isExcludedCodexAmbientSession(session));
-    const archivedUnavailable = ownedSessions.filter(session => session.codexNativeCapture?.metadataIntent === undefined &&
-      sourceUnavailable(session) && archived({ kind: "session", id: session.id }));
+    const archivedUnavailable = ownedSessions.filter(session => archivedUnavailableCodexSource(session, archived));
     const retiredIds = new Set(archivedUnavailable.map(session => session.id));
     const sessions = ownedSessions.filter(session => !retiredIds.has(session.id));
     const captureSessions = sessions.filter(session => session.codexNativeCapture?.metadataIntent === undefined);
@@ -166,16 +162,14 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
       settledCaptures.get(session.id) !== captureSignature(session, session.codexNativeCapture?.status,
         session.codexNativeCapture?.cursor?.byteOffset, session.codexNativeCapture?.issue)) &&
       (captureAfterId === undefined || session.id.localeCompare(captureAfterId) > 0));
-    const backgroundHeld = localQwenBackgroundDeferral() === "background_held";
-    const heldTransport = (session: Session) => backgroundHeld && /^local_qwen_transport_failed:ECONNREFUSED(?::|$)/.test(session.semanticGraphLastError ?? "");
+    const graph = codexGraphCounts(sessions, localQwenBackgroundDeferral() === "background_held");
     const result = { sourceHolds: sessions.reduce((sum, row) => sum + (row.codexNativeCapture?.sourceHolds?.length ?? 0), 0), unresolvedCaptures: sessions.reduce((sum, row) => sum + (row.codexNativeCapture?.unresolvedCaptures?.length ?? 0), 0), initializedSessions: sessions.length, requiresReconciliation: sessions.length - eligible.length,
       scannedSessions: 0, windows: 0, inserted: 0, unknown: discovery.unknown ?? 0, discovery, captureCycleComplete: false, moreCaptureWork: false,
       captureUnknown: captureSessions.filter(session => session.codexNativeCapture?.status === "unknown").length,
       sourceUnavailable: captureSessions.filter(sourceUnavailable).length,
       archivedSourceUnavailable: archivedUnavailable.length,
-      graphFailures: sessions.filter(session => session.semanticGraphStatus === "deferred" && session.semanticGraphLastError &&
-        !session.semanticGraphLastError.startsWith("local_qwen_deferred:") && !heldTransport(session)).length,
-      graphHeldTransportHistory: sessions.filter(session => session.semanticGraphStatus === "deferred" && heldTransport(session)).length,
+      graphFailures: graph.failureSessions,
+      graphHeldTransportHistory: graph.heldTransportHistorySessions,
       failures: [] as Array<{ sessionId: string; error: string; reason?: string }> };
     const ready = eligible.filter(session => readyIds.has(session.id));
     const ordinary = remaining.filter(session => !readyIds.has(session.id)).slice(0, 8 - ready.length);
