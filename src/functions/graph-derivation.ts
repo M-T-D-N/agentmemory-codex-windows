@@ -9,6 +9,23 @@ import { generateId } from "../state/schema.js";
 const MAX_PROVIDER_GRAPH_ENTITIES = 24;
 const MAX_PROVIDER_GRAPH_RELATIONSHIPS = 32;
 
+export type GraphXmlFailureReason =
+  | "malformed_xml" | "malformed_attributes" | "unsupported_attribute" | "duplicate_attribute"
+  | "missing_roots" | "invalid_citation_alias" | "missing_citation" | "foreign_citation"
+  | "invalid_entity" | "entity_value_too_long" | "duplicate_entity_key" | "entity_limit"
+  | "malformed_property_content" | "property_limit" | "invalid_property" | "duplicate_property"
+  | "malformed_relationship" | "relationship_limit" | "invalid_relationship" | "unknown_entity_key";
+
+const xmlFailures = new WeakMap<object, GraphXmlFailureReason>();
+function graphXmlError(reason: GraphXmlFailureReason, message: string): Error {
+  const error = new Error(message);
+  xmlFailures.set(error, reason);
+  return error;
+}
+export function graphXmlFailureReason(error: unknown): GraphXmlFailureReason | undefined {
+  return error !== null && typeof error === "object" ? xmlFailures.get(error) : undefined;
+}
+
 export const GRAPH_NODE_TYPES = new Set<GraphNodeType>([
   "file", "function", "concept", "error", "decision", "pattern", "library",
   "person", "project", "preference", "location", "organization", "event",
@@ -22,7 +39,7 @@ export const GRAPH_EDGE_TYPES = new Set<GraphEdgeType>([
 
 function decodeXmlText(value: string, label: string): string {
   if (/[<>]/.test(value) || /&(?!(?:amp|lt|gt|quot|apos);)/.test(value)) {
-    throw new Error(`${label} contains malformed XML`);
+    throw graphXmlError("malformed_xml", `${label} contains malformed XML`);
   }
   return value.replace(
     /&(amp|lt|gt|quot|apos);/g,
@@ -48,13 +65,13 @@ function parseAttrs(
     if (/^\s*$/.test(raw.slice(offset))) break;
     attrRegex.lastIndex = offset;
     const match = attrRegex.exec(raw);
-    if (!match) throw new Error(`${label} contains malformed XML attributes`);
+    if (!match) throw graphXmlError("malformed_attributes", `${label} contains malformed XML attributes`);
     const name = match[1];
     if (!allowedNames.has(name)) {
-      throw new Error(`${label} contains an unsupported attribute: ${name}`);
+      throw graphXmlError("unsupported_attribute", `${label} contains an unsupported attribute: ${name}`);
     }
     if (Object.hasOwn(attrs, name)) {
-      throw new Error(`${label} contains a duplicate attribute: ${name}`);
+      throw graphXmlError("duplicate_attribute", `${label} contains a duplicate attribute: ${name}`);
     }
     attrs[name] = decodeXmlText(match[2], `${label} attribute ${name}`);
     offset = attrRegex.lastIndex;
@@ -81,13 +98,13 @@ export function parseGraphXml(
   const now = new Date().toISOString();
   const envelope = /^\s*<entities>([\s\S]*?)<\/entities>\s*<relationships>([\s\S]*?)<\/relationships>\s*$/.exec(xml);
   if (!envelope) {
-    throw new Error("graph response is missing the required XML roots");
+    throw graphXmlError("missing_roots", "graph response is missing the required XML roots");
   }
   const entitySection = envelope[1];
   const relationshipSection = envelope[2];
   const allowedObservationIds = new Set(observationIds);
   if (singleSourceCitationAlias !== undefined && allowedObservationIds.size !== 1) {
-    throw new Error("A temporary source citation requires exactly one original observation");
+    throw graphXmlError("invalid_citation_alias", "A temporary source citation requires exactly one original observation");
   }
   const nodeByReference = new Map<string, GraphNode>();
 
@@ -103,11 +120,11 @@ export function parseGraphXml(
       singleSourceCitationAlias !== undefined && value === singleSourceCitationAlias ? observationIds[0]! : value))];
     if (unique.length === 0) {
       if (allowedObservationIds.size === 1) return [...allowedObservationIds];
-      throw new Error(`${label} is missing source_observation_ids`);
+      throw graphXmlError("missing_citation", `${label} is missing source_observation_ids`);
     }
     const invalid = unique.find((id) => !allowedObservationIds.has(id));
     if (invalid) {
-      throw new Error(`${label} cites an observation outside the input batch: ${invalid}`);
+      throw graphXmlError("foreign_citation", `${label} cites an observation outside the input batch: ${invalid}`);
     }
     return unique;
   };
@@ -118,16 +135,16 @@ export function parseGraphXml(
     const name = attrs["name"]?.trim();
     const reference = attrs["key"]?.trim() || name;
     if (!type || !GRAPH_NODE_TYPES.has(type) || !name || !reference) {
-      throw new Error("entity contains an invalid key, type, or name");
+      throw graphXmlError("invalid_entity", "entity contains an invalid key, type, or name");
     }
     if (name.length > 1000 || reference.length > 256) {
-      throw new Error("entity key or name is too long");
+      throw graphXmlError("entity_value_too_long", "entity key or name is too long");
     }
     if (nodeByReference.has(reference)) {
-      throw new Error(`duplicate entity key: ${reference}`);
+      throw graphXmlError("duplicate_entity_key", `duplicate entity key: ${reference}`);
     }
     if (nodes.length >= MAX_PROVIDER_GRAPH_ENTITIES) {
-      throw new Error("graph response exceeds the bounded entity limit");
+      throw graphXmlError("entity_limit", "graph response exceeds the bounded entity limit");
     }
     const properties: Record<string, string> = {};
     const propRegex = /<property\b([^>]*)>([\s\S]*?)<\/property>/y;
@@ -140,17 +157,17 @@ export function parseGraphXml(
       if (propOffset === propsBlock.length) break;
       propRegex.lastIndex = propOffset;
       const propMatch = propRegex.exec(propsBlock);
-      if (!propMatch) throw new Error("entity contains malformed XML property content");
+      if (!propMatch) throw graphXmlError("malformed_property_content", "entity contains malformed XML property content");
       if (Object.keys(properties).length >= 32) {
-        throw new Error("entity contains too many properties");
+        throw graphXmlError("property_limit", "entity contains too many properties");
       }
       const propAttrs = parseAttrs(propMatch[1], "property", PROPERTY_ATTRIBUTE_NAMES);
       const propertyKey = propAttrs["key"]?.trim();
       if (!propertyKey || propertyKey.length > 80 || propMatch[2].length > 2000) {
-        throw new Error("entity contains an invalid property");
+        throw graphXmlError("invalid_property", "entity contains an invalid property");
       }
       if (Object.hasOwn(properties, propertyKey)) {
-        throw new Error(`entity contains a duplicate property: ${propertyKey}`);
+        throw graphXmlError("duplicate_property", `entity contains a duplicate property: ${propertyKey}`);
       }
       properties[propertyKey] = decodeXmlText(propMatch[2], `property ${propertyKey}`);
       propOffset = propRegex.lastIndex;
@@ -178,7 +195,7 @@ export function parseGraphXml(
     if (entityOffset === entitySection.length) break;
     entityRegex.lastIndex = entityOffset;
     const match = entityRegex.exec(entitySection);
-    if (!match) throw new Error("entity contains malformed XML");
+    if (!match) throw graphXmlError("malformed_xml", "entity contains malformed XML");
     addEntity(match[1], match[2] ?? "");
     entityOffset = entityRegex.lastIndex;
   }
@@ -194,17 +211,17 @@ export function parseGraphXml(
     if (relationshipOffset === relationshipSection.length) break;
     relRegex.lastIndex = relationshipOffset;
     const match = relRegex.exec(relationshipSection);
-    if (!match) throw new Error("relationship contains malformed XML");
+    if (!match) throw graphXmlError("malformed_relationship", "relationship contains malformed XML");
     relationshipOffset = relRegex.lastIndex;
     if (edges.length + omittedUnknownRelationships >= MAX_PROVIDER_GRAPH_RELATIONSHIPS) {
-      throw new Error("graph response exceeds the bounded relationship limit");
+      throw graphXmlError("relationship_limit", "graph response exceeds the bounded relationship limit");
     }
     const attrs = parseAttrs(match[1], "relationship", RELATIONSHIP_ATTRIBUTE_NAMES);
     const type = attrs["type"] as GraphEdge["type"] | undefined;
     const sourceReference = attrs["source"];
     const targetReference = attrs["target"];
     if (!type || !GRAPH_EDGE_TYPES.has(type) || !sourceReference || !targetReference) {
-      throw new Error("relationship contains an invalid type, source, or target");
+      throw graphXmlError("invalid_relationship", "relationship contains an invalid type, source, or target");
     }
     const parsedWeight = parseFloat(attrs["weight"] ?? "");
     const weight = Number.isFinite(parsedWeight) ? parsedWeight : 0.5;
@@ -215,7 +232,7 @@ export function parseGraphXml(
         omittedUnknownRelationships += 1;
         continue;
       }
-      throw new Error("relationship references an unknown entity key");
+      throw graphXmlError("unknown_entity_key", "relationship references an unknown entity key");
     }
     edges.push({
       id: generateId("ge"),

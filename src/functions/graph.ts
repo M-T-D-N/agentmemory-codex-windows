@@ -43,6 +43,8 @@ import {
   GRAPH_EDGE_TYPES,
   GRAPH_NODE_TYPES,
   graphXmlRepairPrompt,
+  graphXmlFailureReason,
+  type GraphXmlFailureReason,
   parseGraphXml,
   repairableGraphXmlError,
 } from "./graph-derivation.js";
@@ -3561,6 +3563,14 @@ export function registerGraphFunction(
       let semanticCompleted = false;
       let semanticChunkCompleted = false;
       let semanticRepairAttempted = false;
+      let semanticParserDiagnostic: {
+        parserReason: GraphXmlFailureReason;
+        repairDisposition: "not_supported" | "input_budget_exceeded" | "repair_completed" | "repair_rejected" | "repair_failed_non_parser";
+        repairParserReason?: GraphXmlFailureReason;
+        sourceObservationCount: number;
+        inputTokenBudget?: number;
+        repairInputTokens?: number;
+      } | undefined;
       let graphParseError: unknown;
       const parseResponse: typeof parseGraphXml = (...args) => {
         try { return parseGraphXml(...args); }
@@ -3574,6 +3584,11 @@ export function registerGraphFunction(
           try {
             parsed = parseResponse(response, obsIds);
           } catch (parseError) {
+            const parserReason = graphXmlFailureReason(parseError);
+            if (parserReason) semanticParserDiagnostic = {
+              parserReason, repairDisposition: "not_supported", sourceObservationCount: obsIds.length,
+              ...(inputBudget ? { inputTokenBudget: inputBudget } : {}),
+            };
             const regenerateFromSource = singleSourceCitationRegeneration(parseError, obsIds);
             if ((!graphRoute && provider.name !== "local-qwen") || (!regenerateFromSource && !repairableGraphXmlError(parseError))) {
               throw parseError;
@@ -3581,11 +3596,29 @@ export function registerGraphFunction(
             const repairPrompt = regenerateFromSource
               ? graphSourceRegenerationPrompt(prompt, obsIds[0]!)
               : graphXmlRepairPrompt(response, parseError, obsIds);
-            if (inputBudget && graphPromptInputTokens(repairPrompt) > inputBudget) throw parseError;
+            if (inputBudget) {
+              const repairInputTokens = graphPromptInputTokens(repairPrompt);
+              if (semanticParserDiagnostic) semanticParserDiagnostic.repairInputTokens = repairInputTokens;
+              if (repairInputTokens > inputBudget) {
+                if (semanticParserDiagnostic) semanticParserDiagnostic.repairDisposition = "input_budget_exceeded";
+                throw parseError;
+              }
+            }
             semanticRepairAttempted = true;
-            const repaired = await runModel(repairPrompt);
-            parsed = parseResponse(repaired, obsIds, true,
-              regenerateFromSource ? SINGLE_SOURCE_CITATION_ALIAS : undefined);
+            try {
+              const repaired = await runModel(repairPrompt);
+              parsed = parseResponse(repaired, obsIds, true,
+                regenerateFromSource ? SINGLE_SOURCE_CITATION_ALIAS : undefined);
+              if (semanticParserDiagnostic) semanticParserDiagnostic.repairDisposition = "repair_completed";
+            } catch (repairError) {
+              if (semanticParserDiagnostic) {
+                const repairParserReason = repairError === graphParseError && repairError !== parseError
+                  ? graphXmlFailureReason(repairError) : undefined;
+                semanticParserDiagnostic.repairDisposition = repairParserReason ? "repair_rejected" : "repair_failed_non_parser";
+                if (repairParserReason) semanticParserDiagnostic.repairParserReason = repairParserReason;
+              }
+              throw repairError;
+            }
           }
           nodes = nodes.concat(parsed.nodes.map((node) => ({
             ...node,
@@ -3762,6 +3795,7 @@ export function registerGraphFunction(
           semanticCompleted,
           ...(semanticPolicy ? { semanticStatus } : {}),
           semanticRepairAttempted,
+          ...(semanticParserDiagnostic ? { semanticParserDiagnostic } : {}),
           ...(llmError ? { semanticError: llmError.slice(0, 1000) } : {}),
           ...(provider.getRuntimeInfo?.()
             ? { providerRuntime: provider.getRuntimeInfo?.() }

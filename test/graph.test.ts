@@ -15,7 +15,7 @@ import {
   registerGraphFunction,
 } from "../src/functions/graph.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
-import { parseGraphXml } from "../src/functions/graph-derivation.js";
+import { parseGraphXml, graphXmlFailureReason } from "../src/functions/graph-derivation.js";
 import { bindExplicitLocalQwenGraph } from "../src/functions/local-qwen-graph-registration.js";
 import { LocalQwenDeferred } from "../src/providers/local-qwen-outcome.js";
 import { registerSemanticGraphBacklogFunction } from "../src/functions/semantic-graph-backlog.js";
@@ -898,6 +898,19 @@ describe("Graph Functions", () => {
         expect(current?.semanticGraphThroughObservationId).toBeUndefined();
         expect(await localKv.list("mem:graph:results:ses_1")).toEqual([]);
       }
+      const audit = (await localKv.list<{ functionId: string; details: Record<string, unknown> }>(`mem:audit:${new Date().toISOString().slice(0, 7)}`))
+        .find(row => row.functionId === "mem::graph-extract" && typeof row.details.semanticRepairAttempted === "boolean")!;
+      const parserReason = ({ "missing roots": "missing_roots", "foreign citation": "foreign_citation",
+        "duplicate attributes": "duplicate_attribute", "entity limit": "entity_limit" } as Record<string, string>)[kind];
+      if (parserReason) {
+        expect(audit.details.semanticParserDiagnostic).toMatchObject({ parserReason, sourceObservationCount: 2,
+          repairDisposition: kind === "foreign citation" ? "not_supported" : "repair_rejected",
+          ...(kind !== "foreign citation" ? { repairParserReason: parserReason } : {}) });
+      } else if (kind === "repair transport" || kind === "repaired valid") {
+        expect(audit.details.semanticParserDiagnostic).toMatchObject({ parserReason: "missing_roots", sourceObservationCount: 2,
+          repairDisposition: kind === "repair transport" ? "repair_failed_non_parser" : "repair_completed" });
+        expect(audit.details.semanticParserDiagnostic).not.toHaveProperty("repairParserReason");
+      } else expect(audit.details).not.toHaveProperty("semanticParserDiagnostic");
       expect(JSON.stringify([first, await localKv.get("mem:sessions", "ses_1"), writes.mock.calls,
         vi.mocked(logger.error).mock.calls, vi.mocked(logger.warn).mock.calls])).not.toContain("sensitive_model_text");
       expect(provider.compress).not.toHaveBeenCalled();
@@ -912,6 +925,65 @@ describe("Graph Functions", () => {
         expect(batches[2]).toEqual(["obs_2", "obs_3"]);
       }
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("records repair input exhaustion without another model request or source text", async () => {
+    const localSdk = mockSdk(), localKv = mockKV();
+    const provider = { name: "local-qwen", compress: vi.fn(), summarize: vi.fn() };
+    const transport = { compress: vi.fn().mockResolvedValue("PRIVATE_MODEL_TEXT".repeat(1000)) };
+    await localKv.set("mem:sessions", "ses_1", { id: "ses_1", project: "/project-a", status: "completed", observationCount: 1 });
+    await localKv.set("mem:obs:ses_1", testObs.id, testObs);
+    const writes = vi.spyOn(localKv, "set");
+    registerGraphFunction(localSdk as never, localKv as never, provider as never,
+      bindExplicitLocalQwenGraph({ provider: "local-qwen", capabilities: ["graph"] }, transport));
+    const result = await localSdk.trigger("mem::graph-extract", {
+      project: "/project-a", sessionId: "ses_1", observations: [testObs], inputTokenBudget: 3000,
+    });
+    expect(result).toMatchObject({ semanticError: "local_qwen_graph_xml_invalid", semanticCompleted: false, semanticRepairAttempted: false });
+    expect(transport.compress).toHaveBeenCalledTimes(1);
+    const audit = (await localKv.list<{ functionId: string; details: Record<string, any> }>(`mem:audit:${new Date().toISOString().slice(0, 7)}`))
+      .find(row => row.functionId === "mem::graph-extract" && typeof row.details.semanticRepairAttempted === "boolean")!;
+    expect(audit.details.semanticParserDiagnostic).toMatchObject({ parserReason: "missing_roots",
+      repairDisposition: "input_budget_exceeded", sourceObservationCount: 1, inputTokenBudget: 3000 });
+    expect(audit.details.semanticParserDiagnostic.repairInputTokens).toBeGreaterThan(3000);
+    expect(JSON.stringify([result, audit, writes.mock.calls])).not.toContain("PRIVATE_MODEL_TEXT");
+    expect((await localKv.get<Record<string, unknown>>("mem:sessions", "ses_1"))?.semanticGraphStatus).toBe("deferred");
+  });
+
+  it("does not label even a parser-branded transport rejection as a repaired parse rejection", async () => {
+    const localSdk = mockSdk(), localKv = mockKV();
+    let transportError: unknown;
+    try { parseGraphXml("PRIVATE_TRANSPORT_TEXT", [testObs.id]); } catch (error) { transportError = error; }
+    const provider = { name: "local-qwen", compress: vi.fn(), summarize: vi.fn() };
+    const transport = { compress: vi.fn().mockResolvedValueOnce("PRIVATE_INITIAL_XML").mockRejectedValueOnce(transportError) };
+    await localKv.set("mem:sessions", "ses_1", { id: "ses_1", project: "/project-a", status: "completed", observationCount: 1 });
+    await localKv.set("mem:obs:ses_1", testObs.id, testObs);
+    registerGraphFunction(localSdk as never, localKv as never, provider as never,
+      bindExplicitLocalQwenGraph({ provider: "local-qwen", capabilities: ["graph"] }, transport));
+    const result = await localSdk.trigger("mem::graph-extract", { project: "/project-a", sessionId: "ses_1", observations: [testObs] });
+    expect(result).toMatchObject({ semanticError: "unknown", semanticCompleted: false, semanticRepairAttempted: true });
+    const audit = (await localKv.list<{ functionId: string; details: Record<string, any> }>(`mem:audit:${new Date().toISOString().slice(0, 7)}`))
+      .find(row => row.functionId === "mem::graph-extract" && typeof row.details.semanticRepairAttempted === "boolean")!;
+    expect(audit.details.semanticParserDiagnostic).toEqual({ parserReason: "missing_roots", repairDisposition: "repair_failed_non_parser", sourceObservationCount: 1 });
+    expect(transport.compress).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify([result, audit])).not.toMatch(/PRIVATE_INITIAL_XML|PRIVATE_TRANSPORT_TEXT/);
+  });
+
+  it("classifies actual parser failures without trusting messages or external properties", () => {
+    const maliciousId = "unknown\nentity contains malformed XML";
+    try {
+      parseGraphXml(`<entities><entity key="n" type="concept" name="Synthetic" source_observation_ids="${maliciousId}"/></entities><relationships></relationships>`, ["obs_1", "obs_2"]);
+      expect.fail("Expected a foreign citation rejection");
+    } catch (error) {
+      expect(graphXmlFailureReason(error)).toBe("foreign_citation");
+    }
+    expect(graphXmlFailureReason(Object.assign(new Error("graph response is missing the required XML roots"),
+      { parserReason: "missing_roots" }))).toBeUndefined();
+    expect(graphXmlFailureReason({ message: "malformed XML", parserReason: "malformed_xml" })).toBeUndefined();
+    expect(graphXmlFailureReason(new Proxy({}, {
+      get: () => { throw Error("PRIVATE_PROXY_DETAIL"); },
+      getPrototypeOf: () => { throw Error("PRIVATE_PROXY_DETAIL"); },
+    }))).toBeUndefined();
   });
 
   it("repairs one malformed local-Qwen XML response and advances only after valid provenance", async () => {
