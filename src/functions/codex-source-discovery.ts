@@ -9,14 +9,15 @@ import { KV } from "../state/schema.js";
 import { withObservationWrite } from "../state/observation-write.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { prepareSessionStart, seedSourceSessionActivity, sessionLifecycleLockKey } from "./session-lifecycle.js";
-import { canonicalCodexCwd, readCodexSourceIdentity, validateCodexContinuation } from "./codex-source-identity.js";
+import { canonicalCodexCwd, codexSourceIdentityDigest, readCodexSourceIdentity, validateCodexContinuation, withReadOnlyCodexSource } from "./codex-source-identity.js";
 import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
 import { recordAudit } from "./audit.js";
-import { readCodexWindow } from "../replay/codex-window.js";
+import { readCodexWindow, readCodexWindowFromFile } from "../replay/codex-window.js";
 import { initialCodexParseState } from "../replay/codex-record.js";
+import { CodexReadBudget } from "../replay/codex-read-budget.js";
 import { readCodexThreadIndex, type CodexThreadCandidate } from "./codex-source-index.js";
 import { readArchiveVisibility } from "./archive.js";
-import { initializeCodexSourceCapture } from "./codex-source-capture.js";
+import { initializeCodexSourceCapture, relocateCodexSourceCapture } from "./codex-source-capture.js";
 
 const exact = (value: unknown): value is string => typeof value === "string" && value.length > 0 &&
   value.length <= 512 && value.trim() === value && value !== "*";
@@ -43,6 +44,111 @@ export function existingCodexDiscoveryStatus(session: Session, candidate: CodexT
     ["pending", "caught_up", "caught_up_with_holds", "unknown"].includes(session.codexNativeCapture.status)
     ? session.codexNativeCapture.source.relativePath === candidate.sourcePath ? "managed" as const : "relocate" as const
     : "reconcile_required" as const;
+}
+
+// A continuation's logical identity contains its prior segment's path. Full
+// correspondence alone cannot authorize replacing the original physical cursor.
+async function relocateArchivedContinuation(kv: StateKV, session: Session, candidate: CodexThreadCandidate,
+  managed: Parameters<typeof discoverCodexSession>[2],
+) {
+  const state = session.codexNativeCapture!, previous = state.cursor!;
+  const oldBase = validateCodexContinuation(state.source.continuation).sourcePath;
+  const archivedMove = (before: string, after: string) => before.startsWith("sessions/") &&
+    posix.dirname(after) === "archived_sessions" && posix.basename(before) === posix.basename(after);
+  if (!oldBase || !candidate.archived || !archivedMove(state.source.relativePath, candidate.sourcePath) ||
+      state.version !== 1 || previous.version !== 1 || state.source.fork || state.metadataIntent !== undefined ||
+      state.sourceHolds?.length || state.unresolvedCaptures?.length || state.captureCwd !== undefined ||
+      !matchesCaptureScope(session, candidate) || candidate.cwd !== canonicalCodexCwd(session.cwd!) ||
+      canonicalCodexCwd(state.source.cwd) !== candidate.cwd || session.semanticGraphCompletionVersion !== 1 ||
+      !["pending", "caught_up", "unknown", "reconcile_required"].includes(state.status) ||
+      state.issue !== undefined && !["native_source_missing", "native_source_cursor_invalid"].includes(state.issue) ||
+      state.issue === "native_source_cursor_invalid" && state.cursorDiagnostic?.reason !== "file_identity") {
+    return { status: "reconcile_required" as const, reason: "relocated_source_identity_changed" };
+  }
+  const reject = (): never => { throw Error("Unresolved capture correspondence or legacy forget provenance prevents initialization"); };
+  const absent = async (path: string) => {
+    try { await lstat(join(managed.sourceRoot, path)); reject(); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  };
+  const verifyIndex = async () => {
+    const page = await readCodexThreadIndex(managed.sourceRoot, { sessionId: session.id, limit: 1, metadataOnly: true, signal: managed.signal });
+    const indexed = page.entries[0];
+    const identity = (entry: CodexThreadCandidate) => { const fields = { ...entry }; delete fields.hasConversationEvidence; return fields; };
+    if (page.entries.length !== 1 || page.nextAfterId || indexed?.status !== "candidate" ||
+        !isDeepStrictEqual(identity(indexed), identity(candidate))) reject();
+    if (!isDeepStrictEqual(await kv.get(KV.sessions, session.id), session)) reject();
+  };
+  const scope = { sessionId: session.id, project: session.project, sourcePath: candidate.sourcePath };
+  const budget = new CodexReadBudget({}, managed.signal);
+  const initializeManaged = { ...managed, readBudget: budget };
+  return withReadOnlyCodexSource(managed.sourceRoot, candidate.sourcePath, session.id, async (source, file) => {
+    const newBase = source.continuation && validateCodexContinuation(source.continuation).sourcePath;
+    if (!newBase || !archivedMove(oldBase, newBase) || source.fork || !file.continuationIdentityAt ||
+        !isDeepStrictEqual(source, { ...state.source, relativePath: candidate.sourcePath,
+          continuation: { ...state.source.continuation!, sourcePath: newBase } })) reject();
+    const snapshot = await file.stat();
+    const physicalPaths = await Promise.all([source.relativePath, newBase!].map(async path => ({
+      path, stat: await lstat(join(managed.sourceRoot, path)),
+    })));
+    const verifyWindow = async () => {
+      budget.check();
+      const current = await file.stat();
+      if (!isDeepStrictEqual(current, snapshot)) reject();
+      for (const { path, stat: before } of physicalPaths) {
+        const after = await lstat(join(managed.sourceRoot, path));
+        if (!after.isFile() || after.isSymbolicLink() || after.dev !== before.dev || after.ino !== before.ino ||
+            after.size !== before.size || after.mtimeMs !== before.mtimeMs) reject();
+      }
+    };
+    const verifyOrigin = async (fresh: boolean) => {
+      await verifyIndex();
+      for (const path of [state.source.relativePath, oldBase]) { await absent(path); await absent(path + ".zst"); }
+      for (const path of [source.relativePath, newBase!]) {
+        const stat = await lstat(join(managed.sourceRoot, path));
+        if (!stat.isFile() || stat.isSymbolicLink()) reject();
+        await absent(path + ".zst");
+      }
+      const originIdentity = await file.continuationIdentityAt!(oldBase);
+      if (originIdentity !== previous.fileIdentity || previous.sourceIdentity !== codexSourceIdentityDigest(state.source)) reject();
+      const opened = await file.stat();
+      if (fresh) await withReadOnlyCodexSource(managed.sourceRoot, candidate.sourcePath, session.id, async (currentSource, currentFile) => {
+        const current = await currentFile.stat();
+        if (!isDeepStrictEqual(currentSource, source) || current.identity !== opened.identity ||
+            current.size !== opened.size || current.mtimeMs !== opened.mtimeMs) reject();
+      }, budget);
+      const originFile = { ...file, stat: async () => ({ ...await file.stat(), identity: originIdentity }) };
+      const tail = await readCodexWindowFromFile({ sourceRoot: managed.sourceRoot, sourcePath: candidate.sourcePath,
+        sessionId: session.id, cursor: previous, maxBytes: 16 * 1024 * 1024, maxMessages: 1, includeExcludedMessages: true }, state.source, originFile);
+      const metadata = new Set(["non_conversation_event", "turn_context", "compaction_metadata", "host_world_state", "host_telemetry"]);
+      if (!tail.caughtUp || tail.issue || tail.messages.length || tail.legacyMessages?.length || tail.legacyUserItems?.length ||
+          Object.keys(tail.excluded).some(reason => !metadata.has(reason)) || !isDeepStrictEqual(tail.cursor.parser, previous.parser)) reject();
+      const physical = await file.stat();
+      return { ...tail.cursor, fileIdentity: physical.identity!, sourceIdentity: codexSourceIdentityDigest(source) };
+    };
+    const expectedCursor = await verifyOrigin(false);
+    const readWindow: typeof readCodexWindow = async options => {
+      if (options.sourcePath !== candidate.sourcePath || options.sessionId !== session.id) reject();
+      await verifyWindow();
+      const result = await readCodexWindowFromFile(options, source, file);
+      if (result.caughtUp && !isDeepStrictEqual(result.cursor, expectedCursor)) reject();
+      await verifyWindow();
+      return result;
+    };
+    const preview = await initializeCodexSourceCapture(kv, { ...scope, dryRun: true }, initializeManaged, readWindow);
+    const zeroCounts = ["missing", "adopt", "linkDuplicateCaptures", "sourceHoldCount", "unresolvedCaptureCount", "recoverRaw", "excluded",
+      "restoreTerminalLf", "retainedSourceMessageCount", "adoptRetainedSource", "restoreLegacyPromptWhitespace", "restoreLegacyFinalDisplay",
+      "restoreLegacySynthetic", "adoptExcludedFinal", "restoreLegacyTimestamp", "adoptDelayedFinal", "adoptImportedUserItem",
+      "adoptDelayedHook", "restoreImageReadDiagnostic", "restoreLegacyRecoveryParts", "restoreLegacyImageText"] as const;
+    if (!("expectedVersion" in preview) || !("duplicateCaptures" in preview)) return reject();
+    if (zeroCounts.some(key => preview[key] !== 0) || preview.duplicateCaptures.length ||
+        preview.verifiedCurrentCwd || "restoredFirstPromptSourceKey" in preview) reject();
+    await relocateCodexSourceCapture(kv, { ...scope, expectedVersion: preview.expectedVersion }, initializeManaged, readWindow,
+      { session, cursor: expectedCursor, verify: async final => {
+        if (final) { if (!isDeepStrictEqual(await verifyOrigin(true), expectedCursor)) reject(); }
+        else { await verifyIndex(); await verifyWindow(); }
+      } });
+    return { status: "relocated" as const, project: session.project };
+  }, budget);
 }
 
 async function relocateCodexSource(kv: StateKV, candidate: CodexThreadCandidate,
@@ -173,6 +279,22 @@ export async function discoverCodexSession(kv: StateKV, candidate: CodexThreadCa
           await initializeCodexSourceCapture(kv, { ...scope, dryRun: false, expectedVersion: preview.expectedVersion,
             reason: "Compressed archive transition after complete native correspondence verification" }, managed);
           return { status: "initialized" as const, project: existing.project };
+      }
+    }
+    if (existing.agentId === managed.agentId && exact(existing.project) && typeof existing.cwd === "string" &&
+        existing.codexNativeCapture?.source.continuation && existing.codexNativeCapture.cursor &&
+        existing.codexNativeCapture.source.relativePath !== candidate.sourcePath && candidate.archived && status !== "excluded") {
+      const plain = await lstat(join(managed.sourceRoot, candidate.sourcePath)).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null; throw error;
+      });
+      if (plain?.isFile() && !plain.isSymbolicLink()) {
+        const oldBase = validateCodexContinuation(existing.codexNativeCapture.source.continuation).sourcePath;
+        const exists = async (path: string) => lstat(join(managed.sourceRoot, path)).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return null; throw error;
+        });
+        if (oldBase && !await exists(oldBase) && !await exists(oldBase + ".zst")) {
+          return relocateArchivedContinuation(kv, structuredClone(existing), candidate, managed);
+        }
       }
     }
     if (status === "relocate") return relocateCodexSource(kv, candidate, managed);

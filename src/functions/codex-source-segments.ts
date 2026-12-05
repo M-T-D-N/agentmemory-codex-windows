@@ -7,6 +7,8 @@ import type { CodexReadBudget } from "../replay/codex-read-budget.js";
 
 export interface CodexSourceFile {
   desktopUserForkParentId?: string;
+  /** Recompute the origin using the same open physical files, never a supplied identity. */
+  continuationIdentityAt?: (basePath: string) => Promise<string>;
   read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number; buffer: Buffer }>;
   stat(): Promise<Pick<Stats, "dev" | "ino" | "size" | "mtimeMs"> & { identity?: string }>;
 }
@@ -95,6 +97,14 @@ export async function withCodexSourceSegments<T>(root: string, path: string, ses
       const baseSnapshot = await base.stat();
       const baseKey = [basePath, baseSnapshot.dev, baseSnapshot.ino, baseSnapshot.size, baseSnapshot.mtimeMs];
       const logical: CodexSourceFile = {
+        async continuationIdentityAt(previousBasePath) {
+          const previous = await base.stat(), latest = await current.stat();
+          if (baseSnapshot.identity || latest.identity || previous.size !== baseSnapshot.size || previous.mtimeMs !== baseSnapshot.mtimeMs) {
+            throw Error("Plain continuation origin changed");
+          }
+          return fingerprint([[previousBasePath, previous.dev, previous.ino, previous.size, previous.mtimeMs],
+            latest.dev, latest.ino, headerBytes, source.createdAt, continuation]);
+        },
         async stat() {
           const previous = await base.stat(), latest = await current.stat();
           if (previous.size !== baseSnapshot.size || previous.mtimeMs !== baseSnapshot.mtimeMs || latest.size < headerBytes) {

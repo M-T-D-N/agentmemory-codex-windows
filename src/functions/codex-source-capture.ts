@@ -18,7 +18,7 @@ import { isExcludedCodexAmbientSession, isCodexApprovalReviewText } from "./obse
 import { buildSyntheticCompression } from "./compress-synthetic.js";
 import { recordAudit } from "./audit.js";
 import { codexInventoryWindowBound, readCodexInventory } from "../replay/codex-inventory.js";
-import { CodexCursorValidationError, readCodexWindow, readCodexWindowFromFile, validCodexCursorParser } from "../replay/codex-window.js";
+import { CodexCursorValidationError, readCodexWindow, readCodexWindowFromFile, validCodexCursorParser, type CodexSourceCursor } from "../replay/codex-window.js";
 import { CodexReadBudget, CodexReadBudgetError } from "../replay/codex-read-budget.js";
 import { readCodexRetainedSources } from "./codex-retained-source.js";
 import { initialCodexParseState, type CodexNativeMessage } from "../replay/codex-record.js";
@@ -148,10 +148,22 @@ export async function initializeCodexSourceCapture(kv: StateKV,
       readCodexWindow), budget);
 }
 
+// Internal discovery path: retain the normal full-correspondence decisions and
+// preview binding, but commit only a proven physical relocation in that lock.
+export function relocateCodexSourceCapture(kv: StateKV,
+  input: Scope & { sourcePath: string; expectedVersion: string }, managed: ManagedSource,
+  readWindow: typeof readCodexWindow,
+  relocation: { session: Session; cursor: CodexSourceCursor; verify: (final: boolean) => Promise<void> },
+) {
+  return initializeCodexSourceCaptureWithReader(kv, { ...input, dryRun: false,
+    reason: "Original physical cursor and zero-change archived continuation correspondence" }, managed, readWindow, readWindow, relocation);
+}
+
 async function initializeCodexSourceCaptureWithReader(kv: StateKV,
   input: Scope & { sourcePath: string; dryRun: boolean; expectedVersion?: string; reason?: string; reconcileDuplicates?: boolean; retainUnmatched?: boolean; reviewSourceHolds?: boolean; reconcileSourceCwd?: boolean; readTimeoutMilliseconds?: number },
   managed: ManagedSource, readWindow: typeof readCodexWindow = readCodexWindow,
   retainedReader: typeof readCodexWindow = readWindow,
+  relocation?: { session: Session; cursor: CodexSourceCursor; verify: (final: boolean) => Promise<void> },
 ) {
   return withObservationWrite(() => withKeyedLock(sessionLifecycleLockKey(input.sessionId), async () => {
     throwIfNativeSourceStopping(managed.signal);
@@ -284,6 +296,26 @@ async function initializeCodexSourceCaptureWithReader(kv: StateKV,
     throwIfNativeSourceStopping(managed.signal);
     if (input.dryRun) return { dryRun: true, expectedVersion, sessionId: session.id, ...counts };
     if (input.expectedVersion !== expectedVersion) throw Error("Capture initialization preview is stale; no changes were made");
+    if (relocation) {
+      if (!isDeepStrictEqual(session, relocation.session) || !isDeepStrictEqual(last.cursor, relocation.cursor) ||
+          session.codexNativeCapture?.metadataIntent !== undefined || decisions.some(row => row.action !== "present") ||
+          counts.recoverRaw || counts.duplicateCaptures.length || counts.retainedSourceMessageCount ||
+          sourceHolds.length || unresolvedCaptures.length || captureCwd || reconcileSourceCwd || repairApprovalPreview) {
+        throw Error("Unresolved capture correspondence or legacy forget provenance prevents initialization");
+      }
+      await relocation.verify(false);
+      await recordAudit(kv, "observe", "mem::codex-source-discover", [session.id], {
+        phase: "source-relocation", project: session.project, expectedVersion, ...counts,
+      });
+      await relocation.verify(true);
+      managed.readBudget?.finishReading();
+      await kv.set(KV.sessions, session.id, { ...session, codexNativeCapture: {
+        ...session.codexNativeCapture!, source: last.source, cursor: last.cursor, snapshotBytes: last.snapshotBytes,
+        status: "pending", issue: undefined, recordDiagnostic: undefined, cursorDiagnostic: undefined,
+        readBudget: undefined, readBudgetReason: undefined, lastFailure: undefined,
+      } });
+      return { dryRun: false, initialized: true, sessionId: session.id, ...counts };
+    }
     managed.readBudget?.finishReading();
     await recordAudit(kv, "observe", "mem::codex-source-initialize", [session.id], { phase: "initialize", project: session.project, reason: input.reason,
       ...counts, recoverRawObservationIds: [...normalized.recovered.keys()],
