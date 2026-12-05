@@ -10,6 +10,7 @@ import { saveUnconfirmedEvidence } from "./native-evidence-store.mjs";
 import { stripCodexAmbientUiBlocks } from "../hooks/codex-visibility.mjs";
 import { createNativeDispatchBudget, MAX_NATIVE_GRAPH_REQUESTS, validateNativeFixture } from "./native-dispatch-budget.mjs";
 import { createNativeFixtureStateReader } from "./native-fixture-state.mjs";
+import { captureProtectedPreservation, verifyProtectedPreservation } from "./protected-preservation.mjs";
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const childPath = (root, path) => {
   const target = resolve(root, path); assert(!relative(resolve(root), target).startsWith(".."), "Path outside installation"); return target;
@@ -162,11 +163,45 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
       stateReader = createNativeFixtureStateReader({ scope, plan: fixturePlan.state, deadlineMs: fixturePlan.budget.deadlineMs }, { ...common, read: (scope, options) => sdk.trigger({ function_id: "state::list", payload: { scope } }, options) });
     }
   const installed = await json(join(install, "config/install-manifest.json"));
+  let preservationOptions, before;
+  if (scoped) {
+    assert(installed.installation_status === "activated" && /^[a-f0-9]{64}$/.test(config.preservationPredecessorManifestSha256 ?? ""),
+      "An activated installation and pinned predecessor manifest are required");
+    preservationOptions = { selectionBytes: await readFile(config.selectionPath), expectedSelectionSha256: config.preservationSelectionSha256 };
+    assert(hash(preservationOptions.selectionBytes) === preservationOptions.expectedSelectionSha256, "PRESERVATION_SELECTION_PIN_MISMATCH");
+    const installedManifest = installed.release_manifest_sha256.toLowerCase();
+    if (mode === "baseline") {
+      assert(installedManifest === config.preservationPredecessorManifestSha256, "Preservation baseline requires the expected predecessor");
+    } else {
+      const bytes = await readFile(config.baselinePath);
+      assert(hash(bytes) === config.preservationBaselineSha256, "PRESERVATION_BASELINE_PIN_MISMATCH");
+      before = JSON.parse(bytes);
+      assert(installedManifest !== config.preservationPredecessorManifestSha256 &&
+        before.manifestSha256 === config.preservationPredecessorManifestSha256 && before.release && before.release !== installed.release_revision &&
+        Date.parse(before.at) < Date.parse(installed.verified_at_utc), "Preservation baseline must predate this activation on the pinned predecessor");
+    }
+  }
   const packageRoot = childPath(install, installed.package_relative_path);
   sdk = await registerWorker(packageRoot, config.engineUrl ?? "ws://127.0.0.1:49134");
   const trigger = budget?.trigger ?? ((id, payload) => sdk.trigger({ function_id: id, payload }));
   const rows = stateReader ? (...args) => stateReader.rows(...args) : async scope => (await trigger("state::list", { scope })).map(row => row.value ?? row);
+  const preservationReader = {
+    get: (scope, key, { signal }) => sdk.trigger({ function_id: "state::get", payload: { scope, key } }, { signal }),
+    readAuthCiphertext: ({ signal }) => readFile(join(install, "config/secret.dpapi"), { signal }),
+  };
   if (mode === "baseline") {
+    if (scoped) {
+      const snapshot = await captureProtectedPreservation(preservationOptions, preservationReader, AbortSignal.timeout(config.deadlineMs ?? 300000));
+      const current = await json(join(install, "config/install-manifest.json"));
+      for (const key of ["installation_status", "release_revision", "release_manifest_sha256", "verified_at_utc"]) {
+        assert(current[key] === installed[key], "Predecessor changed during preservation baseline");
+      }
+      const at = new Date().toISOString();
+      assert(Date.parse(installed.verified_at_utc) <= Date.parse(at), "Predecessor activation must precede preservation baseline");
+      const bytes = Buffer.from(JSON.stringify({ at, release: installed.release_revision, manifestSha256: config.preservationPredecessorManifestSha256, protectedPreservation: snapshot }, null, 2));
+      await writeFile(config.baselinePath, bytes, { flag: "wx" });
+      return { baseline: config.baselinePath, baselineSha256: hash(bytes), observations: snapshot.sessions.reduce((n, s) => n + s.observations.length, 0) };
+    }
     const selection = await json(config.selectionPath); const sessions = [];
     for (const selected of selection.rows) {
       const current = await rows("mem:obs:" + selected.id), byId = new Map(current.map(row => [row.id, row]));
@@ -198,7 +233,7 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
       const pin = config.nativeEventPin;
       assert.equal(pin.activated_at, identity.activationAt, "Native original belongs to a different activation");
       const { native, query } = await readPinnedNativeEventInput(nativeInput, pin);
-      assert.equal(query, config.query, "Native verification query differs");
+      assert(query === config.query, "Native verification query differs");
       const statusBefore = await request("status?nativeLimit=100");
       expectedWorkerStartedAt = statusBefore.body?.nativeCapture?.batch?.workerStartedAt;
       assert(statusBefore.status === 200 && typeof expectedWorkerStartedAt === "string" && Number.isFinite(Date.parse(expectedWorkerStartedAt)),
@@ -253,13 +288,19 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
     }
     assert(row, "Actual requested native source has not been collected");
     const verifyAdditional = async ({ signal, observeWorker }) => {
-      const baseline = await json(config.baselinePath); let preserved = 0;
-      for (const session of baseline.sessions) {
-        const byId = new Map((await rows("mem:obs:" + session.id, { signal })).map(row => [row.id, row]));
-        for (const prior of session.identities) { const current = byId.get(prior.id); assert(current); assert.equal(hash(JSON.stringify(current.narrative) ?? "undefined"), prior.narrativeDigest); assert.deepEqual(current.codexSource, prior.source); assert.deepEqual(current.deleted, prior.deleted); preserved++; }
-        signal.throwIfAborted();
+      let preserved = 0, protectedPreservation;
+      if (scoped) {
+        protectedPreservation = await verifyProtectedPreservation({ ...preservationOptions, before: before.protectedPreservation }, preservationReader, signal);
+        preserved = protectedPreservation.observations;
+      } else {
+        const baseline = await json(config.baselinePath);
+        for (const session of baseline.sessions) {
+          const byId = new Map((await rows("mem:obs:" + session.id, { signal })).map(row => [row.id, row]));
+          for (const prior of session.identities) { const current = byId.get(prior.id); assert(current); assert.equal(hash(JSON.stringify(current.narrative) ?? "undefined"), prior.narrativeDigest); assert.deepEqual(current.codexSource, prior.source); assert.deepEqual(current.deleted, prior.deleted); preserved++; }
+          signal.throwIfAborted();
+        }
+        assert(hash(await readFile(join(install, "config/secret.dpapi"))) === baseline.authHash, "Authentication preservation mismatch");
       }
-      assert(hash(await readFile(join(install, "config/secret.dpapi"))) === baseline.authHash, "Authentication preservation mismatch");
       const resultScope = "mem:graph:results:" + config.sessionId;
       const readOne = async (scope, sourceId) => stateReader
         ? (await rows(scope, { signal })).find(item => item.id === sourceId)
@@ -333,7 +374,7 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
         }
       }
       return { preserved, authenticationPreserved: true, existingGraph: preservedGraph, freshGraph: freshGraph ?? { status: "not-executed", reason: "Qwen startup not authorized" },
-        ...(scoped ? { natural, localQwen } : {}) };
+        ...(scoped ? { natural, localQwen, protectedPreservation } : {}) };
     };
     const result = await runNativeCaptureE2e({ executionId, profile: config.profile, expectedWorkerStartedAt, deadlineMs: config.deadlineMs ?? 300000, identity,
       target: { project: config.project, sessionId: config.sessionId, observationId: row.id, sourceKey: row.codexSource.key, query: config.query, narrativeDigest: hash(JSON.stringify(row.narrative)) }, trigger, request, verifyAdditional,

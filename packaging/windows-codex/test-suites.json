@@ -26,6 +26,7 @@
     "packaging/windows-codex/tests/synthetic-active-timeout.test.mjs",
     "packaging/windows-codex/tests/synthetic-native-dispatch-budget.test.mjs",
     "packaging/windows-codex/tests/synthetic-native-fixture-integration.test.mjs",
+    "packaging/windows-codex/tests/synthetic-protected-preservation.test.mjs",
     "packaging/windows-codex/tests/synthetic-preview-qualification.test.mjs"
   ]
 }

@@ -3,6 +3,9 @@ import test from "node:test";
 import { createHash } from "node:crypto";
 import { resolve, join } from "node:path";
 import { setImmediate as immediate } from "node:timers/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { runNativeOperatingE2e, runSyntheticNativeOperatingE2e } from "../verification/native-operating-e2e.mjs";
 import { createNativeFixtureStateReader } from "../verification/native-fixture-state.mjs";
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -71,7 +74,7 @@ function scenario(options = {}) {
     throw Error("UNDECLARED_SYNTHETIC_STATE_SCOPE");
   };
   const dependencies = {
-    async readFile(path, encoding) { calls.reads.push(key(path)); if (!files.has(key(path))) throw Error("UNDECLARED_SYNTHETIC_FILE"); let bytes = files.get(key(path)); if (options.authChanged && key(path) === key(join(config.installRoot, "config/secret.dpapi"))) bytes = Buffer.from("SYNTHETIC_AUTH_CHANGED"); return encoding ? bytes.toString(encoding) : Buffer.from(bytes); },
+    async readFile(path, encoding) { calls.reads.push(key(path)); if (!files.has(key(path))) throw Error("UNDECLARED_SYNTHETIC_FILE"); let bytes = files.get(key(path)); if (options.authChanged && key(path) === key(join(config.installRoot, "config/secret.dpapi"))) bytes = Buffer.from("SYNTHETIC_AUTH_CHANGED"); return typeof encoding === "string" ? bytes.toString(encoding) : Buffer.from(bytes); },
     async writeFile(path, data, flags) { calls.writes.push({ path: key(path), flags }); assert.equal(flags.flag, "wx"); assert(!files.has(key(path)) || key(path) === key(config.baselinePath)); put(path, Buffer.from(data)); },
     async registerWorker(packageRoot, engineUrl) { calls.connects++; assert.equal(packageRoot, resolve(config.installRoot, "runtime/pkg")); assert.equal(engineUrl, config.engineUrl); return {
       trigger({ function_id: id, payload }, context) {
@@ -113,9 +116,97 @@ function scenario(options = {}) {
 }
 const captureCalls = s => s.calls.sdk.filter(c => c.id === "mem::codex-source-capture");
 
+test("documented parent and child forward the pinned run ID and original input privately", async () => {
+  const scratch = process.env.AGENTMEMORY_SYNTHETIC_TEST_ROOT;
+  assert(scratch && resolve(scratch) === scratch);
+  const root = await mkdtemp(join(scratch, "native-parent-input-"));
+  const bytes = value => Buffer.from(JSON.stringify(value));
+  const file = async (name, value) => {
+    const path = join(root, name);
+    await mkdir(join(path, ".."), { recursive: true });
+    await writeFile(path, value, { flag: "wx" });
+  };
+  try {
+    const selection = bytes({ rows: [{ id: "fixture", identities: [{ id: "first" }] }] });
+    const predecessor = hash("previous synthetic manifest"), release = bytes({ source_commit: "1".repeat(40) });
+    const activatedAt = "2026-01-01T00:00:00Z";
+    const baseline = bytes({ release: "r99", manifestSha256: predecessor, at: "2025-12-31T00:00:00Z" });
+    const executionId = "00000000-0000-4000-8000-000000000099", query = "SYNTHETIC_PRIVATE_INPUT";
+    const config = {
+      profile: "native-target-with-pretransition-holds-v1", project: "project", sessionId: "session", requireFreshGraph: true,
+      installRoot: join(root, "install"), selectionPath: join(root, "selection.json"), baselinePath: join(root, "baseline.json"),
+      releaseRoot: join(root, "release"), evidenceRoot: join(root, "receipts"), expectedRevision: "r100",
+      preservationPredecessorManifestSha256: predecessor, preservationSelectionSha256: hash(selection), preservationBaselineSha256: hash(baseline),
+      apiUrl: "http://127.0.0.1:1/agentmemory/", engineUrl: "ws://127.0.0.1:1/", query: "intentionally_different",
+      nativeEventPin: { activated_at: activatedAt, project: "project", session_id: "session", executionId, native_message_id: "m", native_turn_id: "t",
+        turn_started_at_epoch_seconds: 1, turn_completed_at_epoch_seconds: 2, body_sha256: hash(query), query_sha256: hash(query) },
+    };
+    await file("config.json", bytes(config)); await file("selection.json", selection); await file("baseline.json", baseline);
+    await file("release/release-manifest.json", release);
+    await file("install/config/install-manifest.json", bytes({ installation_status: "activated", release_revision: "r100",
+      release_manifest_sha256: hash(release), verified_at_utc: activatedAt, package_relative_path: "pkg" }));
+    await file("release/payload/pkg/dist/index.mjs", "synthetic runtime"); await file("install/pkg/dist/index.mjs", "synthetic runtime");
+    await file("install/pkg/node_modules/iii-sdk/dist/index.mjs", "export const registerWorker = () => ({ shutdown() {} });");
+    const cli = fileURLToPath(new URL("../verification/run-native-capture-e2e.mjs", import.meta.url));
+    const native = { sessionId: "session", message: { id: "m", text: query }, turn: { id: "t", startedAt: 1, completedAt: 2 } };
+    for (const [input, reason] of [[bytes({ native, query }), "Native verification query differs"],
+      [bytes({ native: { ...native, sessionId: query }, query }), "Native input differs from its event pin"], [Buffer.from(query + "INVALID"), "Invalid native event JSON"]]) {
+      const result = spawnSync(process.execPath, [cli, "run", join(root, "config.json")], { input, encoding: "utf8", timeout: 12000, windowsHide: true });
+      assert.ifError(result.error);
+      assert.equal(result.status, 1);
+      assert(result.stderr.includes(reason), result.stderr);
+      assert(!(result.stderr + result.stdout).includes(query));
+      assert(!result.stdout.includes("confirmed"));
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+async function prepareProtectedBaseline(t, s) {
+  const { config } = s.input;
+  const selection = { rows: [39, 1, 11, 34].map((count, i) => ({ id: "held-" + i,
+    identities: Array.from({ length: count }, (_, j) => ({ id: `held-${i}-${j}` })) })) };
+  const state = new Map();
+  for (const session of selection.rows) {
+    state.set(session.id, { id: session.id, project: config.project });
+    for (const item of session.identities) state.set(item.id, { ...item, sessionId: session.id, project: config.project, narrative: "synthetic preserved text" });
+  }
+  const register = s.dependencies.registerWorker;
+  s.dependencies.registerWorker = async (...args) => {
+    const sdk = await register(...args);
+    return { ...sdk, trigger(call, options) {
+      const { scope, key } = call.payload;
+      if (call.function_id === "state::get") {
+        if (scope === "mem:archive:states") return state.get(key) ?? null;
+        if ((scope === "mem:sessions" && state.has(key)) || scope.startsWith("mem:obs:held-")) return state.get(key) ?? null;
+      }
+      return sdk.trigger(call, options);
+    } };
+  };
+  const installPath = join(config.installRoot, "config/install-manifest.json");
+  const activated = JSON.parse(await s.dependencies.readFile(installPath, "utf8"));
+  config.preservationPredecessorManifestSha256 = hash("synthetic predecessor manifest");
+  config.preservationSelectionSha256 = hash(JSON.stringify(selection));
+  s.put(config.selectionPath, selection);
+  s.put(installPath, { ...activated, release_revision: "r99", release_manifest_sha256: config.preservationPredecessorManifestSha256, verified_at_utc: "2025-12-29T00:00:00Z" });
+  config.baselinePath = join(config.workspaceRoot, "protected-predecessor.json");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2025-12-31T00:00:00Z") });
+  try {
+    const receipt = await runNativeOperatingE2e({ mode: "baseline", config }, s.dependencies);
+    assert.equal(receipt.observations, 85);
+    assert.equal(receipt.baselineSha256, hash(await s.dependencies.readFile(config.baselinePath)));
+    config.preservationBaselineSha256 = receipt.baselineSha256;
+  } finally {
+    t.mock.timers.reset();
+    s.put(installPath, activated);
+  }
+  return state;
+}
+
 test("scoped operating entry checks the natural original and the matching local Qwen event", async t => {
-  for (const fault of [null, "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "graph pending", "missing analyzer", "partial coverage", "last excerpt", "wrong provider", "array model", "wrong fingerprint", "different observation", "late audit", "different extraction", "changed worker", "replaced extraction"]) {
-    await t.test(fault ?? "matching event", async () => {
+  for (const fault of [null, "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "different selection", "different baseline", "later baseline", "protected archive changed", "graph pending", "missing analyzer", "partial coverage", "last excerpt", "wrong provider", "array model", "wrong fingerprint", "different observation", "late audit", "different extraction", "changed worker", "replaced extraction"]) {
+    await t.test(fault ?? "matching event", async t => {
       const firstRun = "00000000-0000-4000-8000-000000000011", otherRun = "00000000-0000-4000-8000-000000000012";
       let dispatched = false, statusCalls = 0;
       const s = scenario({ ambient: true, resultRow(result) {
@@ -139,6 +230,21 @@ test("scoped operating entry checks the natural original and the matching local 
         turn: { id: turnId, startedAt: time, completedAt: time, status: "completed" },
         message: { id: messageId, phase: "final_answer", text: fresh.narrative, textTruncated: false } };
       config.profile = "native-target-with-pretransition-holds-v1";
+      if (!["missing execution", "empty execution", "remote engine", "remote API", "remote baseline"].includes(fault)) {
+        const held = await prepareProtectedBaseline(t, s);
+        if (fault === "different selection") config.preservationSelectionSha256 = hash("different selection");
+        if (fault === "different baseline") config.preservationBaselineSha256 = hash("different baseline");
+        if (fault === "later baseline") {
+          const b = JSON.parse(await s.dependencies.readFile(config.baselinePath));
+          s.put(config.baselinePath, { ...b, at: "2026-01-02T01:00:00Z" });
+          config.preservationBaselineSha256 = hash(await s.dependencies.readFile(config.baselinePath));
+        }
+        if (fault === "protected archive changed") {
+          const key = hash(JSON.stringify(["session", "held-0", null]));
+          held.set(key, { version: 1, id: key, target: { kind: "session", id: "held-0" }, project: config.project, state: "archived",
+            revision: 1, changedAt: "2026-01-02T00:00:00Z", reason: "synthetic archive", auditId: "test", targetDigest: hash("baseline") });
+        }
+      }
       if (fault === "remote engine" || fault === "remote baseline") config.engineUrl = "ws://example.invalid/";
       if (fault === "remote API") config.apiUrl = "http://example.invalid/agentmemory/";
       config.nativeEventPin = { session_id: config.sessionId, native_message_id: messageId, native_turn_id: turnId,
@@ -188,6 +294,11 @@ test("scoped operating entry checks the natural original and the matching local 
         await assert.rejects(result, /exact loopback endpoints/);
         assert.equal(s.calls.connects, 0);
         assert.equal(s.calls.secrets, 0);
+      } else if (["different selection", "different baseline", "later baseline"].includes(fault)) {
+        await assert.rejects(result, /PIN_MISMATCH|must predate/);
+        assert.equal(dispatched, false);
+      } else if (fault === "protected archive changed") {
+        await assert.rejects(result, /PRESERVATION_ARCHIVE_CHANGED/);
       } else if (fault === "graph pending" || fault === "partial coverage" || fault === "last excerpt" || fault === "missing analyzer") {
         await assert.rejects(result, /Ordinary local extraction|single full-input extraction/);
         assert(!s.calls.sdk.some(call => call.id.startsWith("mem::codex-source-")));
@@ -208,6 +319,9 @@ test("scoped operating entry checks the natural original and the matching local 
         assert.deepEqual(record.stages.qualification.result.natural.automatic_collection.triggered_capture, false);
         assert.equal(record.stages.qualification.result.localQwen.observationId, fresh.id);
         assert.equal(record.stages.qualification.result.localQwen.extractionRunId, firstRun);
+        assert.equal(record.stages.qualification.result.protectedPreservation.observations, 85);
+        assert.equal(record.stages.qualification.result.protectedPreservation.wholeDatabaseEquivalence, false);
+        assertNoAuthFingerprints(record);
       }
       for (const record of s.calls.saved) {
         assert.equal(record.target.queryDigest, hash(config.query));

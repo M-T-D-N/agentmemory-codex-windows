@@ -6,11 +6,14 @@ const exact=value=>typeof value==='string'&&value.length>0&&value.length<=128&&v
 export async function readPinnedNativeEventInput(stream,pin){
  const chunks=[];let bytes=0;
  for await(const chunk of stream){assert(chunk instanceof Uint8Array,'Byte input required');bytes+=chunk.byteLength;assert(bytes<=65536,'Native input exceeds byte limit');chunks.push(chunk);}
- const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));
- const {native,query}=value;
- assert.equal(native.sessionId,pin.session_id);assert.equal(native.message.id,pin.native_message_id);assert.equal(native.turn.id,pin.native_turn_id);
- assert.equal(native.turn.startedAt,pin.turn_started_at_epoch_seconds);assert.equal(native.turn.completedAt,pin.turn_completed_at_epoch_seconds);
- assert.equal(sha(native.message.text),pin.body_sha256);assert.equal(sha(query),pin.query_sha256);
+ let value;
+ try { value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))); }
+ catch { throw Error('Invalid native event JSON'); }
+ const {native,query}=value ?? {};
+ assert(native?.sessionId===pin.session_id && native?.message?.id===pin.native_message_id && native?.turn?.id===pin.native_turn_id &&
+   native?.turn?.startedAt===pin.turn_started_at_epoch_seconds && native?.turn?.completedAt===pin.turn_completed_at_epoch_seconds &&
+   typeof native?.message?.text==='string' && typeof query==='string' &&
+   sha(native.message.text)===pin.body_sha256 && sha(query)===pin.query_sha256, 'Native input differs from its event pin');
  return {native,query};
 }
 
