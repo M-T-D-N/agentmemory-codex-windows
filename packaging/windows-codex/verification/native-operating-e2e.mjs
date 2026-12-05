@@ -243,11 +243,13 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
     }
     const request = budget?.request ?? rawRequest;
     let observations, row, natural, naturalExtraction, localQwen, expectedWorkerStartedAt, automaticRecall;
+    let verificationQuery = config.query;
     if (scoped) {
       const pin = config.nativeEventPin;
       assert.equal(pin.activated_at, identity.activationAt, "Native original belongs to a different activation");
       const { native, query } = await readPinnedNativeEventInput(nativeInput, pin);
-      assert(query === config.query, "Native verification query differs");
+      assert(config.query === undefined || query === config.query, "Native verification query differs");
+      verificationQuery = query;
       const statusBefore = await request("status?nativeLimit=100");
       expectedWorkerStartedAt = statusBefore.body?.nativeCapture?.batch?.workerStartedAt;
       assert(statusBefore.status === 200 && typeof expectedWorkerStartedAt === "string" && Number.isFinite(Date.parse(expectedWorkerStartedAt)),
@@ -425,7 +427,7 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
         ...(scoped ? { natural, automaticRecall, localQwen, protectedPreservation } : {}) };
     };
     const result = await runNativeCaptureE2e({ executionId, profile: config.profile, expectedWorkerStartedAt, deadlineMs: config.deadlineMs ?? 300000, identity,
-      target: { project: config.project, sessionId: config.sessionId, observationId: row.id, sourceKey: row.codexSource.key, query: config.query, narrativeDigest: hash(JSON.stringify(row.narrative)) }, trigger, request, verifyAdditional,
+      target: { project: config.project, sessionId: config.sessionId, observationId: row.id, sourceKey: row.codexSource.key, query: verificationQuery, narrativeDigest: hash(JSON.stringify(row.narrative)) }, trigger, request, verifyAdditional,
       save: (record, context) => save(config.evidenceRoot, record, context) });
     return fixturePlan ? { result, budget: budget.snapshot(), stateReads: stateReader.snapshot(), actualFixtureExecutionAllowed: false, physicalOwnershipProven: false, durableOnceOnlyProven: false, workerSchedulerModelRequestsBounded: false } : result;
   }

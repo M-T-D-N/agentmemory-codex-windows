@@ -211,7 +211,7 @@ async function prepareProtectedBaseline(t, s) {
 }
 
 test("scoped operating entry checks the natural original and the matching local Qwen event", async t => {
-  for (const fault of ["wrong app user", "other user text", "wrong recall root", "different recall reader", "unissued recall", null, "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "different local engine", "different local REST", "different selection", "different baseline", "later baseline", "protected archive changed", "graph pending", "missing analyzer", "partial coverage", "last excerpt", "wrong provider", "array model", "wrong fingerprint", "different observation", "late audit", "different extraction", "changed worker", "replaced extraction"]) {
+  for (const fault of ["wrong app user", "other user text", "wrong recall root", "different recall reader", "unissued recall", null, "matching configured query", "different configured query", "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "different local engine", "different local REST", "different selection", "different baseline", "later baseline", "protected archive changed", "graph pending", "missing analyzer", "partial coverage", "last excerpt", "wrong provider", "array model", "wrong fingerprint", "different observation", "late audit", "different extraction", "changed worker", "replaced extraction"]) {
     await t.test(fault ?? "matching event", async t => {
       const firstRun = "00000000-0000-4000-8000-000000000011", otherRun = "00000000-0000-4000-8000-000000000012";
       let dispatched = false, statusCalls = 0;
@@ -319,8 +319,11 @@ test("scoped operating entry checks the natural original and the matching local 
           return sdk.trigger(call, opts);
         } };
       };
+      const query = config.query;
+      if (!fault) delete config.query;
+      if (fault === "different configured query") config.query = "OTHER_SYNTHETIC_MARKER";
       const result = runNativeOperatingE2e({ mode: fault === "remote baseline" ? "baseline" : "run", executionId, config,
-        nativeInput: [Buffer.from(JSON.stringify({ native, query: config.query }))] }, s.dependencies);
+        nativeInput: [Buffer.from(JSON.stringify({ native, query }))] }, s.dependencies);
       if (fault === "missing execution" || fault === "empty execution") {
         await assert.rejects(result, /execution ID/i);
         assert.equal(s.calls.connects, 0);
@@ -336,6 +339,10 @@ test("scoped operating entry checks the natural original and the matching local 
       } else if (["wrong app user", "other user text", "wrong recall root", "different recall reader", "unissued recall"].includes(fault)) {
         await assert.rejects(result, /recall pin|outside the pinned turn|differs from the managed profile|differs from the candidate manifest|Missing native recall/);
         assert.equal(dispatched, false);
+      } else if (fault === "different configured query") {
+        await assert.rejects(result, /Native verification query differs/);
+        assert.equal(dispatched, false);
+        assert.equal(statusCalls, 0);
       } else if (["different selection", "different baseline", "later baseline"].includes(fault)) {
         await assert.rejects(result, /PIN_MISMATCH|must predate/);
         assert.equal(dispatched, false);
@@ -348,15 +355,16 @@ test("scoped operating entry checks the natural original and the matching local 
         await assert.rejects(result, error => {
           assert.match(error.message, /extraction changed|Worker restarted/i);
           assert(error.result);
-          assert(!JSON.stringify(error.result).includes(config.query));
+          assert(!JSON.stringify(error.result).includes(query));
           return true;
         });
         assert.equal(dispatched, fault === "replaced extraction");
-      } else if (fault) {
+      } else if (fault && fault !== "matching configured query") {
         await assert.rejects(result, /No matching post-extraction local Qwen audit/);
         assert.equal(dispatched, false);
       } else {
         const record = await result;
+        if (!fault) assert(!JSON.stringify(config).includes(query));
         assert.equal(record.full_native_e2e, "not_qualified");
         assert.deepEqual(record.stages.qualification.result.natural.automatic_collection.triggered_capture, false);
         assert.equal(record.stages.qualification.result.localQwen.observationId, fresh.id);
@@ -369,10 +377,10 @@ test("scoped operating entry checks the natural original and the matching local 
         assertNoAuthFingerprints(record);
       }
       for (const record of s.calls.saved) {
-        assert.equal(record.target.queryDigest, hash(config.query));
+        assert.equal(record.target.queryDigest, hash(query));
         assert(!Object.hasOwn(record.target, "query"));
         assert(!JSON.stringify(record).includes(fresh.narrative));
-        assert(!JSON.stringify(record).includes(config.query));
+        assert(!JSON.stringify(record).includes(query));
       }
     });
   }
