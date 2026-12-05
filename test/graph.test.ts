@@ -127,14 +127,19 @@ describe("Graph Functions", () => {
     else process.env["GRAPH_EXTRACTION_ENABLED"] = ORIG_GRAPH_FLAG;
   });
 
-  it.each(["citation", "entity"] as const)("citation repair regression: multi-source %s text cannot request generic repair", async injection => {
+  it.each(["citation", "entity", "duplicate key before foreign citation", "missing root before foreign citation"] as const)("citation repair regression: multi-source %s text cannot request generic repair", async injection => {
     const localSdk = mockSdk(), localKv = mockKV();
     const token = "SYNTHETIC_PRIVATE_GRAPH_ID_8fc291a6";
     const inputs = [testObs, { ...testObs, id: "obs_2", timestamp: "2026-02-01T11:00:00Z" }]
       .map(row => ({ ...row, narrative: "Retain the current location until review.", title: "Synthetic input", facts: [], files: [], concepts: [] }));
     const citation = injection === "citation" ? `${token} malformed XML` : `${token}_foreign`;
     const name = injection === "entity" ? `${token} source_observation_ids` : "Synthetic decision";
-    const malformed = `<entities><entity type="decision" name="${name}" source_observation_ids="${citation}"/></entities><relationships></relationships>`;
+    const foreign = `<entity key="decision" type="decision" name="${name}" source_observation_ids="${citation}"/>`;
+    const first = injection === "duplicate key before foreign citation"
+      ? '<entity key="decision" type="concept" name="First" source_observation_ids="obs_2"/>'
+      : "";
+    const relationships = injection === "missing root before foreign citation" ? "" : "<relationships></relationships>";
+    const malformed = `<entities>${first}${foreign}</entities>${relationships}`;
     const guessed = '<entities><entity key="guess" type="decision" name="Synthetic repaired guess" source_observation_ids="obs_1"/></entities><relationships></relationships>';
     const provider = { name: "local-qwen", compress: vi.fn(), summarize: vi.fn() };
     const transport = { compress: vi.fn().mockResolvedValueOnce(malformed).mockResolvedValueOnce(guessed) };
@@ -198,7 +203,7 @@ describe("Graph Functions", () => {
     const result = await localSdk.trigger("mem::graph-extract", { project: "/project-a", sessionId: "ses_1", observations: inputs });
     const safeError = name === "local-qwen" ? "local_qwen_graph_xml_invalid" : `graph_xml_invalid:${reason}`;
     expect.soft(result.semanticError === safeError).toBe(true);
-    expect.soft(provider.compress.mock.calls.length).toBe(name === "local-qwen" && reason === "duplicate_entity_key" ? 2 : 1);
+    expect.soft(provider.compress.mock.calls.length).toBe(1);
     const session = await localKv.get<Record<string, unknown>>("mem:sessions", "ses_1");
     const audits = await localKv.list(`mem:audit:${new Date().toISOString().slice(0, 7)}`);
     expect.soft(JSON.stringify([result, session, audits, writes.mock.calls, updates.mock.calls,
@@ -934,12 +939,12 @@ describe("Graph Functions", () => {
     ["transport mimics diagnostic", null, 2],
     ["transport undefined", null, 2],
     ["transport null", null, 2],
-    ["repair transport", null, 2],
+    ["invalid batch before transport error", "sensitive_model_text", 1],
     ["aggregate transport", null, 2],
     ["foreground defer", null, 2],
     ["cancelled", null, 2],
     ["valid", null, 2],
-    ["repaired valid", null, 2],
+    ["invalid batch before valid response", "sensitive_model_text", 1],
   ] as const)("keeps graph-only parse provenance private and retries the actual backlog: %s", async (kind, malformed, expectedNextSize) => {
     vi.stubEnv("GRAPH_EXTRACTION_BATCH_SIZE", "2");
     const localSdk = mockSdk(), localKv = mockKV();
@@ -962,9 +967,8 @@ describe("Graph Functions", () => {
         startedAt: testObs.timestamp, status: "completed", observationCount: input.length, semanticGraphCompletionVersion: 1 });
       for (const row of input) await localKv.set("mem:obs:ses_1", row.id, row);
       const writes = vi.spyOn(localKv, "set");
-      if (malformed) transport.compress.mockResolvedValueOnce(malformed).mockResolvedValueOnce(malformed);
-      else if (kind === "repair transport") transport.compress.mockResolvedValueOnce("sensitive_model_text")
-        .mockRejectedValueOnce(new Error("entity sensitive_model_text contains malformed XML"));
+      if (malformed) transport.compress.mockResolvedValueOnce(malformed);
+      if (kind === "invalid batch before transport error") transport.compress.mockRejectedValueOnce(new Error("entity sensitive_model_text contains malformed XML"));
       else if (kind === "aggregate transport") transport.compress.mockRejectedValueOnce(new AggregateError([
         new LocalQwenDeferred("cancelled"), new Error("sensitive_model_text")], "sensitive_model_text"));
       else if (kind === "foreground defer" || kind === "cancelled") transport.compress.mockRejectedValueOnce(
@@ -973,14 +977,12 @@ describe("Graph Functions", () => {
       else if (kind.startsWith("transport")) transport.compress.mockRejectedValueOnce(new Error(
         kind === "transport mimics parser" ? "entity sensitive_model_text contains malformed XML"
           : kind === "transport mimics diagnostic" ? "local_qwen_graph_xml_invalid" : "sensitive_model_text"));
-      else if (kind === "repaired valid") transport.compress.mockResolvedValueOnce("sensitive_model_text");
       registerGraphFunction(localSdk as never, localKv as never, provider as never,
         bindExplicitLocalQwenGraph({ provider: "local-qwen", capabilities: ["graph"] }, transport));
       registerSemanticGraphBacklogFunction(localSdk as never, localKv as never, provider as never);
       const first = await localSdk.trigger("mem::graph-backlog-step", {});
       expect(batches).toEqual([["obs_1", "obs_2"]]);
-      const successful = kind === "valid" || kind === "repaired valid";
-      if (successful) {
+      if (kind === "valid") {
         expect(first.result).toMatchObject({ processingCompleted: true, semanticCompleted: true, semanticStatus: "completed" });
         expect(await localKv.get("mem:sessions", "ses_1")).toMatchObject({ semanticGraphLastError: "", semanticGraphThroughObservationId: "obs_2" });
       } else {
@@ -995,24 +997,21 @@ describe("Graph Functions", () => {
       }
       const audit = (await localKv.list<{ functionId: string; details: Record<string, unknown> }>(`mem:audit:${new Date().toISOString().slice(0, 7)}`))
         .find(row => row.functionId === "mem::graph-extract" && typeof row.details.semanticRepairAttempted === "boolean")!;
-      const parserReason = ({ "missing roots": "missing_roots", "foreign citation": "foreign_citation",
+      const parserReason = ({ "missing roots": "missing_roots", "invalid batch before transport error": "missing_roots",
+        "invalid batch before valid response": "missing_roots", "foreign citation": "foreign_citation",
         "duplicate attributes": "duplicate_attribute", "entity limit": "entity_limit" } as Record<string, string>)[kind];
       if (parserReason) {
         expect(audit.details.semanticParserDiagnostic).toMatchObject({ parserReason, sourceObservationCount: 2,
-          repairDisposition: kind === "foreign citation" ? "not_supported" : "repair_rejected",
-          ...(kind !== "foreign citation" ? { repairParserReason: parserReason } : {}) });
-      } else if (kind === "repair transport" || kind === "repaired valid") {
-        expect(audit.details.semanticParserDiagnostic).toMatchObject({ parserReason: "missing_roots", sourceObservationCount: 2,
-          repairDisposition: kind === "repair transport" ? "repair_failed_non_parser" : "repair_completed" });
+          repairDisposition: "not_supported" });
         expect(audit.details.semanticParserDiagnostic).not.toHaveProperty("repairParserReason");
       } else expect(audit.details).not.toHaveProperty("semanticParserDiagnostic");
       expect(JSON.stringify([first, await localKv.get("mem:sessions", "ses_1"), writes.mock.calls,
         vi.mocked(logger.error).mock.calls, vi.mocked(logger.warn).mock.calls])).not.toContain("sensitive_model_text");
       expect(provider.compress).not.toHaveBeenCalled();
-      expect(transport.compress).toHaveBeenCalledTimes(kind !== "foreign citation" && (malformed || kind === "repair transport" || kind === "repaired valid") ? 2 : 1);
+      expect(transport.compress).toHaveBeenCalledTimes(1);
       transport.compress.mockReset().mockResolvedValue(valid);
       const second = await localSdk.trigger("mem::graph-backlog-step", {});
-      expect(batches[1]).toEqual(successful ? ["obs_3", "obs_4"] : input.slice(0, expectedNextSize).map(row => row.id));
+      expect(batches[1]).toEqual(kind === "valid" ? ["obs_3", "obs_4"] : input.slice(0, expectedNextSize).map(row => row.id));
       expect(second.result).toMatchObject({ processingCompleted: true, semanticCompleted: true });
       expect(await localKv.get("mem:sessions", "ses_1")).toMatchObject({ semanticGraphLastError: "" });
       if (malformed) {
@@ -1433,6 +1432,12 @@ describe("Graph Functions", () => {
       expect(regeneration).toContain("Regenerate a fresh result");
       expect(regeneration).toContain('source_observation_ids="source_1"');
       expect(regeneration).not.toContain(`source_observation_ids="${invalidId}"`);
+      const audit = await localKv.list<{ details: Record<string, unknown> }>(`mem:audit:${new Date().toISOString().slice(0, 7)}`);
+      expect(audit.map(entry => entry.details.semanticParserDiagnostic)).toContainEqual(expect.objectContaining({
+        parserReason: "foreign_citation", sourceObservationCount: 1,
+        repairDisposition: succeeds ? "repair_completed" : "repair_rejected",
+        ...(succeeds ? {} : { repairParserReason: "foreign_citation" }),
+      }));
     }
     const session = await localKv.get<Record<string, unknown>>("mem:sessions", "ses_1");
     const providerNodes = (await localKv.list<GraphNode>("mem:graph:nodes")).filter(node => node.properties?.curation_lane === "provider_graph");

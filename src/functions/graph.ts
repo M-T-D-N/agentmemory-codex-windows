@@ -3580,9 +3580,10 @@ export function registerGraphFunction(
               parserReason, repairDisposition: "not_supported", sourceObservationCount: obsIds.length,
               ...(inputBudget ? { inputTokenBudget: inputBudget } : {}),
             };
-            const regenerateFromSource = parserReason === "foreign_citation" && obsIds.length === 1;
-            const canRepair = parserReason === "foreign_citation" ? regenerateFromSource : repairableGraphXmlError(parseError);
-            if (!requiresProvenance || !canRepair) {
+            // Parsing stops at the first error, so a malformed batch can hide a foreign citation.
+            // Leave that batch to the backlog's single-observation retry.
+            const regenerateFromSource = parserReason === "foreign_citation";
+            if (!requiresProvenance || obsIds.length !== 1 || (!regenerateFromSource && !repairableGraphXmlError(parseError))) {
               throw parseError;
             }
             const repairPrompt = regenerateFromSource
