@@ -71,12 +71,22 @@ function validFailure(value: unknown): boolean {
 
 export class CodexMetadataOnlyError extends Error {
   readonly code: "metadata_only_rejected" | "metadata_only_unknown" | "metadata_only_pending";
-  constructor(unknownOutcome = false, readonly pendingVersion?: string, completionPending = false) {
+  constructor(unknownOutcome = false, readonly pendingVersion?: string, completionPending = false, prewriteContention = false) {
     super(completionPending && !unknownOutcome ? "Metadata-only source and audit are durably confirmed; exact-session intent remains pending finalization; deliberate review is required" : unknownOutcome ? "Metadata-only source reconciliation outcome is unknown; preserve evidence and do not automatically retry" :
+      prewriteContention ? "Metadata-only source reconciliation blocked by lock contention before session work; this request made no changes; existing pending state was not inspected" :
       "Metadata-only source reconciliation rejected; no changes were requested");
     this.name = "CodexMetadataOnlyError";
     this.code = unknownOutcome ? "metadata_only_unknown" : completionPending ? "metadata_only_pending" : "metadata_only_rejected";
   }
+}
+
+async function hasScopedContentionDiagnostic(kv: StateKV, input: CodexSourceMetadataInput, managed: Managed): Promise<boolean> {
+  try {
+    if (![input.project, input.sessionId, managed.agentId].every(exact)) return false;
+    const session = await kv.get<Session>(KV.sessions, input.sessionId);
+    return !!session && session.id === input.sessionId && session.project === input.project && session.agentId === managed.agentId &&
+      typeof session.cwd === "string" && !isExcludedCodexAmbientSession(session);
+  } catch { return false; }
 }
 
 /** A strict source relocation, never observation recovery or capture progress. */
@@ -90,7 +100,7 @@ export async function initializeCodexSourceMetadata(
   // session mutex or the global writer barrier across audit's month mutex.
   const operation = await tryWithKeyedLock(`codex-source-metadata:${input.sessionId}`, () =>
     reconcileCodexSourceMetadata(kv, input, managed, readWindow, readIndex));
-  if (!operation.acquired) throw new CodexMetadataOnlyError();
+  if (!operation.acquired) throw new CodexMetadataOnlyError(false, undefined, false, await hasScopedContentionDiagnostic(kv, input, managed));
   return operation.value;
 }
 
@@ -99,6 +109,9 @@ async function reconcileCodexSourceMetadata(
   readWindow: typeof readCodexWindow, readIndex: typeof readCodexThreadIndex,
 ) {
   let mutationStarted = false;
+  let initialGateAttempted = false;
+  let initialGateEntered = false;
+  let initialSessionLockBusy = false;
   let shutdownPending = false;
   let pendingDetected = false;
   let pendingVersion: string | undefined;
@@ -118,7 +131,9 @@ async function reconcileCodexSourceMetadata(
           typeof input.reason !== "string" || !input.reason.trim() || input.reason.length > 512))) reject();
     // Recovery is acquired outside the shared writer context, so it does not self-reject.
     const gate = input.dryRun ? withObservationWrite : withObservationRecovery;
+    initialGateAttempted = true;
     const result = await gate(async () => {
+      initialGateEntered = true;
       const work = async () => {
       throwIfNativeSourceStopping(managed.signal);
       await kv.initializeObservationRecovery();
@@ -284,6 +299,7 @@ async function reconcileCodexSourceMetadata(
       // Do not wait on a session mutex while excluding the holder's normal KV writer.
       const locked = await tryWithKeyedLock(sessionLifecycleLockKey(input.sessionId), work);
       if (locked.acquired) return locked.value;
+      initialSessionLockBusy = true;
       return reject();
     });
     if (!input.dryRun) {
@@ -342,6 +358,9 @@ async function reconcileCodexSourceMetadata(
     if (shutdownPending && isNativeSourceShutdown(error)) throw error;
     if (error instanceof CodexMetadataOnlyError && error.code === "metadata_only_pending") throw error;
     if (mutationStarted) kv.markWriteRecoveryRequired();
-    throw new CodexMetadataOnlyError(mutationStarted || pendingDetected, pendingVersion);
+    const prewriteContention = !mutationStarted && !pendingDetected &&
+      (initialSessionLockBusy || (initialGateAttempted && !initialGateEntered && error instanceof ObservationRecoveryBusyError));
+    throw new CodexMetadataOnlyError(mutationStarted || pendingDetected, pendingVersion, false,
+      prewriteContention && await hasScopedContentionDiagnostic(kv, input, managed));
   }
 }

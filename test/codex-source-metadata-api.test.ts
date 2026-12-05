@@ -6,6 +6,9 @@ import { DatabaseSync } from "node:sqlite";
 import { registerApiTriggers } from "../src/triggers/api.js";
 import { initializeCodexSourceCapture, captureCodexSourceWindow } from "../src/functions/codex-source-capture.js";
 import { canonicalCodexCwd } from "../src/functions/codex-source-identity.js";
+import { sessionLifecycleLockKey } from "../src/functions/session-lifecycle.js";
+import { withKeyedLock } from "../src/state/keyed-mutex.js";
+import { ObservationRecoveryBusyError, withObservationRecovery, withObservationWrite } from "../src/state/observation-write.js";
 import { KV } from "../src/state/schema.js";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 import type { Session } from "../src/types.js";
@@ -16,8 +19,11 @@ describe("authenticated metadata-only API with isolated native index and files",
   const oldPath = "sessions/rollout-api-old.jsonl", path = "archived_sessions/rollout-api-new.jsonl";
   const secret = "synthetic-metadata-secret", privateText = "SYNTHETIC_PRIVATE_BODY";
   const scope = { sessionId, project };
+  const contentionMessage = "Metadata-only source reconciliation blocked by lock contention before session work; this request made no changes; existing pending state was not inspected";
   function state() {
-    return Object.assign(mockKV(), { initializeObservationRecovery: async () => {}, requiresWriteRecovery: () => false, flush: vi.fn(async () => {}) });
+    let uncertain = false;
+    return Object.assign(mockKV(), { initializeObservationRecovery: async () => {}, requiresWriteRecovery: () => uncertain,
+      markWriteRecoveryRequired: () => { uncertain = true; }, flush: vi.fn(async () => {}) });
   }
   const call = (patch: Record<string, unknown> = {}, auth: string | null = "Bearer " + secret) => sdk.trigger("api::session::start", {
     headers: auth === null ? {} : { authorization: auth },
@@ -102,6 +108,73 @@ describe("authenticated metadata-only API with isolated native index and files",
     expect(result.status_code).toBe(409); expect(kv.store).toEqual(before);
     expect(result.body.error).toBe("Metadata-only source reconciliation rejected; no changes were requested");
     expect(JSON.stringify(result)).not.toContain(root);
+  });
+  it.each(["metadata-lock", "session-lock", "writer-barrier"] as const)(
+    "preserves fixed initial %s diagnostics through the official HTTP 409 response", async kind => {
+      const preview = await call(), before = structuredClone(kv.store), set = vi.spyOn(kv, "set"), get = vi.spyOn(kv, "get");
+      const attempt = () => call({ dryRun: false, expectedVersion: preview.body.expectedVersion, reason: "synthetic contention" });
+      const result = await (kind === "metadata-lock" ? withKeyedLock(`codex-source-metadata:${sessionId}`, attempt)
+        : kind === "session-lock" ? withKeyedLock(sessionLifecycleLockKey(sessionId), attempt)
+        : withObservationRecovery(attempt));
+      expect(result).toEqual({ status_code: 409, body: { success: false, error: contentionMessage } });
+      expect(get.mock.calls).toEqual([[KV.sessions, sessionId]]); expect(set).not.toHaveBeenCalled(); expect(kv.flush).not.toHaveBeenCalled();
+      expect(kv.store).toEqual(before); expect(kv.requiresWriteRecovery()).toBe(false);
+      for (const value of [root, path, oldPath, privateText, sessionId, project, agentId]) expect(result.body.error).not.toContain(value);
+    });
+  it.each(["metadata-lock", "session-lock", "writer-barrier"] as const)(
+    "does not disclose %s contention to an authenticated foreign project", async kind => {
+      const preview = await call(), before = structuredClone(kv.store), set = vi.spyOn(kv, "set");
+      const attempt = () => call({ project: "foreign-synthetic-project", dryRun: false,
+        expectedVersion: preview.body.expectedVersion, reason: "synthetic foreign contention" });
+      const result = await (kind === "metadata-lock" ? withKeyedLock(`codex-source-metadata:${sessionId}`, attempt)
+        : kind === "session-lock" ? withKeyedLock(sessionLifecycleLockKey(sessionId), attempt)
+        : withObservationRecovery(attempt));
+      expect(result).toEqual({ status_code: 409, body: { success: false, error: "Metadata-only source reconciliation rejected; no changes were requested" } });
+      expect(set).not.toHaveBeenCalled(); expect(kv.flush).not.toHaveBeenCalled(); expect(kv.store).toEqual(before);
+    });
+  it.each([null, "Bearer wrong"])("checks %j auth before disclosing or checking a contended session scope", async auth => {
+    const before = structuredClone(kv.store), get = vi.spyOn(kv, "get"), set = vi.spyOn(kv, "set"), trigger = vi.spyOn(sdk, "trigger");
+    const result = await withKeyedLock(`codex-source-metadata:${sessionId}`, () => call({}, auth));
+    expect(result.status_code).toBe(401); expect(result.body.error).not.toContain("lock contention");
+    expect(nestedIds(trigger)).toEqual(["api::session::start"]); expect(get).not.toHaveBeenCalled();
+    expect(set).not.toHaveBeenCalled(); expect(kv.flush).not.toHaveBeenCalled(); expect(kv.store).toEqual(before);
+  });
+  it("reports actual active-writer contention without automatically retrying initialization", async () => {
+    const preview = await call(), before = structuredClone(kv.store), set = vi.spyOn(kv, "set");
+    vi.stubEnv("AGENTMEMORY_FORCE_PROXY", "false");
+    let ready!: () => void, release!: () => void;
+    const entered = new Promise<void>(resolve => { ready = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const competing = withObservationWrite(async () => { ready(); await held; });
+    await entered;
+    try {
+      const trigger = vi.spyOn(sdk, "trigger");
+      const result = await call({ dryRun: false, expectedVersion: preview.body.expectedVersion, reason: "synthetic writer contention" });
+      expect(result).toEqual({ status_code: 409, body: { success: false, error: contentionMessage } });
+      expect(nestedIds(trigger)).toEqual(["api::session::start", "mem::codex-source-initialize"]);
+      expect(set).not.toHaveBeenCalled(); expect(kv.flush).not.toHaveBeenCalled(); expect(kv.store).toEqual(before);
+    } finally { release(); await competing; }
+  });
+  it("does not expose a busy error from entered session work as lock contention", async () => {
+    const preview = await call(), before = structuredClone(kv.store), set = vi.spyOn(kv, "set"), get = vi.spyOn(kv, "get");
+    vi.spyOn(kv, "initializeObservationRecovery").mockRejectedValueOnce(new ObservationRecoveryBusyError());
+    const result = await call({ dryRun: false, expectedVersion: preview.body.expectedVersion, reason: "synthetic injected busy" });
+    expect(result).toEqual({ status_code: 409, body: { success: false, error: "Metadata-only source reconciliation rejected; no changes were requested" } });
+    expect(get).not.toHaveBeenCalled(); expect(set).not.toHaveBeenCalled(); expect(kv.flush).not.toHaveBeenCalled(); expect(kv.store).toEqual(before);
+  });
+  it("preserves unknown outcome through HTTP after a busy error following an intent write", async () => {
+    const preview = await call(), set = vi.spyOn(kv, "set");
+    kv.flush.mockRejectedValueOnce(new ObservationRecoveryBusyError());
+    const result = await call({ dryRun: false, expectedVersion: preview.body.expectedVersion, reason: "synthetic postwrite busy" });
+    expect(result).toEqual({ status_code: 409, body: { success: false, error: "Metadata-only source reconciliation outcome is unknown; preserve evidence and do not automatically retry" } });
+    expect(set).toHaveBeenCalledOnce(); expect(kv.flush).toHaveBeenCalledOnce(); expect(kv.requiresWriteRecovery()).toBe(true);
+    const row = await kv.get<Session>(KV.sessions, sessionId);
+    expect(row!.codexNativeCapture!.source.relativePath).toBe(oldPath);
+    expect(row!.codexNativeCapture!.metadataIntent).toBeDefined();
+  });
+  it("keeps another session's metadata lock isolated from this request", async () => {
+    const result = await withKeyedLock("codex-source-metadata:other-synthetic-session", () => call());
+    expect(result.status_code).toBe(200); expect(result.body.metadataOnly).toBe(true);
   });
   it.each([undefined, false])("preserves broad initialize mode when metadataOnly is %j", async flag => {
     const result = await call({ metadataOnly: flag });

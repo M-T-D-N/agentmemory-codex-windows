@@ -1,4 +1,5 @@
 import * as lifecycleMutex from "../src/state/keyed-mutex.js";
+import * as observationBarrier from "../src/state/observation-write.js";
 import { NativeSourceLifecycle, NativeSourceShutdownError, isNativeSourceShutdown } from "../src/shutdown.js";
 import { WorkerMutationLifecycle } from "../src/worker-lifecycle.js";
 import { createWorkerRuntimeShutdown } from "../src/worker-runtime-shutdown.js";
@@ -12,7 +13,8 @@ import { createHash } from "node:crypto";
 import { METADATA_DIGEST_VERSION, canonicalMetadataJson, metadataAuditDigest } from "../src/functions/metadata-audit-digest.js";
 import { sessionLifecycleLockKey } from "../src/functions/session-lifecycle.js";
 import { withKeyedLock } from "../src/state/keyed-mutex.js";
-import { withObservationWrite, withObservationRecovery } from "../src/state/observation-write.js";
+import { ObservationRecoveryBusyError, withObservationWrite, withObservationRecovery } from "../src/state/observation-write.js";
+import { CodexMetadataOnlyError, initializeCodexSourceMetadata } from "../src/functions/codex-source-metadata.js";
 import { initializeCodexSourceCapture, captureCodexSourceWindow } from "../src/functions/codex-source-capture.js";
 import { discoverCodexSession } from "../src/functions/codex-source-discovery.js";
 import { canonicalCodexCwd, codexSourceIdentityDigest } from "../src/functions/codex-source-identity.js";
@@ -31,6 +33,8 @@ const oldPath = "sessions/rollout-metadata-old.jsonl";
 const newPath = "archived_sessions/rollout-metadata-new.jsonl";
 const agentId = "metadata-synthetic-owner";
 const privateValue = "SYNTHETIC_PRIVATE_METADATA_VALUE";
+const contentionMessage = "Metadata-only source reconciliation blocked by lock contention before session work; this request made no changes; existing pending state was not inspected";
+const rejectionMessage = "Metadata-only source reconciliation rejected; no changes were requested";
 const session: Session = {
   id: scope.sessionId, project: scope.project, agentId, cwd: "C:/synthetic-metadata",
   startedAt: "2026-01-01T00:00:00.000Z", status: "active", observationCount: 0,
@@ -466,6 +470,156 @@ describe("metadata-only source relocation through the official initializer", () 
       release(); await Promise.allSettled([running, competing]);
     }
   });
+  it.each(["metadata-lock", "session-lock", "writer-barrier", "reentrant-writer"] as const)(
+    "distinguishes initial %s contention after only a non-mutating scope check", async kind => {
+      await seed(); await relocate(); const preview = await metadata();
+      const before = structuredClone(kv.store), writes = watchWrites(), get = vi.spyOn(kv, "get");
+      readIndex.mockClear(); kv.initializeObservationRecovery.mockClear();
+      const attempt = () => apply(preview.expectedVersion);
+      const hold = kind === "metadata-lock" ? () => withKeyedLock(`codex-source-metadata:${scope.sessionId}`, attempt)
+        : kind === "session-lock" ? () => withKeyedLock(sessionLifecycleLockKey(scope.sessionId), attempt)
+        : kind === "writer-barrier" ? () => withObservationRecovery(attempt) : () => withObservationWrite(attempt);
+      await expect(hold()).rejects.toMatchObject({ code: "metadata_only_rejected", message: contentionMessage });
+      noWrites(writes); expect(kv.store).toEqual(before); expect(get.mock.calls).toEqual([[KV.sessions, scope.sessionId]]);
+      expect(readIndex).not.toHaveBeenCalled(); expect(kv.initializeObservationRecovery).not.toHaveBeenCalled();
+      expect(kv.requiresWriteRecovery()).toBe(false);
+    });
+  it.each(["session-lock", "writer-barrier"] as const)(
+    "waits for a real %s during preview while apply rejects before session work", async kind => {
+      await seed(); await relocate(); const preview = await metadata(), before = structuredClone(kv.store), writes = watchWrites();
+      let ready!: () => void, release!: () => void, requested!: () => void;
+      const entered = new Promise<void>(resolve => { ready = resolve; });
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const waiting = new Promise<void>(resolve => { requested = resolve; });
+      const competing = kind === "session-lock"
+        ? withKeyedLock(sessionLifecycleLockKey(scope.sessionId), async () => { ready(); await held; })
+        : withObservationRecovery(async () => { ready(); await held; });
+      let running: Promise<unknown> | undefined, settled = false;
+      try {
+        await entered;
+        await expect(apply(preview.expectedVersion)).rejects.toMatchObject({ code: "metadata_only_rejected", message: contentionMessage });
+        noWrites(writes); expect(kv.store).toEqual(before);
+        const get = vi.spyOn(kv, "get"); readIndex.mockClear(); kv.initializeObservationRecovery.mockClear();
+        if (kind === "session-lock") {
+          const lock = lifecycleMutex.withKeyedLock;
+          vi.spyOn(lifecycleMutex, "withKeyedLock").mockImplementation(<T>(key: string, work: () => Promise<T>) => {
+            const result = lock(key, work);
+            if (key === sessionLifecycleLockKey(scope.sessionId)) requested();
+            return result;
+          });
+        } else {
+          const write = observationBarrier.withObservationWrite;
+          vi.spyOn(observationBarrier, "withObservationWrite").mockImplementation(<T>(work: () => Promise<T>) => {
+            const result = write(work); requested(); return result;
+          });
+        }
+        running = metadata().then(value => { settled = true; return value; }, error => { settled = true; throw error; });
+        await Promise.race([waiting, running.then(() => { throw Error("Synthetic preview settled before its lock wait"); })]);
+        expect(settled).toBe(false); expect(get).not.toHaveBeenCalled(); expect(readIndex).not.toHaveBeenCalled();
+        expect(kv.initializeObservationRecovery).not.toHaveBeenCalled(); noWrites(writes); expect(kv.store).toEqual(before);
+        release(); await competing;
+        const result = await running;
+        expect(result).toMatchObject({ dryRun: true, metadataOnly: true, expectedVersion: preview.expectedVersion });
+        safe(result); expect(settled).toBe(true); noWrites(writes); expect(kv.store).toEqual(before);
+        expect(kv.requiresWriteRecovery()).toBe(false);
+      } finally { release(); await Promise.allSettled([competing, running]); }
+    });
+  it("does not imply retry safety when the outer lock masks an existing pending intent", async () => {
+    await seed(); await relocate();
+    (stored().codexNativeCapture as unknown as Record<string, unknown>).metadataIntent = { unreviewed: privateValue };
+    const before = structuredClone(kv.store), writes = watchWrites(), get = vi.spyOn(kv, "get");
+    await expect(withKeyedLock(`codex-source-metadata:${scope.sessionId}`, () => metadata()))
+      .rejects.toMatchObject({ code: "metadata_only_rejected", message: contentionMessage, pendingVersion: undefined });
+    expect(contentionMessage).not.toMatch(/safe to retry|retry after/i);
+    expect(get.mock.calls).toEqual([[KV.sessions, scope.sessionId]]); noWrites(writes); expect(kv.store).toEqual(before);
+    await expect(metadata()).rejects.toMatchObject({ code: "metadata_only_unknown" });
+    noWrites(writes); expect(kv.store).toEqual(before);
+  });
+  it.each(["metadata-lock", "session-lock", "writer-barrier"] as const)(
+    "keeps foreign-project %s contention indistinguishable from ordinary rejection", async kind => {
+      await seed(); await relocate(); const preview = await metadata();
+      const before = structuredClone(kv.store), writes = watchWrites();
+      const attempt = () => metadata({ project: "foreign-synthetic-project", dryRun: false,
+        expectedVersion: preview.expectedVersion, reason: "synthetic foreign contention" });
+      const held = kind === "metadata-lock" ? () => withKeyedLock(`codex-source-metadata:${scope.sessionId}`, attempt)
+        : kind === "session-lock" ? () => withKeyedLock(sessionLifecycleLockKey(scope.sessionId), attempt)
+        : () => withObservationRecovery(attempt);
+      await expect(held()).rejects.toMatchObject({ code: "metadata_only_rejected", message: rejectionMessage });
+      noWrites(writes); expect(kv.store).toEqual(before);
+    });
+  it.each(["agent", "session", "missing", "ambient", "cwd", "read-failed", "malformed-scope"] as const)(
+    "keeps unconfirmed %s ownership at an outer lock a generic rejection", async fault => {
+      await seed(); await relocate();
+      if (fault === "agent") stored().agentId = "foreign-synthetic-agent";
+      if (fault === "session") stored().id = "foreign-synthetic-session";
+      if (fault === "missing") kv.store.get(KV.sessions)!.delete(scope.sessionId);
+      if (fault === "ambient") stored().captureExcluded = true;
+      if (fault === "cwd") stored().cwd = 42 as never;
+      const before = structuredClone(kv.store), writes = watchWrites(), get = vi.spyOn(kv, "get");
+      if (fault === "read-failed") get.mockRejectedValueOnce(new ObservationRecoveryBusyError());
+      await expect(withKeyedLock(`codex-source-metadata:${scope.sessionId}`, () =>
+        metadata(fault === "malformed-scope" ? { project: "*" } : {})))
+        .rejects.toMatchObject({ code: "metadata_only_rejected", message: rejectionMessage });
+      if (fault === "malformed-scope") expect(get).not.toHaveBeenCalled();
+      else expect(get.mock.calls).toEqual([[KV.sessions, scope.sessionId]]);
+      noWrites(writes); expect(kv.store).toEqual(before); expect(kv.requiresWriteRecovery()).toBe(false);
+    });
+  it.each(["typed-busy", "busy-code", "generic", "forged-metadata-contention"] as const)(
+    "keeps %s from inside initial session work a sanitized non-lock rejection", async kind => {
+      await seed(); await relocate(); const preview = await metadata();
+      const failure = kind === "typed-busy" ? new ObservationRecoveryBusyError()
+        : kind === "busy-code" ? Object.assign(Error(privateValue + root), { code: "observation_recovery_busy" })
+        : kind === "forged-metadata-contention" ? new CodexMetadataOnlyError(false, undefined, false, true)
+        : Error(privateValue + root);
+      const reader = vi.fn<IndexReader>(async () => { throw failure; });
+      const before = structuredClone(kv.store), writes = watchWrites();
+      await expect(apply(preview.expectedVersion, readCodexWindow, reader))
+        .rejects.toMatchObject({ code: "metadata_only_rejected", message: rejectionMessage });
+      expect(reader).toHaveBeenCalledOnce(); noWrites(writes); expect(kv.store).toEqual(before);
+      expect(kv.requiresWriteRecovery()).toBe(false);
+    });
+  it("does not classify a busy error from the first set guard as initial gate contention", async () => {
+    await seed(); await relocate(); const preview = await metadata(), before = structuredClone(kv.store);
+    const writes = watchWrites(), get = vi.spyOn(kv, "get");
+    writes.set.mockImplementationOnce(async () => { get.mockClear(); throw new ObservationRecoveryBusyError(); });
+    await expect(apply(preview.expectedVersion))
+      .rejects.toMatchObject({ code: "metadata_only_rejected", message: rejectionMessage });
+    expect(writes.set).toHaveBeenCalledOnce(); expect(writes.flush).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    expect(kv.requiresWriteRecovery()).toBe(false); expect(kv.store).toEqual(before);
+  });
+  it("does not classify a typed busy error before the initial gate attempt as contention", async () => {
+    await seed(); await relocate(); const preview = await metadata(), before = structuredClone(kv.store), writes = watchWrites();
+    const input = { ...scope, sourcePath: newPath, metadataOnly: true, dryRun: false, expectedVersion: preview.expectedVersion,
+      get reason(): string { throw new ObservationRecoveryBusyError(); } };
+    await expect(initializeCodexSourceMetadata(kv as never, input, managed(), readCodexWindow, readIndex))
+      .rejects.toMatchObject({ code: "metadata_only_rejected", message: rejectionMessage });
+    noWrites(writes); expect(kv.store).toEqual(before);
+  });
+  it("preserves unknown outcome and pending intent for busy errors after intent write", async () => {
+    await seed(); await relocate(); const preview = await metadata(), writes = watchWrites(), get = vi.spyOn(kv, "get");
+    writes.flush.mockImplementationOnce(async () => { get.mockClear(); throw new ObservationRecoveryBusyError(); });
+    await expect(apply(preview.expectedVersion)).rejects.toMatchObject({ code: "metadata_only_unknown",
+      message: "Metadata-only source reconciliation outcome is unknown; preserve evidence and do not automatically retry" });
+    expect(writes.set).toHaveBeenCalledOnce(); expect(writes.flush).toHaveBeenCalledOnce();
+    expect(get).not.toHaveBeenCalled();
+    expect(stored().codexNativeCapture!.metadataIntent).toBeDefined();
+    expect(stored().codexNativeCapture!.source.relativePath).toBe(oldPath);
+    expect(kv.requiresWriteRecovery()).toBe(true);
+  });
+  it("preserves detected pending uncertainty for an injected busy reader", async () => {
+    await seed(); await relocate(); const capture = stored().codexNativeCapture!;
+    const digest = metadataAuditDigest(capture);
+    capture.metadataIntent = { version: 1, expectedVersion: "a".repeat(64), previousMetadataDigest: digest,
+      nextMetadataDigest: digest, createdAt: "2026-01-01T00:00:09.000Z" };
+    const pendingVersion = metadataAuditDigest(capture.metadataIntent), before = structuredClone(kv.store), writes = watchWrites();
+    const get = vi.spyOn(kv, "get");
+    const index = vi.fn<IndexReader>(async () => { get.mockClear(); throw new ObservationRecoveryBusyError(); });
+    await expect(metadata({ expectedVersion: pendingVersion }, readCodexWindow, index))
+      .rejects.toMatchObject({ code: "metadata_only_unknown", pendingVersion,
+        message: "Metadata-only source reconciliation outcome is unknown; preserve evidence and do not automatically retry" });
+    expect(index).toHaveBeenCalledOnce(); expect(get).not.toHaveBeenCalled(); noWrites(writes); expect(kv.store).toEqual(before);
+  });
   it("rejects an existing graph write intent before preview with no mutation", async () => {
     await seed(); await relocate();
     kv.store.set(KV.graphWritePlan, new Map([["current", { syntheticPendingIntent: true }]]));
@@ -799,7 +953,9 @@ describe("metadata-only source relocation through the official initializer", () 
       expect(stored().codexNativeCapture!.source.relativePath).toBe(newPath);
       expect(observationBucket()).toEqual(originalRows);
       expect(writeCount()).toBe(writesAtContention);
-      expect(error?.code).toBe("metadata_only_pending");
+      expect(error).toMatchObject({ code: "metadata_only_pending",
+        message: "Metadata-only source and audit are durably confirmed; exact-session intent remains pending finalization; deliberate review is required",
+        pendingVersion: metadataAuditDigest(stored().codexNativeCapture!.metadataIntent!) });
       expect(retryTimer.mock.calls.filter(([, delay]) => delay === 25)).toHaveLength(1);
       expect(state.requiresWriteRecovery()).toBe(false);
     } finally {

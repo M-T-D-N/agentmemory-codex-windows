@@ -1833,6 +1833,7 @@ session storage, flush and audit are separate operations. An error after apply
 may have been sent, a timeout or a generic HTTP failure does not prove that
 nothing changed. Preserve the original attempt and scoped evidence; stop on
 rejection or `UNKNOWN` without automatic re-preview, re-apply, rollback or restore.
+If the service confirms the exact session scope, it can report lock contention before session work began. That response describes this request only. Review any earlier pending intent separately.
 Concurrent scheduler activity and external file changes can leave an attribution
 gap. Neither the reads nor the returned counts establish full historical data
 preservation or explain every difference between visible and canonical counts.
@@ -2231,10 +2232,14 @@ Transport identifiers remain in the retained original, not the query. Automatic
 recall selects by retrieval relevance, then presents selected user originals with
 newer entries first. Candidates are unverified evidence, not established facts.
 
-A moved Codex conversation keeps its canonical session project. Hooks resolve the
-exact native session through the existing scoped API and request native capture
-under that identity; they do not rename the project or submit another legacy
-observation. The hook reports failed, ambiguous or inconsistent ownership lookups. If native registration reveals a different project during a turn, the hook discards recall results previously obtained for the provisional project.
+A moved Codex conversation keeps its registered project. If the hook finds that
+registration at the start of a turn, it uses the registered project for recall
+and native capture. If registration is initially absent, the hook uses the
+project inferred from the working directory for its initial recall and observe
+requests. If observe reports that Codex manages the source, the hook looks up
+the owner again before requesting native capture. When that lookup finds a
+different project or cannot confirm the owner, the hook discards any recall
+results it obtained under the provisional project.
 Previously failed hook jobs require the existing explicit retry with exact native
 turn/content/stored-source correspondence.
 
