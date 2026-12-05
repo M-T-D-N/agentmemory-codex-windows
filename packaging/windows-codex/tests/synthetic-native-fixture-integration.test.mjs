@@ -112,6 +112,96 @@ function scenario(options = {}) {
   return { input, dependencies, calls, files, baseline, observations, scopes, clock, timers, put, stateRows, run: () => runSyntheticNativeOperatingE2e(input, dependencies), advance(ms) { clock.now += ms; for (const [id, timer] of [...timers]) if (timer.at <= clock.now) { timers.delete(id); timer.fn(); } } };
 }
 const captureCalls = s => s.calls.sdk.filter(c => c.id === "mem::codex-source-capture");
+
+test("scoped operating entry checks the natural original and the matching local Qwen event", async t => {
+  for (const fault of [null, "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "graph pending", "missing analyzer", "partial coverage", "wrong provider", "array model", "wrong fingerprint", "different observation"]) {
+    await t.test(fault ?? "matching event", async () => {
+      const s = scenario({ ambient: true, resultRow(result) {
+        if (fault === "partial coverage") result.coverage.nextOffset--;
+        if (fault === "missing analyzer") delete result.analyzer;
+        return result;
+      } });
+      const { config } = s.input;
+      const executionId = fault === "missing execution" ? undefined : fault === "empty execution" ? "" : "00000000-0000-4000-8000-000000000001";
+      const fresh = s.observations[1];
+      const messageId = "synthetic-final", turnId = "synthetic-turn", agentId = "synthetic-user";
+      const sourceKey = hash(JSON.stringify(["codex-native-v1", config.sessionId, "assistant_final", messageId]));
+      fresh.id = "obs_codex_" + sourceKey;
+      fresh.agentId = agentId;
+      fresh.codexSource = { version: 1, kind: "assistant_final", key: sourceKey, nativeMessageId: messageId,
+        timestamp: fresh.timestamp, textDigest: hash(fresh.narrative) };
+      const time = Date.parse(fresh.timestamp) / 1000;
+      const native = { provider: "codex-app-read-thread", synthetic: false, sessionId: config.sessionId, maxOutputCharsPerItem: 1024,
+        turn: { id: turnId, startedAt: time, completedAt: time, status: "completed" },
+        message: { id: messageId, phase: "final_answer", text: fresh.narrative, textTruncated: false } };
+      config.profile = "native-target-with-pretransition-holds-v1";
+      if (fault === "remote engine" || fault === "remote baseline") config.engineUrl = "ws://example.invalid/";
+      if (fault === "remote API") config.apiUrl = "http://example.invalid/agentmemory/";
+      config.nativeEventPin = { session_id: config.sessionId, native_message_id: messageId, native_turn_id: turnId,
+        turn_started_at_epoch_seconds: time, turn_completed_at_epoch_seconds: time, query_sha256: hash(config.query),
+        body_sha256: hash(fresh.narrative), agent_id: agentId, activated_at: "2026-01-01T00:00:00Z",
+        observation_id: fresh.id, project: config.project, executionId };
+      const fetchFixture = s.dependencies.fetch, registerFixture = s.dependencies.registerWorker;
+      s.dependencies.fetch = async (url, init) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/sessions")) return Response.json({ total: 1, sessions: [{ id: config.sessionId, project: config.project, agentId }] });
+        if (path.endsWith("/observations")) return Response.json({ observations: [fresh] });
+        if (path.endsWith("/search") && JSON.parse(init.body).format === "compact") {
+          return Response.json({ format: "compact", truncated: false, results: [{ obsId: fresh.id, sessionId: config.sessionId, project: config.project, sourceKind: "assistant" }] });
+        }
+        if (path.endsWith("/audit")) return Response.json({ entries: [{ functionId: "mem::graph-extract",
+          targetIds: [fault === "different observation" ? "other-id" : fresh.id],
+          timestamp: "2026-02-01T00:00:01Z", details: { sessionId: config.sessionId, project: config.project, semanticCompleted: true,
+            processingCompleted: true, providerRuntime: { provider: fault === "wrong provider" ? "other" : "local-qwen",
+              model: fault === "array model" ? ["synthetic-qwen"] : "synthetic-qwen", fingerprint: fault === "wrong fingerprint" ? "different" : "synthetic-local-provider" } } }] });
+        return fetchFixture(String(url), init);
+      };
+      s.dependencies.registerWorker = async (...args) => {
+        const sdk = await registerFixture(...args);
+        return { ...sdk, async trigger(call, opts) {
+          if (call.function_id === "mem::codex-source-capture") {
+            s.calls.sdk.push({ id: call.function_id });
+            return { sessionId: config.sessionId, status: "caught_up", bytesReadThrough: 10, snapshotBytes: 10, issue: null,
+              sourceHoldCount: 0, unresolvedCaptureCount: 0, indexPending: false, inserted: 0, captured: 0 };
+          }
+          if (fault === "graph pending" && call.function_id === "state::get" && call.payload.scope.startsWith("mem:graph:results:")) return null;
+          return sdk.trigger(call, opts);
+        } };
+      };
+      const result = runNativeOperatingE2e({ mode: fault === "remote baseline" ? "baseline" : "run", executionId, config,
+        nativeInput: [Buffer.from(JSON.stringify({ native, query: config.query }))] }, s.dependencies);
+      if (fault === "missing execution" || fault === "empty execution") {
+        await assert.rejects(result, /execution ID/i);
+        assert.equal(s.calls.connects, 0);
+        assert.equal(s.calls.saved.length, 0);
+      } else if (fault === "remote engine" || fault === "remote API" || fault === "remote baseline") {
+        await assert.rejects(result, /exact loopback endpoints/);
+        assert.equal(s.calls.connects, 0);
+        assert.equal(s.calls.secrets, 0);
+      } else if (fault === "graph pending" || fault === "partial coverage" || fault === "missing analyzer") {
+        await assert.rejects(result, /Ordinary (local extraction|extraction has not covered)/);
+        assert(!s.calls.sdk.some(call => call.id.startsWith("mem::codex-source-")));
+      } else if (fault) {
+        await assert.rejects(result, error => {
+          assert.match(error.message, /No matching post-extraction local Qwen audit/);
+          assert(!JSON.stringify(error.result).includes(config.query));
+          return true;
+        });
+      } else {
+        const record = await result;
+        assert.equal(record.full_native_e2e, "not_qualified");
+        assert.deepEqual(record.stages.qualification.result.natural.automatic_collection.triggered_capture, false);
+        assert.equal(record.stages.qualification.result.localQwen.observationId, fresh.id);
+      }
+      for (const record of s.calls.saved) {
+        assert.equal(record.target.queryDigest, hash(config.query));
+        assert(!Object.hasOwn(record.target, "query"));
+        assert(!JSON.stringify(record).includes(fresh.narrative));
+        assert(!JSON.stringify(record).includes(config.query));
+      }
+    });
+  }
+});
 const scopeConfig = s => ({ scope: { fixture: s.input.fixturePlan.budget.fixture, observed: s.input.fixturePlan.budget.observed, allowedRoot: s.input.fixturePlan.budget.allowedRoot, forbiddenRoots: s.input.fixturePlan.budget.forbiddenRoots }, plan: s.input.fixturePlan.state, deadlineMs: 1000 });
 function stateHarness(options = {}) { const s = scenario(options), reads = []; const reader = createNativeFixtureStateReader(scopeConfig(s), { read(scope) { reads.push(scope); return options.read ? options.read(scope) : s.stateRows(scope); }, now: s.dependencies.now, schedule: s.dependencies.schedule, cancel: s.dependencies.cancel, record: s.dependencies.record }); return { s, reads, reader }; }
 

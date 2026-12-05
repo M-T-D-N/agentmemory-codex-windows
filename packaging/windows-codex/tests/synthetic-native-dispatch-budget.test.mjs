@@ -174,16 +174,20 @@ function nativeScenario(options = {}) {
   const h = harness({ config: cfg, trigger(id) {
     if (options.hang && id.endsWith("capture")) return new Promise(() => {});
     if (id.endsWith("capture")) return { sessionId: options.badCapture ? "wrong" : target.sessionId, status: "caught_up", bytesReadThrough: 10, snapshotBytes: 10, issue: null, sourceHoldCount: 0, unresolvedCaptureCount: 0, indexPending: false, inserted: 0, captured: 0 };
-    if (id.endsWith("discover")) return { unknown: 0, failures: [], reconcileRequired: 0, reconciliation: [], cycleComplete: true };
-    return { unknown: 0, failures: [], captureUnknown: 0, requiresReconciliation: 0, graphFailures: 0, discovery: { disabled: false, unknown: 0, reconcileRequired: 0, failures: [] }, captureCycleComplete: true };
+    if (id.endsWith("discover")) {
+      if (options.discoveryThrows) throw Error("synthetic discovery transport failure");
+      if (options.hangDiscovery) return new Promise(() => {});
+      return options.discovery ?? { unknown: 0, failures: [], reconcileRequired: 0, reconciliation: [], cycleComplete: true };
+    }
+    return options.drain ?? { unknown: 0, failures: [], captureUnknown: 0, requiresReconciliation: 0, graphFailures: 0, discovery: { disabled: false, unknown: 0, reconcileRequired: 0, failures: [] }, captureCycleComplete: true };
   }, request(route) {
-    if (route.startsWith("status")) { statusCalls++; return { status: 200, body: { problems: [], nativeCapture: { issueCount: 0, batch: { workerStartedAt: options.workerChange && statusCalls > 1 ? "2099-01-01T00:00:00Z" : "2026-01-01T00:00:00Z", freshness: "current", cycleComplete: true, observedAt: new Date(Date.now() + 1000).toISOString() } } } }; }
-    if (route === "search") return { status: 200, body: { results: options.badSearch ? [] : [{ project: target.project, sessionId: target.sessionId, observation: { id: target.observationId, project: target.project, sessionId: target.sessionId, codexSource: { key: target.sourceKey }, narrative } }] } };
+    if (route.startsWith("status")) { statusCalls++; return { status: 200, body: { problems: options.problems ?? [], nativeCapture: { issueCount: options.issueCount ?? 0, batch: { workerStartedAt: options.workerChange && statusCalls > 1 || options.workerChangeAt && statusCalls >= options.workerChangeAt ? "2099-01-01T00:00:00Z" : "2026-01-01T00:00:00Z", freshness: "current", cycleComplete: true, observedAt: new Date(Date.now() + 1000).toISOString() } } } }; }
+    if (route === "search") return { status: 200, body: { results: options.badSearch ? [] : [{ project: target.project, sessionId: target.sessionId, observation: { id: target.observationId, project: target.project, sessionId: target.sessionId, codexSource: { key: options.badSourceKey ? "wrong-source" : target.sourceKey }, narrative: options.badNarrative ? "changed text" : narrative } }] } };
     return { status: 200, body: { nodes: [{ id: "node_synthetic" }] } };
   } });
-  const run = () => runNativeCaptureE2e({ target, identity: { sourceCommit: cfg.fixture.sourceCommit, runtime: cfg.fixture.runtime, runtimeHash: "4".repeat(64) }, trigger: h.boundary.trigger, request: h.boundary.request, deadlineMs: options.coreTimeout ? 200 : 10000,
-    verifyAdditional: async () => { if (options.badQualification) throw Error("synthetic qualification refusal"); const response = await h.boundary.request("graph/query", graph(cfg.fixture)); assert.equal(response.body.nodes[0].id, "node_synthetic"); return { synthetic_only: true, preserved: 1 }; },
-    save: async record => { saved.push(structuredClone(record)); return { executionId: record.executionId, resultHash: "a".repeat(64) }; } });
+  const run = () => runNativeCaptureE2e({ profile: options.profile, target: options.emptyTarget ? {} : target, identity: { sourceCommit: cfg.fixture.sourceCommit, runtime: cfg.fixture.runtime, runtimeHash: "4".repeat(64), ...options.identity }, trigger: h.boundary.trigger, request: h.boundary.request, deadlineMs: options.coreTimeout ? 200 : 10000,
+    verifyAdditional: options.noQualification ? undefined : async () => { if (options.badQualification) throw Error("synthetic qualification refusal"); const response = await h.boundary.request("graph/query", graph(cfg.fixture)); assert.equal(response.body.nodes[0].id, "node_synthetic"); return options.qualificationResult ? options.qualificationResult(target) : { synthetic_only: true, preserved: 1 }; },
+    save: async record => { saved.push(structuredClone(record)); return options.badAcknowledgment ? { executionId: "wrong", resultHash: "a".repeat(64) } : { executionId: record.executionId, resultHash: "a".repeat(64) }; } });
   return { h, target, run, saved };
 }
 test("eight prelude captures and original genuine seven-stage code share one cumulative budget", async () => {
@@ -214,4 +218,91 @@ test("scoped discovery and ID rechecks spend the same eight graph calls", async 
   }
   await assert.rejects(async () => h.boundary.request("graph/query", graph(h.cfg.fixture)), /budget_exceeded/);
   assert.equal(h.boundary.snapshot().counts.graph, 8);
+});
+
+const scopedProfile = "native-target-with-pretransition-holds-v1";
+const scopedGraph = target => ({ freshGraph: { status: "verified-extraction", sourceId: target.observationId,
+  sourceKey: target.sourceKey, nodes: ["node_synthetic"], graphEpoch: "generation:synthetic", graphRevision: "b".repeat(64),
+  extraction: { version: 1, id: target.observationId, project: target.project, sessionId: target.sessionId, outcome: "extracted",
+    completedAt: "2026-01-02T00:00:00Z", analyzer: "synthetic-only", graphEpoch: "generation:synthetic", inputDigest: "c".repeat(64),
+    sourceKeyDigest: createHash("sha256").update(target.sourceKey).digest("hex"), coverage: { version: 1, nextOffset: 10, totalLength: 10 } } } });
+const scopedScenario = options => nativeScenario({ profile: scopedProfile, identity: { activationAt: "2026-01-01T00:00:00Z" },
+  qualificationResult: scopedGraph, ...options });
+
+test("explicit scoped execution preserves failed global outputs while actually verifying the target", async () => {
+  const discovery = { unknown: 2, failures: [{ sessionId: "other", error: "unknown" }], reconcileRequired: 1,
+    reconciliation: [{ sessionId: "other", reason: "held" }], cycleComplete: false, originalField: { untouched: true } };
+  const drain = { unknown: 1, failures: [{ sessionId: "other", error: "unresolved" }], captureUnknown: 1,
+    requiresReconciliation: 1, graphFailures: 2, discovery, captureCycleComplete: false };
+  const problems = [{ level: "warn", code: "native-discovery-attention", message: "synthetic raw warning" }];
+  const s = scopedScenario({ discovery, drain, problems, issueCount: 1 });
+  const result = await s.run();
+  assert.equal(result.success, true); assert.equal(result.profile, scopedProfile);
+  assert.equal(result.verificationScope, "scoped_profile_execution"); assert.equal(result.full_native_e2e, "not_qualified");
+  assert.equal(result.targetVerified, true);
+  for (const name of ["worker-start", "capture", "search", "qualification"]) assert.equal(result.stages[name].status, "passed");
+  for (const name of ["discovery", "drain", "status"]) assert.equal(result.stages[name].status, "failed");
+  assert.deepEqual(result.stages.discovery.result, discovery); assert.deepEqual(result.stages.drain.result, drain);
+  assert.deepEqual(result.stages.status.result.problems, problems); assert.equal(result.stages.status.result.nativeCapture.issueCount, 1);
+  assert.equal(s.h.boundary.snapshot().counts.discover, 1); assert.equal(s.h.boundary.snapshot().counts.drain, 1);
+  assert.equal(s.h.boundary.snapshot().counts.search, 1); assert.equal(s.h.boundary.snapshot().counts.graph, 1);
+  assert.equal(s.saved.length, 1); assert.equal(s.saved[0].success, false); assert.equal(s.saved[0].verificationPassed, true);
+  assert.deepEqual(s.saved[0].stages.discovery.result, discovery);
+});
+
+for (const profile of [undefined, "full"]) test("default/full discovery failure still stops before search and qualification: " + profile, async () => {
+  const s = nativeScenario({ profile, discovery: { unknown: 1, failures: [], reconcileRequired: 0, reconciliation: [], cycleComplete: true } });
+  await assert.rejects(s.run(), error => error.result.failedStage === "discovery" && error.result.success === false);
+  assert.equal(s.h.boundary.snapshot().counts.search, 0); assert.equal(s.h.boundary.snapshot().counts.graph, 0);
+  assert.equal(s.saved[0].profile, undefined); assert.equal(s.saved[0].verificationScope, undefined);
+});
+
+test("an incomplete scoped global cycle stays failed and is not repeated or relabelled complete", async () => {
+  const s = scopedScenario({ discovery: { unknown: 0, failures: [], reconcileRequired: 0, reconciliation: [], cycleComplete: false } });
+  const result = await s.run();
+  assert.equal(result.stages.discovery.status, "failed"); assert.equal(result.stages.discovery.result.cycleComplete, false);
+  assert.equal(s.h.boundary.snapshot().counts.discover, 1); assert.equal(result.targetVerified, true);
+});
+
+for (const [option, stage] of [["badCapture", "capture"], ["badSearch", "search"], ["badSourceKey", "search"],
+  ["badNarrative", "search"], ["badQualification", "qualification"], ["discoveryThrows", "discovery"]]) {
+  test("scoped execution cannot mask target or transport failure: " + option, async () => {
+    const s = scopedScenario({ [option]: true });
+    await assert.rejects(s.run(), error => error.result.failedStage === stage && error.result.success === false && error.result.targetVerified === false);
+    assert.equal(s.saved.length, 1); assert.equal(s.saved[0].verificationPassed, undefined);
+  });
+}
+
+for (const edit of [
+  q => { delete q.freshGraph; }, q => { q.freshGraph.status = "not-executed"; }, q => { q.freshGraph.sourceId = "other"; },
+  q => { q.freshGraph.sourceKey = "other"; }, q => { q.freshGraph.nodes = []; },
+  q => { q.freshGraph.extraction.sessionId = "other"; }, q => { q.freshGraph.extraction.inputDigest = ["c".repeat(64)]; },
+  q => { q.freshGraph.extraction.completedAt = "2025-01-01T00:00:00Z"; }, q => { q.freshGraph.extraction.importedGraphVerified = true; },
+  q => { q.freshGraph.extraction.coverage.nextOffset = 9; }, q => { q.freshGraph.extraction.graphEpoch = "other"; },
+]) test("scoped execution rejects incomplete or mismatched fresh graph proof " + edit.toString(), async () => {
+  const s = scopedScenario({ qualificationResult(target) { const q = scopedGraph(target); edit(q); return q; } });
+  await assert.rejects(s.run(), error => error.result.failedStage === "qualification" && error.result.success === false);
+});
+
+test("scoped execution keeps worker restart fatal even during a failed global stage", async () => {
+  const s = scopedScenario({ workerChangeAt: 3, discovery: { unknown: 1, failures: [] } });
+  await assert.rejects(s.run(), error => error.result.failedStage === "discovery" && error.result.success === false);
+  assert.equal(s.h.boundary.snapshot().counts.search, 0); assert.equal(s.h.boundary.snapshot().counts.graph, 0);
+});
+
+test("scoped execution keeps global transport timeout and remote cancellation unconfirmed", async () => {
+  const s = scopedScenario({ hangDiscovery: true, coreTimeout: true });
+  await assert.rejects(s.run(), error => error.result.failedStage === "discovery" && error.result.success === false && /unconfirmed/.test(error.result.remoteCancellation));
+  assert.equal(s.h.boundary.snapshot().counts.search, 0); assert.equal(s.h.boundary.snapshot().counts.graph, 0);
+});
+
+for (const options of [{ noQualification: true }, { emptyTarget: true }, { identity: {} }, { profile: "native-target-with-pretransition-holds-v2" }]) {
+  test("scoped prerequisites cannot dispatch without a target, qualifier, activation or exact profile: " + JSON.stringify(options), async () => {
+    const s = scopedScenario(options); await assert.rejects(s.run()); assert.equal(s.h.calls.length, 0); assert.equal(s.saved.length, 0);
+  });
+}
+
+test("scoped target proof still requires execution-bound storage acknowledgment", async () => {
+  const s = scopedScenario({ badAcknowledgment: true });
+  await assert.rejects(s.run(), error => error.result.success === false && error.result.targetVerified === true && error.result.storageState === "unconfirmed");
 });

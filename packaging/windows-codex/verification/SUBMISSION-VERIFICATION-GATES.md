@@ -2,6 +2,12 @@
 
 > **Published result (2026-11-02):** r269 from `7e66cd75` completed the exact Windows/native/v2/real-Qwen/distribution checks and bounded artifact review. [Final identities, hashes and limits](../../../docs/PREVIEW_19.md#r269-local-qualification-2026-11-02) supersede only those unfinished items in the historical checkpoint below. Public source review, [exact tag-source CI](https://github.com/M-T-D-N/agentmemory-codex-windows/actions/runs/41381747290), [Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) and four downloaded-asset hashes are confirmed. This later documentation-only follow-up has separate commit/CI evidence in the Release; it is not a rebuild or new approval.
 
+## Verifying one native conversation during a global backlog
+
+The operating verifier accepts the explicit profile `native-target-with-pretransition-holds-v1` for a single completed native turn. Supply its event pin in the private run configuration and the original final message through standard input. The verifier checks the original against the stored observation, keyword search and a completed extraction before it triggers any capture, discovery or drain operation. It then queries the linked graph node and checks the local Qwen audit for that observation and extraction.
+
+The receipt records the outcome of each global stage, including failures. A transport error, timeout or worker restart fails the run. A successful target check has `full_native_e2e: "not_qualified"`. The full distribution verifier rejects this receipt even when every observed stage passed. Release acceptance still requires the evidence for the selected distribution profile, including independent evidence for any existing global issues.
+
 ## Historical pre-r269 qualification checkpoint
 
 Role: current-state and conditional runbook. Read this when preparing a submission candidate, not during ordinary runtime use. This document does not authorize execution.

@@ -592,6 +592,9 @@ export function verifyQualificationRecordContract({ manifest, manifestHash, inpu
   assert.equal(windows?.manifest_sha256, manifestHash, 'Windows E2E manifest mismatch');
   for (const scenario of ['fresh_install', 'managed_update', 'restart', 'failure_recovery']) assert.equal(windows[scenario], 'passed', 'Missing or failed Windows E2E scenario');
   assert.equal(native?.success, true, 'Native operating evidence is not confirmed');
+  assert((native.profile === undefined || native.profile === 'full') &&
+    native.verificationScope === undefined && native.full_native_e2e === undefined,
+    'Full qualification requires a full native run');
   assert.equal(native.identity?.sourceCommit, manifest.source_commit, 'Native E2E source mismatch');
   assert.equal(native.identity?.releaseManifestHash, manifestHash, 'Native E2E manifest mismatch');
   assert.equal(native.identity?.runtime, manifest.release_revision, 'Native E2E runtime mismatch');

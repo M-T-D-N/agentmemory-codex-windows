@@ -2,10 +2,23 @@ import assert from "node:assert/strict";
 import { randomUUID, createHash } from "node:crypto";
 
 const integer = value => Number.isSafeInteger(value) && value >= 0;
-export async function runNativeCaptureE2e({ target, identity, trigger, request, save, verifyAdditional, deadlineMs = 120000, executionId = randomUUID() }) {
+export const TARGET_WITH_PRETRANSITION_HOLDS = "native-target-with-pretransition-holds-v1";
+export async function runNativeCaptureE2e({ target, identity, trigger, request, save, verifyAdditional, profile, deadlineMs = 120000, executionId = randomUUID() }) {
+  const scoped = profile === TARGET_WITH_PRETRANSITION_HOLDS;
+  assert(profile === undefined || profile === "full" || scoped, "Unsupported native verification profile");
   assert(target.project && target.sessionId && target.observationId && target.sourceKey && target.narrativeDigest);
   assert(identity.sourceCommit && identity.runtime && identity.runtimeHash);
-  const record = { executionId, startedAt: new Date().toISOString(), identity, target, success: false, stages: {} };
+  if (scoped) {
+    assert.equal(typeof verifyAdditional, "function", "Scoped target qualification is required");
+    assert(Number.isFinite(Date.parse(identity.activationAt)), "Scoped target activation identity is required");
+  }
+  const recordedTarget = scoped ? {
+    project: target.project, sessionId: target.sessionId, observationId: target.observationId,
+    sourceKey: target.sourceKey, narrativeDigest: target.narrativeDigest,
+    queryDigest: createHash("sha256").update(target.query).digest("hex"),
+  } : target;
+  const record = { executionId, startedAt: new Date().toISOString(), identity, target: recordedTarget, success: false, stages: {},
+    ...(scoped ? { profile, verificationScope: "scoped_profile_execution", full_native_e2e: "not_qualified", targetVerified: false } : {}) };
   let active;
   const controller = new AbortController();
   const deadline = Date.now() + deadlineMs;
@@ -33,6 +46,23 @@ export async function runNativeCaptureE2e({ target, identity, trigger, request, 
     return response;
   };
   const observeWorker = async () => checkWorker(await bounded(() => request("status?nativeLimit=100", undefined, { signal: controller.signal }), operationDeadline, "worker status"));
+  const scopedGlobalStep = async (name, work, check) => {
+    let raw, validating = false;
+    try {
+      return await step(name, async () => {
+        raw = structuredClone(await work());
+        await observeWorker();
+        validating = true;
+        check(raw);
+        return raw;
+      });
+    } catch (error) {
+      if (!validating || !(error instanceof assert.AssertionError) || controller.signal.aborted) throw error;
+      record.stages[name] = { ...record.stages[name], status: "failed", completedAt: new Date().toISOString(),
+        result: raw, error: error.message };
+      return raw;
+    }
+  };
   const cycle = async (id, check, complete) => {
     let value;
     do {
@@ -69,12 +99,23 @@ export async function runNativeCaptureE2e({ target, identity, trigger, request, 
       assert.equal(value.issue, null); assert.equal(value.sourceHoldCount, 0); assert.equal(value.unresolvedCaptureCount, 0); assert.equal(value.indexPending, false);
       assert(integer(value.inserted) && integer(value.captured)); await observeWorker(); return value;
     });
-    await step("discovery", () => cycle("mem::codex-source-discover", value => { clean(value); assert.equal(value.reconcileRequired, 0); assert.deepEqual(value.reconciliation, []); }, value => value.cycleComplete === true));
-    await step("drain", () => cycle("mem::codex-source-drain", value => {
+    const checkDiscovery = value => { clean(value); assert.equal(value.reconcileRequired, 0); assert.deepEqual(value.reconciliation, []); };
+    const checkDrain = value => {
       clean(value); assert.equal(value.captureUnknown, 0); assert.equal(value.requiresReconciliation, 0); assert.equal(value.graphFailures, 0);
       assert(value.discovery && value.discovery.disabled !== true); assert.equal(value.discovery.unknown, 0); assert.equal(value.discovery.reconcileRequired, 0);
       if (value.discovery.failures !== undefined) assert.deepEqual(value.discovery.failures, []);
-    }, value => value.captureCycleComplete === true));
+    };
+    if (scoped) {
+      await scopedGlobalStep("discovery", () => trigger("mem::codex-source-discover", {}, { signal: controller.signal }), value => {
+        checkDiscovery(value); assert.equal(value.cycleComplete, true, "Global discovery cycle incomplete");
+      });
+      await scopedGlobalStep("drain", () => trigger("mem::codex-source-drain", {}, { signal: controller.signal }), value => {
+        checkDrain(value); assert.equal(value.captureCycleComplete, true, "Global capture cycle incomplete");
+      });
+    } else {
+      await step("discovery", () => cycle("mem::codex-source-discover", checkDiscovery, value => value.cycleComplete === true));
+      await step("drain", () => cycle("mem::codex-source-drain", checkDrain, value => value.captureCycleComplete === true));
+    }
     await step("search", async () => {
       const response = await request("search", { project: target.project, query: target.query, format: "full", limit: 10, trackAccess: false }, { signal: controller.signal });
       assert.equal(response.status, 200); assert(Array.isArray(response.body.results));
@@ -85,17 +126,43 @@ export async function runNativeCaptureE2e({ target, identity, trigger, request, 
       assert.equal(createHash("sha256").update(JSON.stringify(found.observation.narrative)).digest("hex"), target.narrativeDigest);
       await observeWorker(); return { observationId: found.observation.id, sourceKey: found.observation.codexSource.key };
     });
-    await step("status", async () => {
+    const readStatus = async () => {
       const response = await request("status?nativeLimit=100", undefined, { signal: controller.signal }); checkWorker(response);
-      const value = response.body; assert(Array.isArray(value.problems));
+      return response.body;
+    };
+    const checkStatus = value => {
+      assert(Array.isArray(value.problems));
       assert(!value.problems.some(problem => ["warn", "error"].includes(problem.level)), "Actionable diagnostic failure");
       assert.equal(value.nativeCapture.issueCount, 0); assert.equal(value.nativeCapture.batch.freshness, "current");
       assert.equal(typeof value.nativeCapture.batch.cycleComplete, "boolean");
       assert.equal(record.stages.drain.result.captureCycleComplete, true);
       assert(Date.parse(value.nativeCapture.batch.observedAt) >= Date.parse(record.startedAt), "Old collection cycle");
-      return value;
+    };
+    if (scoped) await scopedGlobalStep("status", readStatus, checkStatus);
+    else await step("status", async () => { const value = await readStatus(); checkStatus(value); return value; });
+    if (verifyAdditional) await step("qualification", async () => {
+      const result = await verifyAdditional({ signal: controller.signal, observeWorker });
+      if (scoped) {
+        const fresh = result?.freshGraph, extraction = fresh?.extraction;
+        assert(fresh?.status === "verified-extraction" && fresh.sourceId === target.observationId && fresh.sourceKey === target.sourceKey,
+          "Scoped target fresh graph source proof is required");
+        assert(Array.isArray(fresh.nodes) && fresh.nodes.length > 0 && fresh.nodes.every(node => typeof node === "string" && node.length > 0),
+          "Scoped target linked graph nodes are required");
+        assert(typeof fresh.graphEpoch === "string" &&
+          typeof fresh.graphRevision === "string" && /^[a-f0-9]{64}$/.test(fresh.graphRevision) && extraction?.graphEpoch === fresh.graphEpoch,
+          "Scoped target active graph generation is unverified");
+        assert(extraction?.version === 1 && extraction.id === target.observationId && extraction.project === target.project &&
+          extraction.sessionId === target.sessionId && extraction.outcome === "extracted" && extraction.importedGraphVerified === undefined &&
+          extraction.sourceKeyDigest === createHash("sha256").update(target.sourceKey).digest("hex") &&
+          typeof extraction.inputDigest === "string" && /^[a-f0-9]{64}$/.test(extraction.inputDigest) && typeof extraction.analyzer === "string" && extraction.analyzer.length > 0 &&
+          Date.parse(extraction.completedAt) >= Date.parse(identity.activationAt), "Scoped target fresh extraction identity is unverified");
+        if (extraction.coverage !== undefined) assert(extraction.coverage?.version === 1 && integer(extraction.coverage.totalLength) &&
+          extraction.coverage.totalLength > 0 && extraction.coverage.nextOffset === extraction.coverage.totalLength,
+          "Scoped target extraction input coverage is incomplete");
+      }
+      await observeWorker(); return result;
     });
-    if (verifyAdditional) await step("qualification", async () => { const result = await verifyAdditional({ signal: controller.signal, observeWorker }); await observeWorker(); return result; });
+    if (scoped) record.targetVerified = true;
     record.verificationPassed = true; record.exitCode = null; record.storageState = "unconfirmed";
   } catch (error) {
     record.success = false; record.exitCode = 1; record.failedStage = active;

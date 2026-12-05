@@ -4,7 +4,8 @@ import { readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { resolve, join, relative, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
-import { runNativeCaptureE2e } from "./native-capture-e2e.mjs";
+import { TARGET_WITH_PRETRANSITION_HOLDS, runNativeCaptureE2e } from "./native-capture-e2e.mjs";
+import { readNativeEvent, readPinnedNativeEventInput, boundedEventJson } from "./native-event-read.mjs";
 import { saveUnconfirmedEvidence } from "./native-evidence-store.mjs";
 import { stripCodexAmbientUiBlocks } from "../hooks/codex-visibility.mjs";
 import { createNativeDispatchBudget, MAX_NATIVE_GRAPH_REQUESTS, validateNativeFixture } from "./native-dispatch-budget.mjs";
@@ -130,8 +131,26 @@ function nativeGraphInput(source, project, sessionId, sourceId) {
   return { sourceKeyDigest: hash(source.codexSource.key), inputDigest: hash(JSON.stringify({ version: 1, sessionId, ...projection })),
     totalLength: JSON.stringify(projection).length };
 }
-async function executeOperating({ mode, config, executionId }, dependencies, fixturePlan = null) {
+async function executeOperating({ mode, config, executionId, nativeInput }, dependencies, fixturePlan = null) {
   const { readFile, writeFile, registerWorker, fetch, save, secret } = dependencies;
+  const scoped = config.profile === TARGET_WITH_PRETRANSITION_HOLDS;
+  assert(config.profile === undefined || config.profile === "full" || scoped, "Unsupported operating qualification profile");
+  let scopedApi;
+  if (scoped) {
+    scopedApi = new URL(config.apiUrl ?? "http://127.0.0.1:3111/agentmemory/");
+    const engine = new URL(config.engineUrl ?? "ws://127.0.0.1:49134");
+    for (const [url, protocol, path] of [[scopedApi, "http:", "/agentmemory/"], [engine, "ws:", "/"]]) {
+      assert(url.protocol === protocol && ["127.0.0.1", "[::1]"].includes(url.hostname) && url.href === url.origin + path,
+        "Scoped operating verification requires exact loopback endpoints");
+    }
+    if (mode === "run") {
+      assert(typeof executionId === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(executionId),
+        "An explicit execution ID is required for the scoped run");
+      assert(!fixturePlan && config.requireFreshGraph === true && nativeInput, "A fresh native original is required for the scoped run");
+      assert(config.nativeEventPin?.session_id === config.sessionId && config.nativeEventPin.project === config.project &&
+        config.nativeEventPin.executionId === executionId, "Native event pin does not match the requested execution");
+    }
+  }
   const json = async path => JSON.parse(await readFile(path, "utf8"));
   let sdk, budget, stateReader, rawRequest;
   try {
@@ -166,7 +185,7 @@ async function executeOperating({ mode, config, executionId }, dependencies, fix
       verifierHash: hash(await readFile(new URL("./native-capture-e2e.mjs", import.meta.url))), operatingWrapperHash: hash(await readFile(new URL(import.meta.url))), activationAt: installed.verified_at_utc,
       gitHead: { status: "not-queried", reason: "Qualified release identity verified by installed manifest and payload bytes" } };
     rawRequest = async (route, body, { signal } = {}) => {
-      const response = await fetch((config.apiUrl ?? "http://127.0.0.1:3111/agentmemory/") + route, { method: body ? "POST" : "GET", headers: { authorization: "Bearer " + secret(), "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000) });
+      const response = await fetch((config.apiUrl ?? "http://127.0.0.1:3111/agentmemory/") + route, { method: body ? "POST" : "GET", ...(scoped ? { redirect: "error" } : {}), headers: { authorization: "Bearer " + secret(), "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000) });
       return { status: response.status, body: await response.json() };
     };
     if (fixturePlan) {
@@ -174,9 +193,47 @@ async function executeOperating({ mode, config, executionId }, dependencies, fix
       assert.equal(identity.releaseManifestHash, fixturePlan.budget.fixture.releaseManifestHash);
     }
     const request = budget?.request ?? rawRequest;
-    for (let n = 0; n < 8; n++) { const value = await trigger("mem::codex-source-capture", { project: config.project, sessionId: config.sessionId }); assert(!value.issue); if (value.status === "caught_up") break; }
-    const observations = await rows("mem:obs:" + config.sessionId);
-    const row = observations.filter(row => row.codexSource && row.narrative.includes(config.query)).sort((a, b) => b.timestamp.localeCompare(a.timestamp))[0];
+    let observations, row, natural, naturalExtraction;
+    if (scoped) {
+      const pin = config.nativeEventPin;
+      assert.equal(pin.activated_at, identity.activationAt, "Native original belongs to a different activation");
+      const { native, query } = await readPinnedNativeEventInput(nativeInput, pin);
+      assert.equal(query, config.query, "Native verification query differs");
+      const canonicalGet = (scope, key) => sdk.trigger({ function_id: "state::get", payload: { scope, key } }, { signal: AbortSignal.timeout(20000) });
+      natural = await readNativeEvent({ native, query, project: config.project, sessionId: config.sessionId,
+        agentId: pin.agent_id, activatedAt: identity.activationAt }, { canonicalGet, request: async ({ method, path, body }) => {
+        const response = await fetch(new URL(path, scopedApi.origin), { method, redirect: "error", signal: AbortSignal.timeout(60000),
+          headers: { authorization: "Bearer " + secret(), ...(body ? { "content-type": "application/json" } : {}) },
+          ...(body ? { body: JSON.stringify(body) } : {}) });
+        return boundedEventJson(response);
+      } });
+      const id = "obs_codex_" + natural.native_original.source_key;
+      assert.equal(id, pin.observation_id, "Natural observation differs from the event pin");
+      assert(id !== config.existingGraphObservationId, "Fresh and preserved graph samples require distinct native observations");
+      row = await canonicalGet("mem:obs:" + config.sessionId, id);
+      assert(row?.codexSource?.key === natural.observation.source_key && hash(row.narrative) === natural.observation.body_sha256,
+        "Natural observation changed before qualification");
+      // Discovery and drain can schedule graph work. The sample must already be complete before either can run.
+      const expected = nativeGraphInput(row, config.project, config.sessionId, id);
+      naturalExtraction = await canonicalGet("mem:graph:results:" + config.sessionId, id);
+      assert(naturalExtraction?.version === 1 && naturalExtraction.id === id && naturalExtraction.project === config.project &&
+        naturalExtraction.sessionId === config.sessionId && naturalExtraction.outcome === "extracted" &&
+        naturalExtraction.importedGraphVerified === undefined && naturalExtraction.sourceKeyDigest === expected.sourceKeyDigest &&
+        naturalExtraction.inputDigest === expected.inputDigest && typeof naturalExtraction.graphEpoch === "string" &&
+        typeof naturalExtraction.analyzer === "string" && naturalExtraction.analyzer.length > 0 &&
+        Date.parse(naturalExtraction.completedAt) >= Date.parse(row.timestamp) &&
+        Date.parse(naturalExtraction.completedAt) <= Date.now(), "Ordinary local extraction of the exact source has not been observed");
+      if (naturalExtraction.coverage !== undefined) {
+        assert(naturalExtraction.coverage?.version === 1 && naturalExtraction.coverage.totalLength === expected.totalLength &&
+          naturalExtraction.coverage.nextOffset === expected.totalLength, "Ordinary extraction has not covered the full input");
+      }
+      observations = [row, await canonicalGet("mem:obs:" + config.sessionId, config.existingGraphObservationId)];
+      assert(observations[1], "Preserved graph observation missing");
+    } else {
+      for (let n = 0; n < 8; n++) { const value = await trigger("mem::codex-source-capture", { project: config.project, sessionId: config.sessionId }); assert(!value.issue); if (value.status === "caught_up") break; }
+      observations = await rows("mem:obs:" + config.sessionId);
+      row = observations.filter(row => row.codexSource && row.narrative.includes(config.query)).sort((a, b) => b.timestamp.localeCompare(a.timestamp))[0];
+    }
     assert(row, "Actual requested native source has not been collected");
     const verifyAdditional = async ({ signal, observeWorker }) => {
       const baseline = await json(config.baselinePath); let preserved = 0;
@@ -251,9 +308,31 @@ async function executeOperating({ mode, config, executionId }, dependencies, fix
       for (const evidence of [preservedGraph, freshGraph].filter(Boolean)) {
         Object.assign(evidence, await active.confirm(evidence.sourceId, selected.get(evidence.sourceId)));
       }
-      return { preserved, authenticationPreserved: true, existingGraph: preservedGraph, freshGraph: freshGraph ?? { status: "not-executed", reason: "Qwen startup not authorized" } };
+      let localQwen;
+      if (scoped) {
+        const params = new URLSearchParams({ operation: "observe", q: row.id, dateFrom: identity.activationAt, limit: "100" });
+        const { status, body } = await request("audit?" + params, undefined, { signal });
+        assert.equal(status, 200, "Qwen audit query failed");
+        const extraction = freshGraph.extraction;
+        for (const key of ["completedAt", "analyzer", "inputDigest", "sourceKeyDigest", "graphEpoch"]) {
+          assert.equal(extraction[key], naturalExtraction[key], "Observed extraction changed during qualification");
+        }
+        const completedAt = Date.parse(extraction.completedAt);
+        assert(completedAt >= Date.parse(natural.observation.timestamp), "Graph extraction predates its original");
+        const audit = body.entries?.find(entry => entry.functionId === "mem::graph-extract" && Array.isArray(entry.targetIds) &&
+          entry.targetIds.includes(row.id) && entry.details?.sessionId === config.sessionId && entry.details.project === config.project &&
+          entry.details.semanticCompleted === true && entry.details.processingCompleted === true && !entry.details.semanticError &&
+          entry.details.providerRuntime?.provider === "local-qwen" && entry.details.providerRuntime.fingerprint === extraction.analyzer &&
+          typeof entry.details.providerRuntime.model === "string" && /qwen/i.test(entry.details.providerRuntime.model) &&
+          Date.parse(entry.timestamp) >= completedAt && Date.parse(entry.timestamp) <= Date.now());
+        assert(audit, "No matching post-extraction local Qwen audit for the native observation");
+        localQwen = { provider: "local-qwen", analyzer: extraction.analyzer, model: audit.details.providerRuntime.model,
+          auditedAt: audit.timestamp, completedAt: extraction.completedAt, observationId: row.id };
+      }
+      return { preserved, authenticationPreserved: true, existingGraph: preservedGraph, freshGraph: freshGraph ?? { status: "not-executed", reason: "Qwen startup not authorized" },
+        ...(scoped ? { natural, localQwen } : {}) };
     };
-    const result = await runNativeCaptureE2e({ executionId, deadlineMs: config.deadlineMs ?? 300000, identity,
+    const result = await runNativeCaptureE2e({ executionId, profile: config.profile, deadlineMs: config.deadlineMs ?? 300000, identity,
       target: { project: config.project, sessionId: config.sessionId, observationId: row.id, sourceKey: row.codexSource.key, query: config.query, narrativeDigest: hash(JSON.stringify(row.narrative)) }, trigger, request, verifyAdditional,
       save: (record, context) => save(config.evidenceRoot, record, context) });
     return fixturePlan ? { result, budget: budget.snapshot(), stateReads: stateReader.snapshot(), actualFixtureExecutionAllowed: false, physicalOwnershipProven: false, durableOnceOnlyProven: false, workerSchedulerModelRequestsBounded: false } : result;
@@ -271,7 +350,8 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const [mode, configPath, executionId] = process.argv.slice(2);
   try {
     const config = JSON.parse(await readFile(configPath, "utf8"));
-    const result = await runNativeOperatingE2e({ mode, config, executionId });
+    const result = await runNativeOperatingE2e({ mode, config, executionId,
+      ...(mode === "run" && config.profile === TARGET_WITH_PRETRANSITION_HOLDS ? { nativeInput: process.stdin } : {}) });
     console.log(mode === "baseline" ? JSON.stringify(result) : "NATIVE_EVIDENCE " + JSON.stringify(result.storage));
   } catch (error) { console.error(JSON.stringify({ error: error.message, result: error.result ?? null })); process.exitCode = 1; }
 }
