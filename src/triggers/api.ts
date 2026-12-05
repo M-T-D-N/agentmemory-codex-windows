@@ -1,4 +1,5 @@
 import { parseExportOptions } from "../functions/export-options.js";
+import { isSourceIndexCwdMismatch, SOURCE_INDEX_CWD_MISMATCH_REASON } from "../functions/codex-source-index.js";
 import { NativeSourceLifecycle, type WorkerShutdownStatus } from "../shutdown.js";
 import {
   attachCodexCaptureBatch,
@@ -1483,7 +1484,8 @@ function registerApiRoutes(
           } });
           return { status_code: 200, body: result };
         } catch (error) {
-          if (body.action === "locate-source") return { status_code: 409, body: { success: false, error: "Source index lookup unavailable or scope denied" } };
+          if (body.action === "locate-source") return { status_code: 409, body: { success: false, error: "Source index lookup unavailable or scope denied",
+            ...(isSourceIndexCwdMismatch(error) ? { reason: SOURCE_INDEX_CWD_MISMATCH_REASON } : {}) } };
           return { status_code: 409, body: { success: false, error: error instanceof Error ? error.message : "Owner reconciliation failed" } };
         }
       }

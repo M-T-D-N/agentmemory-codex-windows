@@ -1,3 +1,4 @@
+import { InvocationError } from "iii-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs/promises";
 import { join, sep } from "node:path";
@@ -144,10 +145,143 @@ describe("authenticated exact source-index metadata lookup", () => {
       const read = vi.spyOn(fs, "readdir");
       expect(await call()).toMatchObject({ status_code: 409 }); expect(read).not.toHaveBeenCalled();
     });
-  it("rejects an indexed cwd from another project without revealing it", async () => {
+  it("scoped cwd reason rejects a stable owned mismatch without reading the source or revealing private metadata", async () => {
     index({ cwd: join(root, "private-other-project") });
-    expect(await call()).toEqual({ status_code: 409, body: { success: false, error: "Source index lookup unavailable or scope denied" } });
+    const store = structuredClone(kv.store), bytes = await fs.readFile(dbPath);
+    const writes = [vi.spyOn(kv, "set"), vi.spyOn(kv, "update"), vi.spyOn(kv, "delete"), vi.spyOn(kv, "list")];
+    const open = vi.spyOn(fs, "open").mockRejectedValue(Error("Source body forbidden"));
+    const actual = (await vi.importActual<typeof fs>("node:fs/promises")).lstat;
+    const stat = vi.spyOn(fs, "lstat").mockImplementation((async (path: string) => {
+      if (/rollout-synthetic\.jsonl/.test(String(path))) throw Error("Source existence forbidden");
+      return actual(path);
+    }) as typeof fs.lstat);
+    const result = await call();
+    expect(result).toEqual({ status_code: 409, body: { success: false, error: "Source index lookup unavailable or scope denied",
+      reason: "native_source_index_cwd_mismatch" } });
+    for (const value of [root, "private-other-project", sourcePath, "synthetic-owner", "SYNTHETIC_PRIVATE"]) expect(JSON.stringify(result)).not.toContain(value);
+    expect(open).not.toHaveBeenCalled(); expect(stat.mock.calls.every(([path]) => !String(path).includes("rollout-synthetic"))).toBe(true);
+    for (const write of writes) expect(write).not.toHaveBeenCalled();
+    expect(kv.store).toEqual(store); expect(await fs.readFile(dbPath)).toEqual(bytes);
   });
+  // Model the documented decoded invocation error with the public constructor.
+  // This is a transport-shape mock, not a real RPC or SDK serializer execution.
+  function useInvocationErrorTransportMock(options: { functionId?: string; code?: string; plainShape?: boolean } = {}) {
+    const handler = sdk.fns.get("mem::codex-source-index")!;
+    sdk.fns.set("mem::codex-source-index", async input => {
+      try { return await handler(input); }
+      catch (error) {
+        const shape = { code: options.code ?? "invocation_failed", message: error instanceof Error ? error.message : String(error),
+          function_id: "functionId" in options ? options.functionId : "mem::codex-source-index",
+          stacktrace: error instanceof Error ? error.stack : undefined };
+        if (options.plainShape) throw { ...shape, message: `${shape.code}: ${shape.message}` };
+        throw new InvocationError(shape);
+      }
+    });
+  }
+  const genericDenied = { status_code: 409, body: { success: false, error: "Source index lookup unavailable or scope denied" } };
+  it("scoped cwd reason recognizes the documented InvocationError shape and keeps the lookup rejected", async () => {
+    index({ cwd: join(root, "private-other-project") }); useInvocationErrorTransportMock();
+    const before = structuredClone(kv.store);
+    const writes = [vi.spyOn(kv, "set"), vi.spyOn(kv, "update"), vi.spyOn(kv, "delete")];
+    await expect(sdk.trigger("mem::codex-source-index", request)).rejects.toMatchObject({
+      name: "InvocationError", code: "invocation_failed", function_id: "mem::codex-source-index",
+      message: "invocation_failed: native_source_index_cwd_mismatch", stacktrace: undefined });
+    expect(await call()).toEqual({ ...genericDenied, body: { ...genericDenied.body, reason: "native_source_index_cwd_mismatch" } });
+    for (const write of writes) expect(write).not.toHaveBeenCalled(); expect(kv.store).toEqual(before);
+  });
+  it("scoped cwd reason transport-shape mock preserves a successful lookup", async () => {
+    useInvocationErrorTransportMock(); const before = structuredClone(kv.store);
+    expect(await call()).toMatchObject({ status_code: 200, body: { status: "indexed", readOnly: true } });
+    expect(kv.store).toEqual(before);
+  });
+  it.each(["other-function", "missing-function", "other-code", "plain-shape"])(
+    "scoped cwd reason stays generic for an untrusted invocation shape: %s", async kind => {
+      index({ cwd: join(root, "private-other-project") });
+      useInvocationErrorTransportMock(kind === "other-function" ? { functionId: "mem::other" }
+        : kind === "missing-function" ? { functionId: undefined }
+        : kind === "other-code" ? { code: "TIMEOUT" } : { plainShape: true });
+      const before = structuredClone(kv.store);
+      expect(await call()).toEqual(genericDenied); expect(kv.store).toEqual(before);
+    });
+  it.each(["unregistered", "owner", "project", "excluded"])("scoped cwd reason stays generic outside verified ownership: %s", async kind => {
+    index({ cwd: join(root, "private-other-project") });
+    const row = await kv.get<any>(KV.sessions, request.sessionId);
+    if (kind === "unregistered") await kv.delete(KV.sessions, request.sessionId);
+    else await kv.set(KV.sessions, request.sessionId, { ...row,
+      ...(kind === "owner" ? { agentId: "other" } : kind === "project" ? { project: "other" } : { captureExcluded: true }) });
+    useInvocationErrorTransportMock(); const writes = [vi.spyOn(kv, "set"), vi.spyOn(kv, "update"), vi.spyOn(kv, "delete")];
+    expect(await call()).toEqual(genericDenied);
+    for (const write of writes) expect(write).not.toHaveBeenCalled();
+  });
+  it.each(["owner", "project", "cwd", "status", "updatedAt", "cursor", "source", "intent"])(
+    "scoped cwd reason stays generic when canonical state changes: %s", async kind => {
+      index({ cwd: join(root, "private-other-project") });
+      const get = kv.get; let reads = 0;
+      vi.spyOn(kv, "get").mockImplementation(async (scope, key) => {
+        const row = await get<any>(scope, key);
+        if (scope !== KV.sessions || ++reads !== 2) return row;
+        const next = structuredClone(row);
+        if (kind === "owner") next.agentId = "other";
+        if (kind === "project") next.project = "other";
+        if (kind === "cwd") next.cwd = join(root, "changed");
+        if (kind === "status") next.status = "completed";
+        if (kind === "updatedAt") next.updatedAt = "2026-01-01T00:00:00Z";
+        if (kind === "cursor") next.codexNativeCapture.cursor = { version: 1, fileIdentity: "1:2" };
+        if (kind === "source") next.codexNativeCapture.source.relativePath = "sessions/rollout-changed.jsonl";
+        if (kind === "intent") next.codexNativeCapture.metadataIntent = { version: 1 };
+        return next;
+      });
+      useInvocationErrorTransportMock(); expect(await call()).toEqual(genericDenied);
+    });
+  it.each(["cwd", "path", "id", "pagination"])("scoped cwd reason stays generic when the exact index binding changes: %s", async kind => {
+    const entry = { status: "candidate", sessionId: request.sessionId, sourcePath, cwd: identity.canonicalCodexCwd(join(root, "private-other-project")),
+      source: "vscode", threadSource: "user", createdAt: "1970-01-01T00:00:01.000Z", updatedAt: "1970-01-01T00:00:02.000Z", archived: true };
+    const page = { version: 5, entries: [entry], nextAfterId: null, checkedAt: "1970-01-01T00:00:03.000Z" }; let reads = 0;
+    const reader = async () => { reads++; const next = structuredClone(page);
+      if (reads === 2) {
+        if (kind === "cwd") next.entries[0].cwd = identity.canonicalCodexCwd(root);
+        if (kind === "path") next.entries[0].sourcePath = "sessions/rollout-changed.jsonl";
+        if (kind === "id") next.entries[0].sessionId = "other";
+        if (kind === "pagination") next.nextAfterId = "other" as never;
+      } return next;
+    };
+    sdk.fns.set("mem::codex-source-index", () => lookupCodexSourceIndex(kv as never, request,
+      { sourceRoot: root, agentId: "synthetic-owner" }, undefined, reader as unknown as typeof readCodexThreadIndex));
+    useInvocationErrorTransportMock(); expect(await call()).toEqual(genericDenied); expect(reads).toBe(2);
+  });
+  it.each(["raw", "wrapped", "getter", "prior-owned-error"])("scoped cwd reason rejects dependency errors imitating its wire marker: %s", async kind => {
+    let error: unknown = Error("native_source_index_cwd_mismatch");
+    if (kind === "wrapped") error = new InvocationError({ code: "invocation_failed", function_id: "mem::codex-source-index", message: "native_source_index_cwd_mismatch" });
+    if (kind === "getter") { error = Error("unused"); Object.defineProperty(error, "message", { get: () => "native_source_index_cwd_mismatch" }); }
+    if (kind === "prior-owned-error") {
+      index({ cwd: join(root, "private-other-project") });
+      try { await lookupCodexSourceIndex(kv as never, request, { sourceRoot: root, agentId: "synthetic-owner" }); } catch (caught) { error = caught; }
+    }
+    vi.spyOn(kv, "get").mockRejectedValue(error); useInvocationErrorTransportMock();
+    expect(await call()).toEqual(genericDenied);
+    await expect(sdk.trigger("mem::codex-source-index", request)).rejects.not.toHaveProperty("message", "invocation_failed: native_source_index_cwd_mismatch");
+  });
+
+  it("returns a generic scope denial when a dependency rejects with a plain object", async () => {
+    vi.spyOn(kv, "get").mockRejectedValue({ message: "unexpected dependency result" });
+    await expect(lookupCodexSourceIndex(kv as never, request, { sourceRoot: root, agentId: "synthetic-owner" }))
+      .rejects.toThrow("Source index scope denied");
+  });
+
+  it("honors cancellation while confirming the last session read", async () => {
+    index({ cwd: join(root, "other-project") });
+    const controller = new AbortController();
+    const get = kv.get;
+    let reads = 0;
+    vi.spyOn(kv, "get").mockImplementation(async (scope, key) => {
+      const row = await get(scope, key);
+      if (scope === KV.sessions && ++reads === 2) controller.abort();
+      return row;
+    });
+    await expect(lookupCodexSourceIndex(kv as never, request, { sourceRoot: root, agentId: "synthetic-owner" }, controller.signal))
+      .rejects.toThrow("Native source shutdown requested");
+  });
+
   it("does not return another session when the exact ID is absent", async () => {
     index({ id: "other-session" });
     expect(await call()).toMatchObject({ status_code: 200, body: { status: "not_indexed" } });

@@ -1,4 +1,5 @@
 import { CodexReadBudget } from "../replay/codex-read-budget.js";
+import { InvocationError } from "iii-sdk";
 import { throwIfNativeSourceStopping } from "../shutdown.js";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
@@ -165,9 +166,50 @@ export async function readCodexThreadIndex(sourceRoot: string, input: CodexThrea
     nextAfterId: hasMore ? entries.at(-1)!.sessionId : null };
 }
 
+export const SOURCE_INDEX_CWD_MISMATCH_REASON = "native_source_index_cwd_mismatch";
+const cwdMismatchErrors = new WeakSet<object>();
+const localCwdMismatch = (error: unknown) => typeof error === "object" && error !== null && cwdMismatchErrors.has(error);
+export function isSourceIndexCwdMismatch(error: unknown): boolean {
+  if (localCwdMismatch(error)) return true;
+  try {
+    return error instanceof InvocationError &&
+      Object.getOwnPropertyDescriptor(error, "code")?.value === "invocation_failed" &&
+      Object.getOwnPropertyDescriptor(error, "function_id")?.value === "mem::codex-source-index" &&
+      Object.getOwnPropertyDescriptor(error, "message")?.value === `invocation_failed: ${SOURCE_INDEX_CWD_MISMATCH_REASON}`;
+  } catch { return false; }
+}
+
 /** Exact, scoped metadata lookup. It never opens a rollout or authorizes capture/repair. */
 export async function lookupCodexSourceIndex(kv: StateKV, input: { project?: unknown; sessionId?: unknown },
   managed: { sourceRoot: string; agentId: string }, signal?: AbortSignal, readIndex: typeof readCodexThreadIndex = readCodexThreadIndex) {
+  let ownedMismatch: Error | undefined;
+  try {
+    return await lookupScopedSourceIndex(kv, input, managed, signal, readIndex, () => {
+      ownedMismatch = Error(SOURCE_INDEX_CWD_MISMATCH_REASON);
+      ownedMismatch.stack = undefined;
+      return ownedMismatch;
+    });
+  } catch (error) {
+    if (ownedMismatch && error === ownedMismatch) cwdMismatchErrors.add(ownedMismatch);
+    else {
+      // This SDK preserves only a fixed invocation_failed message. An unrelated
+      // dependency error (including a prior call's error) must not mimic it.
+      try {
+        if (!(error instanceof Error)) throw Error("Source index scope denied");
+        const message = Object.getOwnPropertyDescriptor(error, "message");
+        if (!message || !("value" in message) || typeof message.value !== "string" ||
+            [SOURCE_INDEX_CWD_MISMATCH_REASON, `invocation_failed: ${SOURCE_INDEX_CWD_MISMATCH_REASON}`].includes(message.value)) {
+          throw Error("Source index scope denied");
+        }
+      } catch { throw Error("Source index scope denied"); }
+    }
+    throw error;
+  }
+}
+
+async function lookupScopedSourceIndex(kv: StateKV, input: { project?: unknown; sessionId?: unknown },
+  managed: { sourceRoot: string; agentId: string }, signal: AbortSignal | undefined,
+  readIndex: typeof readCodexThreadIndex, cwdMismatch: () => Error) {
   if (!identifier(input.project) || !identifier(input.sessionId) || !identifier(managed.agentId)) {
     throw Error("Exact project, session and managed agent are required");
   }
@@ -182,17 +224,20 @@ export async function lookupCodexSourceIndex(kv: StateKV, input: { project?: unk
       cursorReason: state?.cursorDiagnostic?.reason,
       ...(state?.metadataIntent !== undefined ? { pendingMetadataVersion: metadataAuditDigest(state.metadataIntent) } : {}) });
   };
-  const before = scope(await kv.get<Session>(KV.sessions, sessionId));
+  const initial = await kv.get<Session>(KV.sessions, sessionId);
+  const before = scope(initial), initialSession = structuredClone(initial);
   const page = await readIndex(managed.sourceRoot, { sessionId, limit: 1, metadataOnly: true, signal });
   const indexed = structuredClone({ version: page.version, entries: page.entries, nextAfterId: page.nextAfterId });
   const entry = page.entries[0];
   const base = { readOnly: true as const, sessionId, project, checkedAt: page.checkedAt,
     evidence: "index_and_file_metadata_only" as const, contentIdentityVerified: false as const };
-  const unchanged = async () => {
+  const unchanged = async (entireSession = false) => {
     throwIfNativeSourceStopping(signal);
     const after = await readIndex(managed.sourceRoot, { sessionId, limit: 1, metadataOnly: true, signal });
     if (!isDeepStrictEqual(indexed, { version: after.version, entries: after.entries, nextAfterId: after.nextAfterId })) throw Error("Source index binding changed");
-    if (!isDeepStrictEqual(before, scope(await kv.get<Session>(KV.sessions, sessionId)))) throw Error("Source index scope changed");
+    const current = await kv.get<Session>(KV.sessions, sessionId);
+    throwIfNativeSourceStopping(signal);
+    if (!isDeepStrictEqual(before, scope(current)) || entireSession && !isDeepStrictEqual(initialSession, current)) throw Error("Source index scope changed");
   };
   const captureMetadata = (files?: { jsonl: boolean; zstd: boolean }, recordedPath?: string, indexedPath?: string) => {
     let hasContinuation: boolean | null = null;
@@ -231,7 +276,13 @@ export async function lookupCodexSourceIndex(kv: StateKV, input: { project?: unk
     await unchanged();
     return { ...base, status: entry?.status ?? "not_indexed", ...(entry && { reason: entry.reason }), captureMetadata: captureMetadata() };
   }
-  if (entry.sessionId !== sessionId || entry.cwd !== before.cwd) throw Error("Source index scope denied");
+  if (entry.sessionId !== sessionId) throw Error("Source index scope denied");
+  if (entry.cwd !== before.cwd) {
+    if (page.entries.length !== 1 || page.nextAfterId !== null || typeof entry.cwd !== "string" ||
+        canonicalCodexCwd(entry.cwd) !== entry.cwd) throw Error("Source index scope denied");
+    await unchanged(true);
+    throw cwdMismatch();
+  }
   const present = async (suffix: string) => {
     throwIfNativeSourceStopping(signal);
     const path = join(managed.sourceRoot, entry.sourcePath + suffix);
