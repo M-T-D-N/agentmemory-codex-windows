@@ -83,7 +83,7 @@ async function relocateArchivedContinuation(kv: StateKV, session: Session, candi
   const initializeManaged = { ...managed, readBudget: budget };
   return withReadOnlyCodexSource(managed.sourceRoot, candidate.sourcePath, session.id, async (source, file) => {
     const newBase = source.continuation && validateCodexContinuation(source.continuation).sourcePath;
-    if (!newBase || !archivedMove(oldBase, newBase) || source.fork || !file.continuationIdentityAt ||
+    if (!newBase || !archivedMove(oldBase, newBase) || source.fork || !file.continuationIdentityAt || !file.continuationContentDigest ||
         !isDeepStrictEqual(source, { ...state.source, relativePath: candidate.sourcePath,
           continuation: { ...state.source.continuation!, sourcePath: newBase } })) reject();
     const snapshot = await file.stat();
@@ -126,6 +126,7 @@ async function relocateArchivedContinuation(kv: StateKV, session: Session, candi
       return { ...tail.cursor, fileIdentity: physical.identity!, sourceIdentity: codexSourceIdentityDigest(source) };
     };
     const expectedCursor = await verifyOrigin(false);
+    const contentDigest = await file.continuationContentDigest!();
     const readWindow: typeof readCodexWindow = async options => {
       if (options.sourcePath !== candidate.sourcePath || options.sessionId !== session.id) reject();
       await verifyWindow();
@@ -144,7 +145,11 @@ async function relocateArchivedContinuation(kv: StateKV, session: Session, candi
         preview.verifiedCurrentCwd || "restoredFirstPromptSourceKey" in preview) reject();
     await relocateCodexSourceCapture(kv, { ...scope, expectedVersion: preview.expectedVersion }, initializeManaged, readWindow,
       { session, cursor: expectedCursor, verify: async final => {
-        if (final) { if (!isDeepStrictEqual(await verifyOrigin(true), expectedCursor)) reject(); }
+        if (final) {
+          if (!isDeepStrictEqual(await verifyOrigin(true), expectedCursor) ||
+              await file.continuationContentDigest!() !== contentDigest) reject();
+          await verifyWindow();
+        }
         else { await verifyIndex(); await verifyWindow(); }
       } });
     return { status: "relocated" as const, project: session.project };

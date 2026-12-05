@@ -9,6 +9,7 @@ export interface CodexSourceFile {
   desktopUserForkParentId?: string;
   /** Recompute the origin using the same open physical files, never a supplied identity. */
   continuationIdentityAt?: (basePath: string) => Promise<string>;
+  continuationContentDigest?: () => Promise<string>;
   read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number; buffer: Buffer }>;
   stat(): Promise<Pick<Stats, "dev" | "ino" | "size" | "mtimeMs"> & { identity?: string }>;
 }
@@ -18,6 +19,26 @@ export type CodexPhysicalReader = <T>(root: string, path: string, sessionId: str
 
 const verifiedPrefixes = new Map<string, boolean>();
 const fingerprint = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+async function plainContentDigest(file: CodexSourceFile, budget?: CodexReadBudget) {
+  const before = await file.stat();
+  if (before.identity) throw Error("Plain continuation content verification requires plain files");
+  const hash = createHash("sha256"), buffer = Buffer.alloc(64 * 1024);
+  let position = 0;
+  while (position < before.size) {
+    budget?.check();
+    const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, before.size - position), position);
+    if (!bytesRead) throw Error("Plain continuation content changed while hashing");
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  const after = await file.stat();
+  if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
+    throw Error("Plain continuation content changed while hashing");
+  }
+  budget?.check();
+  return hash.digest("hex");
+}
 
 export async function codexSourceCandidatePaths(root: string, sessionId: string, budget?: CodexReadBudget) {
   const paths: string[] = [];
@@ -97,6 +118,9 @@ export async function withCodexSourceSegments<T>(root: string, path: string, ses
       const baseSnapshot = await base.stat();
       const baseKey = [basePath, baseSnapshot.dev, baseSnapshot.ino, baseSnapshot.size, baseSnapshot.mtimeMs];
       const logical: CodexSourceFile = {
+        async continuationContentDigest() {
+          return fingerprint([await plainContentDigest(base, budget), await plainContentDigest(current, budget)]);
+        },
         async continuationIdentityAt(previousBasePath) {
           const previous = await base.stat(), latest = await current.stat();
           if (baseSnapshot.identity || latest.identity || previous.size !== baseSnapshot.size || previous.mtimeMs !== baseSnapshot.mtimeMs) {

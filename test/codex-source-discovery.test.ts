@@ -583,7 +583,7 @@ describe("source discovery without a prior Codex hook", () => {
     expect(await captureCodexSourceWindow(kv as never, scope, managed())).toMatchObject({ inserted: 0, status: "caught_up" });
     for (const row of rows) expect(await kv.get(KV.observations(candidate.sessionId), row.id)).toEqual(row);
   });
-  async function archivedContinuationFixture(privacy = false, currentOnly = false, pairs = 1) {
+  async function archivedContinuationFixture(privacy = false, currentOnly = false, pairs = 1, currentPairs = 0) {
     const basePath = "sessions/rollout-new-task-base.jsonl";
     if (pairs > 1) await writeSource([header(), ...Array.from({ length: pairs }, (_, i) => [
       { type: "event_msg", payload: { type: "task_started", turn_id: "large-turn-" + i } },
@@ -598,7 +598,13 @@ describe("source discovery without a prior Codex hook", () => {
     await utimes(join(root, basePath), new Date(stamp), new Date(stamp));
     await writeSource([{ ...header(), payload: { ...header().payload, session_id: candidate.sessionId,
       timestamp: "2026-09-13T02:00:00Z", history_mode: "paginated",
-      history_base: { thread_id: candidate.sessionId, end_ordinal_exclusive: base.toString().split("\n").length - 1, end_byte_offset: base.length } } }]);
+        history_base: { thread_id: candidate.sessionId, end_ordinal_exclusive: base.toString().split("\n").length - 1, end_byte_offset: base.length } } },
+      ...Array.from({ length: currentPairs }, (_, i) => [
+        { type: "event_msg", payload: { type: "task_started", turn_id: "current-turn-" + i } },
+        { ...user, payload: { ...user.payload, id: "current-user-" + i,
+          content: [{ type: "input_text", text: "Current agreed parser change " + i }] } },
+        { ...assistant, payload: { ...assistant.payload, id: "current-final-" + i } },
+      ]).flat()]);
     const scope = { sessionId: candidate.sessionId, project: "registered-project" };
     await discoverCodexSession(kv as never, candidate, managed());
     for (let i = 0; i < 8; i++) {
@@ -841,6 +847,57 @@ describe("source discovery without a prior Codex hook", () => {
       }
       expect(kv.store).toEqual(before);
     });
+  it("preserves both plain segments when existing conversations also occur in the current segment", async () => {
+    const { rows } = await archivedContinuationFixture(false, false, 4, 4);
+    expect(rows).toHaveLength(16);
+    expect(await discoverCodexSession(kv as never, candidate, managed())).toMatchObject({ status: "relocated" });
+    expect(await kv.list(KV.observations(candidate.sessionId))).toEqual(rows);
+  });
+
+  it.each(["prior", "current"] as const)("rejects same-stat %s conversation mutation after the relocation audit before any session write", async segment => {
+    const { initial, rows } = await archivedContinuationFixture(false, false, 4, 4);
+    const basePath = join(root, "archived_sessions", "rollout-new-task-base.jsonl");
+    const currentPath = join(root, candidate.sourcePath);
+    const path = segment === "prior" ? basePath : currentPath;
+    await utimes(path, new Date(stamp), new Date(stamp));
+    const bytes = await readFile(path), original = await stat(path);
+    const marker = Buffer.from(segment === "prior" ? "Implement the agreed parser change 0" : "Current agreed parser change 0");
+    const offset = bytes.indexOf(marker);
+    expect(offset).toBeGreaterThan(0);
+    const logicalOffset = segment === "prior" ? offset
+      : (await stat(basePath)).size + offset - bytes.indexOf(10) - 1;
+    expect(logicalOffset + marker.length).toBeLessThan(initial.codexNativeCapture!.cursor!.byteOffset - 256);
+    const before = structuredClone(kv.store), set = kv.set;
+    let sessionWrites = 0, nonAuditWrites = 0, changed = false;
+    kv.set = async (scope, key, value) => {
+      if (scope === KV.sessions) sessionWrites++;
+      if (!scope.startsWith("mem:audit")) nonAuditWrites++;
+      const result = await set(scope, key, value), audit = value as any;
+      if (audit.functionId === "mem::codex-source-discover" && audit.details?.phase === "source-relocation") {
+        const altered = Buffer.from(bytes);
+        Buffer.from(marker.toString().replace("agreed", "broken")).copy(altered, offset);
+        await writeFile(path, altered); await utimes(path, original.atime, original.mtime);
+        const after = await stat(path);
+        expect([after.dev, after.ino, after.size, after.mtimeMs]).toEqual([original.dev, original.ino, original.size, original.mtimeMs]);
+        expect(createHash("sha256").update(await readFile(path)).digest("hex"))
+          .not.toBe(createHash("sha256").update(bytes).digest("hex"));
+        changed = true;
+      }
+      return result;
+    };
+    let error: unknown;
+    try { await discoverCodexSession(kv as never, candidate, managed()); } catch (caught) { error = caught; }
+    expect(changed).toBe(true);
+    console.info("archive-content-precommit", JSON.stringify({ segment, changed, rejected: Boolean(error), sessionWrites, nonAuditWrites }));
+    expect(error).toBeTruthy();
+    expect(codexDiscoveryFailureReason(error)).toBe("native_source_correspondence_unverified");
+    expect(sessionWrites).toBe(0);
+    expect(nonAuditWrites).toBe(0);
+    expect(await kv.list(KV.observations(candidate.sessionId))).toEqual(rows);
+    const nonAudit = (store: typeof kv.store) => new Map([...store].filter(([scope]) => !scope.startsWith("mem:audit")));
+    expect(nonAudit(kv.store)).toEqual(nonAudit(before));
+  });
+
   it("rejects source replacement during the relocation audit without dispatching a session write", async () => {
     await archivedContinuationFixture();
     const path = join(root, candidate.sourcePath);
