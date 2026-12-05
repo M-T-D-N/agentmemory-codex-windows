@@ -49,6 +49,8 @@ function scenario(options = {}) {
   put(join(config.installRoot, "runtime/pkg/dist/index.mjs"), Buffer.from("SYNTHETIC_RUNTIME_ONLY")); put(join(config.releaseRoot, "payload/runtime/pkg/dist/index.mjs"), Buffer.from("SYNTHETIC_RUNTIME_ONLY"));
   put(config.baselinePath, baseline); put(config.selectionPath, { rows: [{ id: fixture.sessionId, identities: [{ id: old.id }] }] });
   put(join(config.installRoot, "config/secret.dpapi"), secretBytes);
+  put(join(config.installRoot, "data/iii-config.managed.yaml"), { workers: [{ name: "iii-worker-manager", config: { host: "127.0.0.1", port: 58674 } }] });
+  put(join(config.installRoot, "data/iii-http.managed.yaml"), { host: "127.0.0.1", port: 12651 });
   put(new URL("../verification/native-capture-e2e.mjs", import.meta.url), Buffer.from("SYNTHETIC_CORE_BYTES")); put(new URL("../verification/native-operating-e2e.mjs", import.meta.url), Buffer.from("SYNTHETIC_WRAPPER_BYTES"));
   const stateRows = scope => {
     if (scope === scopes[0].scope) {
@@ -143,6 +145,8 @@ test("documented parent and child forward the pinned run ID and original input p
     };
     await file("config.json", bytes(config)); await file("selection.json", selection); await file("baseline.json", baseline);
     await file("release/release-manifest.json", release);
+    await file("install/data/iii-config.managed.yaml", bytes({ workers: [{ name: "iii-worker-manager", config: { host: "127.0.0.1", port: 1 } }] }));
+    await file("install/data/iii-http.managed.yaml", bytes({ host: "127.0.0.1", port: 1 }));
     await file("install/config/install-manifest.json", bytes({ installation_status: "activated", release_revision: "r100",
       release_manifest_sha256: hash(release), verified_at_utc: activatedAt, package_relative_path: "pkg" }));
     await file("release/payload/pkg/dist/index.mjs", "synthetic runtime"); await file("install/pkg/dist/index.mjs", "synthetic runtime");
@@ -205,7 +209,7 @@ async function prepareProtectedBaseline(t, s) {
 }
 
 test("scoped operating entry checks the natural original and the matching local Qwen event", async t => {
-  for (const fault of [null, "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "different selection", "different baseline", "later baseline", "protected archive changed", "graph pending", "missing analyzer", "partial coverage", "last excerpt", "wrong provider", "array model", "wrong fingerprint", "different observation", "late audit", "different extraction", "changed worker", "replaced extraction"]) {
+  for (const fault of [null, "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "different local engine", "different local REST", "different selection", "different baseline", "later baseline", "protected archive changed", "graph pending", "missing analyzer", "partial coverage", "last excerpt", "wrong provider", "array model", "wrong fingerprint", "different observation", "late audit", "different extraction", "changed worker", "replaced extraction"]) {
     await t.test(fault ?? "matching event", async t => {
       const firstRun = "00000000-0000-4000-8000-000000000011", otherRun = "00000000-0000-4000-8000-000000000012";
       let dispatched = false, statusCalls = 0;
@@ -247,6 +251,8 @@ test("scoped operating entry checks the natural original and the matching local 
       }
       if (fault === "remote engine" || fault === "remote baseline") config.engineUrl = "ws://example.invalid/";
       if (fault === "remote API") config.apiUrl = "http://example.invalid/agentmemory/";
+      if (fault === "different local engine") config.engineUrl = "ws://127.0.0.1:58675/";
+      if (fault === "different local REST") config.apiUrl = "http://127.0.0.1:12652/agentmemory/";
       config.nativeEventPin = { session_id: config.sessionId, native_message_id: messageId, native_turn_id: turnId,
         turn_started_at_epoch_seconds: time, turn_completed_at_epoch_seconds: time, query_sha256: hash(config.query),
         body_sha256: hash(fresh.narrative), agent_id: agentId, activated_at: "2026-01-01T00:00:00Z",
@@ -294,6 +300,10 @@ test("scoped operating entry checks the natural original and the matching local 
         await assert.rejects(result, /exact loopback endpoints/);
         assert.equal(s.calls.connects, 0);
         assert.equal(s.calls.secrets, 0);
+      } else if (fault === "different local engine" || fault === "different local REST") {
+        await assert.rejects(result, /differs from the installed listener/);
+        assert.equal(s.calls.connects, 1);
+        assert.equal(dispatched, false);
       } else if (["different selection", "different baseline", "later baseline"].includes(fault)) {
         await assert.rejects(result, /PIN_MISMATCH|must predate/);
         assert.equal(dispatched, false);

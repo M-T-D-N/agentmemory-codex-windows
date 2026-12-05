@@ -136,11 +136,11 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
   const { readFile, writeFile, registerWorker, fetch, save, secret } = dependencies;
   const scoped = config.profile === TARGET_WITH_PRETRANSITION_HOLDS;
   assert(config.profile === undefined || config.profile === "full" || scoped, "Unsupported operating qualification profile");
-  let scopedApi;
+  let scopedApi, scopedEngine;
   if (scoped) {
     scopedApi = new URL(config.apiUrl ?? "http://127.0.0.1:3111/agentmemory/");
-    const engine = new URL(config.engineUrl ?? "ws://127.0.0.1:49134");
-    for (const [url, protocol, path] of [[scopedApi, "http:", "/agentmemory/"], [engine, "ws:", "/"]]) {
+    scopedEngine = new URL(config.engineUrl ?? "ws://127.0.0.1:49134");
+    for (const [url, protocol, path] of [[scopedApi, "http:", "/agentmemory/"], [scopedEngine, "ws:", "/"]]) {
       assert(url.protocol === protocol && ["127.0.0.1", "[::1]"].includes(url.hostname) && url.href === url.origin + path,
         "Scoped operating verification requires exact loopback endpoints");
     }
@@ -165,6 +165,15 @@ async function executeOperating({ mode, config, executionId, nativeInput }, depe
   const installed = await json(join(install, "config/install-manifest.json"));
   let preservationOptions, before;
   if (scoped) {
+    const serviceConfig = await json(join(install, "data/iii-config.managed.yaml"));
+    const managers = serviceConfig.workers.filter(worker => worker.name === "iii-worker-manager");
+    assert(managers.length === 1, "Installed engine configuration is ambiguous");
+    const httpConfig = await json(join(install, "data/iii-http.managed.yaml"));
+    for (const [endpoint, listener] of [[scopedEngine, managers[0].config], [scopedApi, httpConfig]]) {
+      const host = endpoint.hostname === "[::1]" ? "::1" : endpoint.hostname;
+      assert(listener?.host === host && Number.isInteger(listener.port) && listener.port === Number(endpoint.port || 80),
+        "Scoped verifier endpoint differs from the installed listener");
+    }
     assert(installed.installation_status === "activated" && /^[a-f0-9]{64}$/.test(config.preservationPredecessorManifestSha256 ?? ""),
       "An activated installation and pinned predecessor manifest are required");
     preservationOptions = { selectionBytes: await readFile(config.selectionPath), expectedSelectionSha256: config.preservationSelectionSha256 };
