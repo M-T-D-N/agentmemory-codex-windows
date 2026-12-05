@@ -127,6 +127,101 @@ describe("Graph Functions", () => {
     else process.env["GRAPH_EXTRACTION_ENABLED"] = ORIG_GRAPH_FLAG;
   });
 
+  it.each(["citation", "entity"] as const)("citation repair regression: multi-source %s text cannot request generic repair", async injection => {
+    const localSdk = mockSdk(), localKv = mockKV();
+    const token = "SYNTHETIC_PRIVATE_GRAPH_ID_8fc291a6";
+    const inputs = [testObs, { ...testObs, id: "obs_2", timestamp: "2026-02-01T11:00:00Z" }]
+      .map(row => ({ ...row, narrative: "Retain the current location until review.", title: "Synthetic input", facts: [], files: [], concepts: [] }));
+    const citation = injection === "citation" ? `${token} malformed XML` : `${token}_foreign`;
+    const name = injection === "entity" ? `${token} source_observation_ids` : "Synthetic decision";
+    const malformed = `<entities><entity type="decision" name="${name}" source_observation_ids="${citation}"/></entities><relationships></relationships>`;
+    const guessed = '<entities><entity key="guess" type="decision" name="Synthetic repaired guess" source_observation_ids="obs_1"/></entities><relationships></relationships>';
+    const provider = { name: "local-qwen", compress: vi.fn(), summarize: vi.fn() };
+    const transport = { compress: vi.fn().mockResolvedValueOnce(malformed).mockResolvedValueOnce(guessed) };
+    await localKv.set("mem:sessions", "ses_1", { id: "ses_1", project: "/project-a", status: "completed", observationCount: 2, semanticGraphCompletionVersion: 1 });
+    for (const row of inputs) await localKv.set("mem:obs:ses_1", row.id, row);
+    const writes = vi.spyOn(localKv, "set");
+    registerGraphFunction(localSdk as never, localKv as never, provider as never,
+      bindExplicitLocalQwenGraph({ provider: "local-qwen", capabilities: ["graph"] }, transport));
+    const result = await localSdk.trigger("mem::graph-extract", { project: "/project-a", sessionId: "ses_1", observations: inputs });
+    expect.soft(transport.compress.mock.calls.length).toBe(1);
+    expect.soft(result).toMatchObject({ success: false, processingCompleted: false, semanticCompleted: false,
+      semanticRepairAttempted: false, semanticError: "local_qwen_graph_xml_invalid" });
+    const session = await localKv.get<Record<string, unknown>>("mem:sessions", "ses_1");
+    expect.soft(session?.semanticGraphThroughObservationId).toBeUndefined();
+    expect.soft(await localKv.list("mem:graph:results:ses_1")).toEqual([]);
+    expect.soft(await localKv.list("mem:graph:nodes")).toEqual([]);
+    expect.soft(await localKv.list("mem:graph:edges")).toEqual([]);
+    const audits = await localKv.list<{ details: Record<string, unknown> }>(`mem:audit:${new Date().toISOString().slice(0, 7)}`);
+    expect.soft(audits.some(row => (row.details.semanticParserDiagnostic as any)?.repairDisposition === "not_supported")).toBe(true);
+    expect.soft(JSON.stringify([result, session, audits, writes.mock.calls, vi.mocked(logger.error).mock.calls]).includes(token)).toBe(false);
+    expect(provider.compress).not.toHaveBeenCalled();
+  });
+
+  it.each(["ordinary", "newline"] as const)("citation repair regression: single-source %s uses only original-source regeneration", async kind => {
+    const localSdk = mockSdk(), localKv = mockKV(), token = "SYNTHETIC_PRIVATE_SINGLE_ID_7af902cd";
+    const observation = { ...testObs, narrative: "Retain the current location until review.", title: "Synthetic input", facts: [], files: [], concepts: [] };
+    const invalid = kind === "newline" ? `${token}\nmalformed XML` : token;
+    const xml = (citation: string) => `<entities><entity key="n" type="decision" name="Retain current location" source_observation_ids="${citation}"/></entities><relationships></relationships>`;
+    const provider = { name: "local-qwen", compress: vi.fn(), summarize: vi.fn() };
+    const transport = { compress: vi.fn().mockResolvedValueOnce(xml(invalid)).mockResolvedValueOnce(xml("source_1")) };
+    await localKv.set("mem:sessions", "ses_1", { id: "ses_1", project: "/project-a", status: "completed", observationCount: 1 });
+    await localKv.set("mem:obs:ses_1", observation.id, observation);
+    registerGraphFunction(localSdk as never, localKv as never, provider as never,
+      bindExplicitLocalQwenGraph({ provider: "local-qwen", capabilities: ["graph"] }, transport));
+    const result = await localSdk.trigger("mem::graph-extract", { project: "/project-a", sessionId: "ses_1", observations: [observation] });
+    expect(result).toMatchObject({ processingCompleted: true, semanticCompleted: true, semanticRepairAttempted: true });
+    expect(transport.compress).toHaveBeenCalledTimes(2);
+    const regeneration = String(transport.compress.mock.calls[1]![1]);
+    expect(regeneration).toContain("Regenerate a fresh result"); expect(regeneration).toContain(observation.narrative);
+    expect(regeneration.includes(token)).toBe(false);
+    const nodes = await localKv.list<GraphNode>("mem:graph:nodes");
+    expect(nodes).toHaveLength(1); expect(nodes[0].sourceObservationIds).toEqual([observation.id]);
+    expect(await localKv.get("mem:sessions", "ses_1")).toMatchObject({ semanticGraphThroughObservationId: observation.id });
+  });
+
+  it.each([
+    ["local-qwen", "duplicate_entity_key"], ["local-qwen", "foreign_citation"],
+    ["synthetic-provider", "duplicate_entity_key"], ["synthetic-provider", "foreign_citation"],
+  ] as const)("parser diagnostic compatibility: %s %s does not disclose model identifiers", async (name, reason) => {
+    const localSdk = mockSdk(), localKv = mockKV(), token = "SYNTHETIC_PRIVATE_PARSER_ID_52c891ef";
+    const inputs = [testObs, { ...testObs, id: "obs_2", timestamp: "2026-02-01T11:00:00Z" }]
+      .map(row => ({ ...row, narrative: "Retain the current location until review.", title: "Synthetic input", facts: [], files: [], concepts: [] }));
+    const xml = reason === "duplicate_entity_key"
+      ? `<entities><entity key="${token}" type="concept" name="First" source_observation_ids="obs_1"/><entity key="${token}" type="concept" name="Second" source_observation_ids="obs_2"/></entities><relationships></relationships>`
+      : `<entities><entity type="concept" name="${token}" source_observation_ids="${token}_foreign"/></entities><relationships></relationships>`;
+    const provider = { name, compress: vi.fn().mockResolvedValue(xml), summarize: vi.fn() };
+    await localKv.set("mem:sessions", "ses_1", { id: "ses_1", project: "/project-a", status: "completed", observationCount: 2 });
+    for (const row of inputs) await localKv.set("mem:obs:ses_1", row.id, row);
+    const writes = vi.spyOn(localKv, "set"), updates = vi.spyOn(localKv, "update");
+    registerGraphFunction(localSdk as never, localKv as never, provider as never);
+    const result = await localSdk.trigger("mem::graph-extract", { project: "/project-a", sessionId: "ses_1", observations: inputs });
+    const safeError = name === "local-qwen" ? "local_qwen_graph_xml_invalid" : `graph_xml_invalid:${reason}`;
+    expect.soft(result.semanticError === safeError).toBe(true);
+    expect.soft(provider.compress.mock.calls.length).toBe(name === "local-qwen" && reason === "duplicate_entity_key" ? 2 : 1);
+    const session = await localKv.get<Record<string, unknown>>("mem:sessions", "ses_1");
+    const audits = await localKv.list(`mem:audit:${new Date().toISOString().slice(0, 7)}`);
+    expect.soft(JSON.stringify([result, session, audits, writes.mock.calls, updates.mock.calls,
+      vi.mocked(logger.error).mock.calls, vi.mocked(logger.warn).mock.calls]).includes(token)).toBe(false);
+    expect(session?.semanticGraphThroughObservationId).toBeUndefined();
+    expect(await localKv.list("mem:graph:nodes")).toEqual([]); expect(await localKv.list("mem:graph:edges")).toEqual([]);
+  });
+
+  it.each(["local-qwen", "synthetic-provider"])("parser diagnostic compatibility: %s transport mimic retains its existing outcome", async name => {
+    const localSdk = mockSdk(), localKv = mockKV();
+    const message = "entity transport_fixture contains malformed XML";
+    const failure = Object.assign(new Error(message), { parserReason: "foreign_citation" });
+    const provider = { name, compress: vi.fn().mockRejectedValue(failure), summarize: vi.fn() };
+    await localKv.set("mem:sessions", "ses_1", { id: "ses_1", project: "/project-a", status: "completed", observationCount: 1 });
+    await localKv.set("mem:obs:ses_1", testObs.id, testObs);
+    registerGraphFunction(localSdk as never, localKv as never, provider as never);
+    const result = await localSdk.trigger("mem::graph-extract", { project: "/project-a", sessionId: "ses_1", observations: [testObs] });
+    expect(result).toMatchObject({ semanticError: message, semanticCompleted: false, semanticRepairAttempted: false });
+    expect(provider.compress).toHaveBeenCalledTimes(1);
+    const audits = await localKv.list<{ details: Record<string, unknown> }>(`mem:audit:${new Date().toISOString().slice(0, 7)}`);
+    expect(audits.every(row => row.details.semanticParserDiagnostic === undefined)).toBe(true);
+  });
+
   it("keeps an exact index usable after an empty extraction batch", async () => {
     await sdk.trigger("mem::graph-snapshot-rebuild", { force: true });
     await persistGraphDelta(kv as never, [], [], []);
@@ -1118,7 +1213,7 @@ describe("Graph Functions", () => {
     }) as { semanticCompleted: boolean; semanticError: string };
 
     expect(result.semanticCompleted).toBe(false);
-    expect(result.semanticError).toContain("outside the input batch");
+    expect(result.semanticError).toBe("local_qwen_graph_xml_invalid");
     expect(await localKv.list<GraphNode>("mem:graph:nodes")).toEqual([]);
     expect((await localKv.get<Record<string, unknown>>("mem:sessions", "ses_1"))
       ?.semanticGraphThroughObservationId).toBeUndefined();
@@ -1172,7 +1267,7 @@ describe("Graph Functions", () => {
     }) as { semanticCompleted: boolean; semanticError: string };
 
     expect(result.semanticCompleted).toBe(false);
-    expect(result.semanticError).toMatch(/XML|attribute|property/i);
+    expect(result.semanticError).toBe("local_qwen_graph_xml_invalid");
     expect(provider.compress).toHaveBeenCalledTimes(2);
     expect(await localKv.list<GraphNode>("mem:graph:nodes")).toEqual([]);
     expect((await localKv.get<Record<string, unknown>>("mem:sessions", "ses_1"))
@@ -1211,7 +1306,7 @@ describe("Graph Functions", () => {
     }) as { semanticCompleted: boolean; semanticError: string };
 
     expect(result.semanticCompleted).toBe(false);
-    expect(result.semanticError).toContain("bounded relationship limit");
+    expect(result.semanticError).toBe("local_qwen_graph_xml_invalid");
     expect(await localKv.list<GraphEdge>("mem:graph:edges")).toEqual([]);
     expect((await localKv.get<Record<string, unknown>>("mem:sessions", "ses_1"))
       ?.semanticGraphThroughObservationId).toBeUndefined();

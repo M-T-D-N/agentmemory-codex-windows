@@ -2851,15 +2851,6 @@ async function upsertManualGraph(
   }
 }
 
-function singleSourceCitationRegeneration(
-  error: unknown,
-  observationIds: string[],
-): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return observationIds.length === 1
-    && /^(?:entity|relationship) .+ cites an observation outside the input batch: [^\r\n]+$/.test(message);
-}
-
 const SINGLE_SOURCE_CITATION_ALIAS = "source_1";
 
 function graphSourceRegenerationPrompt(originalPrompt: string, observationId: string): string {
@@ -3589,8 +3580,9 @@ export function registerGraphFunction(
               parserReason, repairDisposition: "not_supported", sourceObservationCount: obsIds.length,
               ...(inputBudget ? { inputTokenBudget: inputBudget } : {}),
             };
-            const regenerateFromSource = singleSourceCitationRegeneration(parseError, obsIds);
-            if ((!graphRoute && provider.name !== "local-qwen") || (!regenerateFromSource && !repairableGraphXmlError(parseError))) {
+            const regenerateFromSource = parserReason === "foreign_citation" && obsIds.length === 1;
+            const canRepair = parserReason === "foreign_citation" ? regenerateFromSource : repairableGraphXmlError(parseError);
+            if (!requiresProvenance || !canRepair) {
               throw parseError;
             }
             const repairPrompt = regenerateFromSource
@@ -3642,12 +3634,16 @@ export function registerGraphFunction(
           semanticStatus = semanticCompleted ? "completed" : "unknown";
         } catch (err) {
           semanticStatus = "unknown";
+          const fromParser = graphParseError !== undefined && err === graphParseError;
+          const parserReason = fromParser ? graphXmlFailureReason(err) : undefined;
           if (graphRoute) {
             try { semanticStatus = graphRoute.classifyFailure(err); } catch { /* unclassified transport failure */ }
+            llmError = fromParser ? "local_qwen_graph_xml_invalid" : semanticStatus;
+          } else if (parserReason) {
+            llmError = provider.name === "local-qwen" ? "local_qwen_graph_xml_invalid" : `graph_xml_invalid:${parserReason}`;
+          } else {
+            llmError = err instanceof Error ? err.message : String(err);
           }
-          llmError = graphRoute
-            ? graphParseError !== undefined && err === graphParseError ? "local_qwen_graph_xml_invalid" : semanticStatus
-            : err instanceof Error ? err.message : String(err);
           if (semanticStatus === "foreground_deferred" || llmError.startsWith("local_qwen_deferred:")) logger.info("Semantic graph extraction deferred", { reason: llmError });
           else logger.error("LLM graph extraction failed", { error: llmError });
         }
