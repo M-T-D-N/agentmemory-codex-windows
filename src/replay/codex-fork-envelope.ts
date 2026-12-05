@@ -18,7 +18,9 @@ const unsigned = (value: unknown) => typeof value === "number" && Number.isSafeI
 
 function matchesForkWireMetadata(value: unknown, messageId: string, turnId: string): boolean {
   const metadata = asRecord(value);
-  if (!metadata || Object.keys(metadata).length !== (metadata.model_search_state === undefined ? 6 : 7) ||
+  if (!metadata) return false;
+  const hasAttribution = Object.hasOwn(metadata, "mcp_attribution");
+  if (Object.keys(metadata).length !== 5 + Number(hasAttribution) + Number(metadata.model_search_state !== undefined) ||
       (metadata.model_search_state !== undefined && metadata.model_search_state !== "unused") ||
       metadata.client_authored !== false || !unsigned(metadata.history_sequence) ||
       !unsigned(metadata.sampled_through_sequence) || !unsigned(metadata.user_input_order)) return false;
@@ -30,6 +32,7 @@ function matchesForkWireMetadata(value: unknown, messageId: string, turnId: stri
       !source || Object.keys(source).length !== 3 || source.role !== "user" ||
       source.message_id !== messageId || source.turn_id !== turnId) return false;
 
+  if (!hasAttribution) return true;
   const attribution = asRecord(metadata.mcp_attribution);
   if (!attribution || Object.keys(attribution).length !== 2 || attribution.status !== "complete" ||
       !Array.isArray(attribution.sources) || !attribution.sources.length) return false;

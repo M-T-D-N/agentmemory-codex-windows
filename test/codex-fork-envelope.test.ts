@@ -32,19 +32,23 @@ const envelope = (middle = slot(), before = head, after = tail) => ({
     content: [{ type: "input_text", text: before + middle + after }] },
 });
 const start = { type: "event_msg", timestamp: second, payload: { type: "task_started", turn_id: other } };
+const withoutAttribution = (row = envelope()) => {
+  const { mcp_attribution: _, ...metadata } = row.metadata;
+  return { ...row, metadata };
+};
 const user = { type: "response_item", timestamp: second, payload: {
   type: "message", id: "user-test", role: "user", content: [{ type: "input_text", text: "synthetic follow-up" }],
 } };
 const tempRoots: string[] = [];
 afterEach(async () => { for (const root of tempRoots.splice(0)) await rm(root, { recursive: true, force: true }); });
 
-async function fixture(rows: unknown[], options: { fork?: boolean; origin?: string; threadSource?: string } = {}) {
+async function fixture(rows: unknown[], options: { fork?: boolean; origin?: string; threadSource?: string; headerId?: string } = {}) {
   const root = await mkdtemp(join(tmpdir(), "codex-fork-envelope-"));
   tempRoots.push(root);
   await mkdir(join(root, "sessions"));
   const sourcePath = "sessions/rollout-synthetic.jsonl";
   const header = { type: "session_meta", timestamp, payload: {
-    id, session_id: id, cwd: root, timestamp, source: options.origin ?? "vscode", thread_source: options.threadSource ?? "user",
+    id: options.headerId ?? id, session_id: options.headerId ?? id, cwd: root, timestamp, source: options.origin ?? "vscode", thread_source: options.threadSource ?? "user",
     ...(options.fork === false ? {} : { history_mode: "paginated", forked_from_id: parent, forked_from_ordinal_exclusive: 10,
       history_base: { thread_id: parent, end_byte_offset: 4200, end_ordinal_exclusive: 10 } }),
   } };
@@ -54,6 +58,79 @@ async function fixture(rows: unknown[], options: { fork?: boolean; origin?: stri
 }
 
 describe("Codex Desktop fork bootstrap envelope", () => {
+  it.each(["local", "remote-control:env_a_" + "b".repeat(32)])("resumes a verified fork without attribution and keeps the next user and final for %s", async host => {
+    const row = withoutAttribution(envelope(slot(host)));
+    const final = { type: "response_item", timestamp: second, payload: {
+      type: "message", id: "final-test", role: "assistant", phase: "final_answer",
+      content: [{ type: "output_text", text: "synthetic final" }],
+    } };
+    const { input, headerBytes } = await fixture([row, start, user, final]);
+    const first = await readCodexWindow({ ...input, maxBytes: headerBytes });
+    const resumed = await readCodexWindow({ ...input, cursor: JSON.parse(JSON.stringify(first.cursor)) });
+    expect(resumed).toMatchObject({ caughtUp: true, issue: null, excluded: { desktop_fork_context: 1 } });
+    expect(resumed.messages.map(m => [m.turnId, m.kind, m.nativeMessageId, m.text])).toEqual([
+      [other, "user", "user-test", "synthetic follow-up"],
+      [other, "assistant_final", "final-test", "synthetic final"],
+    ]);
+    const restarted = await readCodexWindow({ ...input, cursor: JSON.parse(JSON.stringify(resumed.cursor)) });
+    expect(restarted).toMatchObject({ caughtUp: true, issue: null, messages: [] });
+    expect(restarted.cursor).toEqual(resumed.cursor);
+  });
+
+  it("accepts absent attribution with the supported optional model-search field", () => {
+    const row = withoutAttribution();
+    const wire = { ...row, metadata: { ...row.metadata, model_search_state: "unused" } };
+    expect(parseCodexRecord(wire, { sessionId: id, ordinal: 2, byteOffset: 300,
+      desktopUserFork: { parentId: parent, wireOrdinal: 11 } }, initialCodexParseState(true)))
+      .toMatchObject({ status: "excluded", reason: "desktop_fork_context" });
+  });
+
+  it("rejects an explicitly present invalid attribution instead of treating it as absent", () => {
+    const row = withoutAttribution();
+    for (const attribution of [null, undefined, "", [], {}, { status: "complete", sources: [] },
+      { status: "partial", sources: [{ server_name: "s", tool_name: "t", first_turn_id: other }] },
+      { status: "complete", sources: [{ server_name: "s", tool_name: "t", first_turn_id: other, extra: true }] }]) {
+      const wire = { ...row, metadata: { ...row.metadata, mcp_attribution: attribution } };
+      const state = initialCodexParseState(true);
+      expect(parseCodexRecord(wire, { sessionId: id, ordinal: 2, byteOffset: 300,
+        desktopUserFork: { parentId: parent, wireOrdinal: 11 } }, state))
+        .toEqual({ status: "unknown", reason: "message_without_turn_context", state });
+    }
+  });
+
+  it("keeps absent-attribution variants bound to the header, wire ordinal, retained turn and parent", async () => {
+    const row = withoutAttribution();
+    const mismatchedHeader = await fixture([row, start, user], { headerId: other });
+    await expect(readCodexWindow(mismatchedHeader.input)).rejects.toThrow("session identity does not match");
+    for (const options of [{ fork: false }, { threadSource: "exec" }, { threadSource: "voice" }]) {
+      const { input, headerBytes } = await fixture([row, start, user], options);
+      expect(await readCodexWindow(input)).toMatchObject({ messages: [], caughtUp: false,
+        cursor: { byteOffset: headerBytes }, issue: { reason: "message_without_turn_context" } });
+    }
+    const invalid = [
+      { ...row, ordinal: 12 },
+      { ...row, metadata: { ...row.metadata, client_authored: true } },
+      { ...row, metadata: { ...row.metadata, unrecognized: true } },
+      { ...row, metadata: { ...row.metadata, retained_source: { ...row.metadata.retained_source,
+        id: { ...row.metadata.retained_source.id, turn_id: "auto-compact-4" } } } },
+      withoutAttribution(envelope(slot("local", other))),
+      withoutAttribution(envelope(slot(), "h" + head.slice(1))),
+      withoutAttribution(envelope(slot(), head, tail.slice(1) + "t")),
+      user,
+    ];
+    for (const wire of invalid) {
+      const state = initialCodexParseState(true);
+      expect(parseCodexRecord(wire, { sessionId: id, ordinal: 2, byteOffset: 300,
+        desktopUserFork: { parentId: parent, wireOrdinal: 11 } }, state))
+        .toEqual({ status: "unknown", reason: "message_without_turn_context", state });
+    }
+    const { input } = await fixture([start, { ...row, ordinal: 12 }]);
+    const normal = await readCodexWindow(input);
+    expect(normal.issue).toBeNull();
+    expect(normal.messages.map(m => m.nativeMessageId)).toEqual(["msg_" + id]);
+    expect(normal.excluded.desktop_fork_context).toBeUndefined();
+  });
+
   it.each(["local", "remote-control:env_a_" + "b".repeat(32)])("excludes the exact synthetic bootstrap and keeps real turn input for %s", async host => {
     const row = envelope(slot(host));
     const wire = host === "local" ? row : { ...row, metadata: { ...row.metadata, model_search_state: "unused" } };
