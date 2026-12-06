@@ -12,6 +12,15 @@ import { metadataAuditDigest } from "./metadata-audit-digest.js";
 import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
 import { canonicalCodexCwd, codexSourceRelativePath, parseCodexSourceIdentity, rejectLinkedComponents, validateCodexContinuation, withReadOnlyCodexPhysicalSource } from "./codex-source-identity.js";
 
+export class CodexCollectionScopeError extends Error {
+  readonly code = "codex_collection_scope_unverified";
+}
+
+export type CodexNonTextScope = "voice_not_collected" | "exec_not_collected";
+export function isCodexNonTextScope(value: unknown): value is CodexNonTextScope {
+  return value === "voice_not_collected" || value === "exec_not_collected";
+}
+
 export interface CodexThreadCandidate {
   status: "candidate";
   sessionId: string;
@@ -30,6 +39,7 @@ export type CodexThreadIndexEntry = CodexThreadCandidate | {
   status: "excluded" | "unknown";
   reason: string;
   classificationInput?: CodexClassificationInput;
+  cwd?: string;
 };
 
 export interface CodexClassificationInput {
@@ -72,6 +82,7 @@ function classifyThread(row: Record<string, unknown>, sourceRoot: string): Codex
   const sessionId = row.id;
   const unknown = (reason: string, classificationInput?: CodexClassificationInput): CodexThreadIndexEntry =>
     ({ sessionId, status: "unknown", reason, ...(classificationInput ? { classificationInput } : {}) });
+  if (row.source === "exec") return { sessionId, status: "excluded", reason: "exec_not_collected" };
   if (row.source !== "cli" && row.source !== "vscode") {
     let source: unknown;
     try { source = typeof row.source === "string" ? JSON.parse(row.source) : null; } catch { /* Unknown host source. */ }
@@ -81,6 +92,7 @@ function classifyThread(row: Record<string, unknown>, sourceRoot: string): Codex
     return unknown("unsupported_source", { source: row.source === "exec" ? "exec" : row.source === "unknown" ? "unknown" : "other", threadSource: "not_evaluated" });
   }
   const threadSource = row.thread_source;
+  if (threadSource === "realtime_voice") return { sessionId, status: "excluded", reason: "voice_not_collected" };
   if (["subagent", "guardian_review"].includes(String(threadSource))) {
     return { sessionId, status: "excluded", reason: "internal_thread_source" };
   }
@@ -117,6 +129,8 @@ async function classifyIndexedThread(row: Record<string, unknown>, root: string,
       if (!isDeepStrictEqual(parseCodexSourceIdentity(header, classified.sessionId, relativePath), source)) throw Error("Source metadata changed while reading");
       if (row.cwd !== "" && canonicalCodexCwd(row.cwd as string) !== canonicalCodexCwd(source.cwd)) return classified;
       const threadSource = header.payload?.thread_source;
+      if (threadSource === "realtime_voice") return { sessionId: source.sessionId, status: "excluded",
+        reason: "voice_not_collected", cwd: canonicalCodexCwd(source.cwd) };
       if (["subagent", "guardian_review"].includes(threadSource)) return { sessionId: source.sessionId, status: "excluded", reason: "internal_thread_source" };
       if (!["user", "agent_created_thread", "agent_forked_thread"].includes(threadSource)) return classified;
       return { status: "candidate", sessionId: source.sessionId, sourcePath: source.relativePath,
@@ -126,7 +140,7 @@ async function classifyIndexedThread(row: Record<string, unknown>, root: string,
   } catch (error) { throwIfNativeSourceStopping(signal); return classified; }
 }
 
-type CodexThreadIndexInput = { afterId?: string; sessionId?: string; limit?: number; signal?: AbortSignal; metadataOnly?: boolean };
+type CodexThreadIndexInput = { afterId?: string; sessionId?: string; limit?: number; signal?: AbortSignal; metadataOnly?: boolean; collectionScope?: boolean };
 
 async function readCodexThreadIndexRows(sourceRoot: string, input: CodexThreadIndexInput) {
   throwIfNativeSourceStopping(input.signal);
@@ -174,12 +188,37 @@ async function readCodexThreadIndexRows(sourceRoot: string, input: CodexThreadIn
         columns.some(column => column.name !== "id" && column.pk !== 0)) throw Error("Unsupported Codex thread index identity schema");
     const hasEvidenceColumns = !input.metadataOnly && ["has_user_event", "tokens_used", "first_user_message"].every(name => columns.some(column => column.name === name));
     const evidence = hasEvidenceColumns ? ", CASE WHEN has_user_event = 0 AND tokens_used = 0 AND first_user_message = '' THEN 0 WHEN has_user_event = 1 OR tokens_used > 0 OR length(first_user_message) > 0 THEN 1 ELSE NULL END AS has_conversation_evidence" : "";
-    rows = db.prepare(`SELECT id, rollout_path, cwd, source, thread_source, created_at_ms, updated_at_ms, archived${evidence}
-      FROM threads WHERE (? IS NULL OR id = ?) AND (? IS NULL OR id > ?) ORDER BY id LIMIT ?`)
-      .all(input.sessionId ?? null, input.sessionId ?? null, input.afterId ?? null, input.afterId ?? null, limit + 1);
+    rows = input.sessionId !== undefined
+      ? db.prepare("SELECT id, rollout_path, cwd, source, thread_source, created_at_ms, updated_at_ms, archived" + evidence +
+          " FROM threads WHERE id = ? ORDER BY id LIMIT ?").all(input.sessionId, limit + 1)
+      : db.prepare(`SELECT id, rollout_path, cwd, source, thread_source, created_at_ms, updated_at_ms, archived${evidence}
+      FROM threads WHERE (? IS NULL OR id > ?) ORDER BY id LIMIT ?`)
+      .all(input.afterId ?? null, input.afterId ?? null, limit + 1);
   } finally { db.close(); }
   await verifyPath();
   return { root, rows, limit };
+}
+
+/** Exact, bounded classification. Only the existing verified self-header fallback may open a header. */
+export async function readCodexCollectionScope(sourceRoot: string, sessionId: string, cwd?: string, signal?: AbortSignal,
+  options: { readIndex?: typeof readCodexThreadIndex; allowMissing?: boolean } = {}): Promise<CodexNonTextScope | undefined> {
+  if (!identifier(sessionId)) throw new CodexCollectionScopeError("Exact collection scope session is required");
+  const page = await (options.readIndex ?? readCodexThreadIndex)(sourceRoot,
+    { sessionId, limit: 1, metadataOnly: true, collectionScope: true, signal });
+  if (page.version !== 5 || page.nextAfterId !== null || !Array.isArray(page.entries) || page.entries.length > 1)
+    throw Error("Collection scope selection changed");
+  const entry = page.entries[0];
+  if (!entry) {
+    if (options.allowMissing) return undefined;
+    throw new CodexCollectionScopeError("Codex collection classification is unverified");
+  }
+  if (entry.sessionId !== sessionId) throw Error("Collection scope selection changed");
+  if (entry.status === "unknown") throw new CodexCollectionScopeError("Codex collection classification is unverified");
+  // Text cwd reconciliation remains owned by the existing full source identity/inventory checks.
+  if (entry.status !== "excluded" || !isCodexNonTextScope(entry.reason)) return undefined;
+  if (cwd !== undefined && (typeof entry.cwd !== "string" || !entry.cwd.trim() || canonicalCodexCwd(entry.cwd) !== canonicalCodexCwd(cwd)))
+    throw new CodexCollectionScopeError("Collection source cwd does not match capture scope");
+  return entry.reason;
 }
 
 export async function* iterateCodexThreadIndex(sourceRoot: string, input: CodexThreadIndexInput = {}) {
@@ -187,7 +226,13 @@ export async function* iterateCodexThreadIndex(sourceRoot: string, input: CodexT
   for (let index = 0; index < Math.min(rows.length, limit); index++) {
     throwIfNativeSourceStopping(input.signal);
     const row = rows[index]!;
-    const entry = input.metadataOnly ? classifyThread(row, root) : await classifyIndexedThread(row, root, input.signal);
+    let entry = input.metadataOnly && !input.collectionScope ? classifyThread(row, root) : await classifyIndexedThread(row, root, input.signal);
+    if (entry.status === "excluded") {
+      const { cwd, ...publicEntry } = entry;
+      entry = input.collectionScope && isCodexNonTextScope(entry.reason)
+        ? { ...publicEntry, ...(typeof (cwd ?? row.cwd) === "string" ? { cwd: (cwd ?? row.cwd) as string } : {}) }
+        : publicEntry;
+    }
     yield { entry, hasMore: index + 1 < rows.length };
   }
 }

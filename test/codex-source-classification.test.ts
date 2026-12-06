@@ -59,7 +59,7 @@ async function throughScheduler(discovery: unknown) {
     }
 }
 describe("closed native classification diagnostics", () => {
-    it("carries actual exec and memory labels through discovery, scheduler and official status without accepting capture", async () => {
+    it("separates exec scope from unknown memory labels through discovery, scheduler and official status", async () => {
         const f = await fixture([{ source: "exec", thread_source: secret }, { source: "cli", thread_source: "memory_consolidation" }, { source: secret, thread_source: secret }, { source: "vscode", thread_source: secret }]);
         vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", f.root);
         vi.stubEnv("AGENTMEMORY_WORKSPACE_ROOT", f.root);
@@ -70,18 +70,17 @@ describe("closed native classification diagnostics", () => {
             unknown: number;
             failures: unknown[];
         };
-        expect(discovery).toMatchObject({ unknown: 4, created: 0, initialized: 0, excluded: 0, reconcileRequired: 0, cycleComplete: true });
+        expect(discovery).toMatchObject({ unknown: 3, created: 0, initialized: 0, excluded: 1, reconcileRequired: 0, cycleComplete: true });
         const fingerprint = (id: string, source: string, subtype: string) => createHash("sha256")
             .update(JSON.stringify(["codex-index-thread-source-v1", id, source, ["string", subtype]])).digest("hex");
-        const expected = [{ source: "exec", threadSource: "not_evaluated" },
-            { source: "cli", threadSource: "memory_consolidation", threadSourceTextSha256: fingerprint("s1", "cli", "memory_consolidation") },
+        const expected = [{ source: "cli", threadSource: "memory_consolidation", threadSourceTextSha256: fingerprint("s1", "cli", "memory_consolidation") },
             { source: "other", threadSource: "not_evaluated" },
             { source: "vscode", threadSource: "other", threadSourceTextSha256: fingerprint("s3", "vscode", secret) }];
         expect(discovery.failures.map((r: any) => r.classificationInput)).toEqual(expected);
         const scheduler = await throughScheduler(discovery), report = attachCodexCaptureBatch(await readCodexSourceStatus(kv as never, "mine"), scheduler);
-        expect(report.pipeline).toMatchObject({ discoveryIssues: 4, discoveryIssueCount: 4, discoveryTargetCount: 4, discoveryDetailsComplete: true });
+        expect(report.pipeline).toMatchObject({ discoveryIssues: 3, discoveryIssueCount: 3, discoveryTargetCount: 3, discoveryDetailsComplete: true });
         expect(report.pipeline!.discoveryRecords.map(r => r.classificationInput)).toEqual(expected);
-        expect(report.pipeline!.discoveryRecords.map(r => r.reason)).toEqual(["unsupported_source", "unsupported_thread_source", "unsupported_source", "unsupported_thread_source"]);
+        expect(report.pipeline!.discoveryRecords.map(r => r.reason)).toEqual(["unsupported_thread_source", "unsupported_source", "unsupported_thread_source"]);
         for (const output of [discovery, scheduler, report])
             expect(JSON.stringify(output)).not.toMatch(/SYNTHETIC_PRIVATE_TOKEN|private-command|private-body|private\\\\source/);
         expect(set).not.toHaveBeenCalled();

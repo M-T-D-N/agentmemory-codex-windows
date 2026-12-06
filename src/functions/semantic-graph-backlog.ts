@@ -1,3 +1,5 @@
+import { CodexCollectionScopeError } from "./codex-source-index.js";
+import { codexCollectionScopeForCapture } from "./codex-text-scope.js";
 import { sessionLifecycleLockKey } from "./session-lifecycle.js";
 import type { IIIClient } from "iii-sdk";
 import {
@@ -506,7 +508,7 @@ export function registerSemanticGraphBacklogFunction(
       batch: SemanticGraphBatch;
       projectLastAttempt: number;
     }> = [];
-    let normalizedSessions = 0;
+    let normalizedSessions = 0, collectionScopeHeldSessions = 0;
     let completionEpoch: Promise<string> | undefined;
     for (const projectSessions of byProject.values()) {
       const projectLastAttempt = projectLastAttempts.get(
@@ -518,6 +520,13 @@ export function registerSemanticGraphBacklogFunction(
         || a.id.localeCompare(b.id),
       );
       for (const session of projectSessions) {
+        try {
+          if (await codexCollectionScopeForCapture(kv, { sessionId: session.id, project: session.project, checkLegacy: true })) continue;
+        } catch (error) {
+          if (!(error instanceof CodexCollectionScopeError)) throw error;
+          collectionScopeHeldSessions++;
+          continue;
+        }
         const observations = await kv.list<CompressedObservation>(
           KV.observations(session.id),
         );
@@ -543,7 +552,7 @@ export function registerSemanticGraphBacklogFunction(
           }
           continue;
         }
-        if (request.checkOnly === true) return { success: true, eligible: true };
+        if (request.checkOnly === true) return { success: true, eligible: true, collectionScopeHeldSessions };
         candidates.push({ session, batch, projectLastAttempt });
         break;
       }
@@ -559,7 +568,8 @@ export function registerSemanticGraphBacklogFunction(
     if (!candidate) {
       return {
         success: true,
-        skipped: "backlog_empty",
+        skipped: collectionScopeHeldSessions ? "collection_scope_unverified" : "backlog_empty",
+        collectionScopeHeldSessions,
         normalizedSessions,
       };
     }
@@ -649,6 +659,7 @@ export function registerSemanticGraphBacklogFunction(
       success: true,
       project: candidate.session.project,
       sessionId: candidate.session.id,
+      collectionScopeHeldSessions,
       cursorMode: candidate.batch.cursorMode,
       observations: candidate.batch.observations.length,
       estimatedInputTokens: candidate.batch.estimatedInputTokens,

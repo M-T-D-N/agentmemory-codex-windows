@@ -1,3 +1,4 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
 import { readCodexRetainedSources } from "../src/functions/codex-retained-source.js";
 import { readCodexInventory } from "../src/replay/codex-inventory.js";
 import { queryAudit } from "../src/functions/audit.js";
@@ -36,6 +37,7 @@ async function fixture(paginated = true) {
   const row: CompressedObservation = { id: "existing", sessionId: "s", project: "p", agentId: "codex-global", timestamp: time(20),
     title: "prompt_submit", type: "conversation", narrative: "previous request", importance: 5, facts: ["retained fact"], concepts: [], files: [], imageData: "retained image" };
   const kv = mockKV(); await kv.set(KV.sessions, session.id, session); await kv.set(KV.observations("s"), row.id, row);
+  seedCodexThreadIndex(root, session, sourcePath);
   const scope = { sessionId: "s", project: "p" }, input = { ...scope, sourcePath }, managed = { sourceRoot: root, agentId: "codex-global" };
   return { root, previousPath, sourcePath, previous, row, kv, scope, input, managed,
     preview: () => initializeCodexSourceCapture(kv, { ...input, dryRun: true }, managed) };

@@ -1,3 +1,4 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -43,6 +44,7 @@ describe("explicit reviewed native source holds", () => {
     root = await mkdtemp(join(tmpdir(), "agentmemory-source-holds-"));
     await mkdir(join(root, "sessions"));
     await writeFile(join(root, sourcePath), jsonl(base()));
+    seedCodexThreadIndex(root, { id: scope.sessionId, cwd: header.payload.cwd, startedAt: stamp }, sourcePath);
     kv = mockKV();
     await kv.set(KV.sessions, scope.sessionId, { id: scope.sessionId, project: scope.project, agentId: "agent", cwd: "C:/work/a",
       startedAt: stamp, status: "completed", observationCount: 0 } satisfies Session);

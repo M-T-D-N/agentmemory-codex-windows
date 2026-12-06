@@ -1,3 +1,5 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
+import { DatabaseSync } from "node:sqlite";
 import { registerApiTriggers } from "../src/triggers/api.js";
 import { NativeSourceLifecycle } from "../src/shutdown.js";
 import { CodexReadBudget } from "../src/replay/codex-read-budget.js";
@@ -401,6 +403,8 @@ describe("native source capture checkpoints", () => {
     expect((await kv.get<Session>(KV.sessions, "s"))!.codexNativeCapture).toMatchObject({
       status: "reconcile_required", issue: "native_source_cursor_invalid" });
     await expect(preview()).rejects.toThrow("cwd does not match");
+    const index = new DatabaseSync(join(root,"state_5.sqlite"));
+    try { index.prepare("UPDATE threads SET cwd = ? WHERE id = ?").run("D:/relocated/p","s"); } finally { index.close(); }
     const input = { ...scope, sourcePath, dryRun: true, reconcileSourceCwd: true };
     const plan = await initializeCodexSourceCapture(kv as never, input, managed());
     expect(plan).toMatchObject({ previousCwd: session.cwd, reconciledSourceCwd: "d:\\relocated\\p" });
@@ -798,6 +802,7 @@ describe("native source capture checkpoints", () => {
     await mkdir(join(root, "sessions"));
     await writeFile(join(root, sourcePath), [{ type: "session_meta", payload: { id: "s", source: "vscode", cwd: session.cwd, timestamp: session.startedAt } },
       { type: "event_msg", payload: { type: "task_started", turn_id: "turn-a" } }, message("m1", 1), message("m2", 21)].map(row => JSON.stringify(row)).join("\n") + "\n");
+    seedCodexThreadIndex(root, session, sourcePath);
     kv = mockKV(); await kv.set(KV.sessions, "s", structuredClone(session));
   });
   afterEach(async () => { await rm(root, { recursive: true, force: true }); });

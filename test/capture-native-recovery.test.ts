@@ -5,7 +5,12 @@ import { captureEventScope } from "../src/capture/event-record.js";
 import type { InboxRecord } from "../src/functions/capture.js";
 import { codexTextDigest } from "../src/replay/codex-match.js";
 const readers = vi.hoisted(() => ({ index: vi.fn(), inventory: vi.fn() }));
-vi.mock("../src/functions/codex-source-index.js", () => ({ readCodexThreadIndex: readers.index }));
+vi.mock("../src/functions/codex-source-index.js", async importOriginal => {
+  const actual=await importOriginal<typeof import("../src/functions/codex-source-index.js")>();
+  return { ...actual, readCodexThreadIndex: readers.index,
+    readCodexCollectionScope: (...args: Parameters<typeof actual.readCodexCollectionScope>) =>
+      actual.readCodexCollectionScope(args[0],args[1],args[2],args[3],{...args[4],readIndex:readers.index}) };
+});
 vi.mock("../src/replay/codex-inventory.js", () => ({ readCodexInventory: readers.inventory }));
 vi.mock("../src/config.js", async importOriginal => ({ ...await importOriginal<Record<string, unknown>>(), getAgentId: () => "owner" }));
 import { resolveStoredNativeCapture } from "../src/functions/capture-native-recovery.js";
@@ -22,7 +27,9 @@ function fixture() {
   kv.store.set(KV.observations("session"), new Map([["original", row]]));
   const rec = { key: "cap_" + "b".repeat(40), eventId: "evs_event", eventSource: "server", sessionId: "session", project: "registered", hookType: "prompt_submit", observationId: "failed", status: "dead", attempts: 1, acceptedAt: "2026-10-10T00:00:01Z", updatedAt: "2026-10-10T00:00:02Z", deadAt: "2026-10-10T00:00:02Z", lastError: "Session project mismatch: legacy != registered", payload: { project: "registered", sessionId: "session", hookType: "prompt_submit", cwd: "/current", timestamp: "2026-10-10T00:00:01Z", data: { codex_turn_id: "turn", prompt: JSON.stringify(text) } } } as InboxRecord;
   kv.store.set(KV.captureInbox, new Map([[rec.key, rec]]));
-  readers.index.mockResolvedValue({ entries: [{ status: "candidate", sourcePath: "sessions/current.jsonl" }] });
+  readers.index.mockResolvedValue({version:5,checkedAt:"2026-10-01T00:00:00Z",nextAfterId:null,
+    entries:[{status:"candidate",sessionId:session.id,sourcePath:"sessions/current.jsonl",cwd:session.cwd,source:"vscode",
+      threadSource:"user",createdAt:source.createdAt,updatedAt:source.createdAt,archived:false}]});
   const inventory = { messages: [message], last: { caughtUp: true, source: { ...source, relativePath: "sessions/current.jsonl" } } };
   readers.inventory.mockResolvedValue(inventory);
   return { kv, rec, row, session, inventory };

@@ -1043,12 +1043,16 @@ function requireSessionId(event) {
 }
 
 export async function nativeCaptureScope(sessionId) {
-  const result = await getJson(`/agentmemory/sessions?project=*&sessionId=${encodeURIComponent(sessionId)}&limit=2`, 2000);
+  const result = await getJson(`/agentmemory/sessions?project=*&sessionId=${encodeURIComponent(sessionId)}&limit=2&collectionScope=codex-text`, 2000);
   if (!Array.isArray(result?.sessions) || result.error || result.success === false) throw Error("Native session ownership lookup failed");
   const [session] = result.sessions;
   if (result.sessions.length > 1 || (result.sessions.length === 1 && session?.id !== sessionId)
       || (result.total !== undefined && result.total !== result.sessions.length))
     throw Error("Native session ownership is inconsistent");
+  if (result.collectionScopeChecked !== true) throw Error("Codex collection scope is unverified");
+  if (result.captureScope === "voice_not_collected" || result.captureScope === "exec_not_collected")
+    return { captureScope: result.captureScope };
+  if (result.captureScope !== undefined) throw Error("Unknown collection scope");
   if (!session?.codexNativeCapture) return null;
   const owner = process.env.AGENT_ID?.trim();
   if (session.codexNativeCapture.source?.sessionId !== sessionId || ![1, 2].includes(session.codexNativeCapture.version)
@@ -1062,10 +1066,12 @@ async function handleSessionStart(event) {
   const sessionId = requireSessionId(event);
   const cwd = resolve(typeof event.cwd === "string" && event.cwd.trim() ? event.cwd : process.cwd());
   const source = await nativeCaptureScope(sessionId);
-  await post("/agentmemory/session/start", { sessionId, project: source?.project ?? projectFor(cwd), cwd: source?.cwd ?? cwd }, 3000);
+  if (source?.captureScope) return;
+  await post("/agentmemory/session/start", { sessionId, project: source?.project ?? projectFor(cwd), cwd: source?.cwd ?? cwd, collectionScope: "codex-text" }, 3000);
 }
 
 async function handleSessionEnd(event) {
+  if ((await nativeCaptureScope(requireSessionId(event)))?.captureScope) return;
   await post("/agentmemory/session/end", { sessionId: requireSessionId(event) }, 3000);
 }
 
@@ -1294,6 +1300,7 @@ async function handleTurnWithinBudget(event, eventName) {
     const ambientOnly = prompt.trim() && !stripCodexAmbientUiBlocks(prompt).trim();
     if (isInternalCodexAmbientPrompt(prompt) || ambientOnly) {
       const owner = await nativeCaptureScope(sessionId);
+      if (owner?.captureScope) return;
       await markSessionExcluded(sessionId, owner?.project ?? projectFor(cwd), owner?.cwd ?? cwd, "codex_internal_prompt", turnId);
     }
     return;
@@ -1303,6 +1310,7 @@ async function handleTurnWithinBudget(event, eventName) {
 
   const observedAt = new Date().toISOString();
   let source = await nativeCaptureScope(sessionId);
+  if (source?.captureScope) return;
   const project = source?.project ?? projectFor(cwd);
   const bypass = isPrompt ? recallBypass(text) : null;
   if (isPrompt && !bypass) await adaptPromptBudget();
@@ -1359,6 +1367,7 @@ async function handleTurnWithinBudget(event, eventName) {
       recallOwnerConfirmed = false;
       source = await nativeCaptureScope(sessionId);
       if (!source) throw new Error("Native session owner unavailable after registration");
+      if (source.captureScope) return;
       recallOwnerConfirmed = source.project === project;
     }
     const capture = await post("/agentmemory/session/start", { action: "capture-source", project: source.project, sessionId, ...(isPrompt ? { promptTurnId: turnId, promptTextDigest: createHash("sha256").update(stripPrivateData(text)).digest("hex") } : {}) });

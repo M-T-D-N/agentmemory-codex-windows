@@ -4,7 +4,7 @@
 
 현재 공개된 최신 Windows 시험판은 **preview.19 / r269**이며 AgentMemory 0.9.30을 포함합니다. 설치하려면 같은 Release의 런처, ZIP, 설명 파일과 체크섬을 함께 사용하세요. [preview.19 다운로드](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [해당 버전 설치 안내](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md)
 
-**배포 후보는 preview.21 / r302**(`0.1.0-preview.21`)입니다. 기준은 업스트림 AgentMemory 0.9.34와 데이터 계약 버전 5입니다. 직접 갱신 대상은 AgentMemory 0.9.30 기반의 비공개 관리 설치 preview.20 / r293입니다. 공개 시 preview.21 Release에서 배포물의 소스 커밋, 해당 CI 실행과 다운로드 파일의 해시를 확인할 수 있습니다. [공개 후 preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [업스트림 소스](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [변경 이력](../CHANGELOG.md)
+**배포 후보는 preview.21 / r303**(`0.1.0-preview.21`)입니다. 기준은 업스트림 AgentMemory 0.9.34와 데이터 계약 버전 5입니다. 직접 갱신 대상은 AgentMemory 0.9.30 기반의 비공개 관리 설치 preview.20 / r293입니다. 공개 시 preview.21 Release에서 배포물의 소스 커밋, 해당 CI 실행과 다운로드 파일의 해시를 확인할 수 있습니다. [공개 후 preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [업스트림 소스](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [변경 이력](../CHANGELOG.md)
 
 기존 설치의 상태 확인에서 HTTP 503과 `shutdown_failed`가 표시되면 현재 저장소와 종료 로그를 보존한 뒤 복구 절차를 확인하세요. [Windows 복구 안내](../packaging/windows-codex/README.md#recovering-a-session-with-a-pending-metadata-update)
 
@@ -24,6 +24,8 @@
 기준 환경은 Windows 11 x64, Windows PowerShell 5.1, Node.js 24+입니다. 신규 설치 기본값에서 REST·stream·viewer·Windows MCP는 루프백 **3111–3114**, 엔진은 **49134**를 씁니다. 설치기가 실제 포트와 경로를 대조합니다. Daemon·Watchdog 예약 작업과 로컬 DPAPI 인증은 현재 사용자 소유입니다. 로컬 Qwen은 선택 기능으로 그래프 추출에 사용합니다. Codex Desktop과 Codex CLI는 같은 관리 훅과 루프백 MCP 등록을 사용합니다. [설치 옵션과 복구 범위](../INSTALL_FOR_AGENTS.md) · [운영 안내](../packaging/windows-codex/README.md)
 
 ## 수집·검색·그래프 변경점
+
+일반 텍스트 채팅만 수집합니다. 정확한 Codex exec 실행과 realtime_voice 음성 채팅은 회상·수집을 건너뛰고 상태에 각각 별도 건수로 표시합니다. 기존 저장 기록은 보존하며 출처가 불명확한 입력은 계속 검토 대상으로 남습니다.
 
 업스트림에는 상태를 유지하지 않는 `POST /agentmemory/mcp`가 추가됐고, 핵심 도구 9개에 `memory_lesson_recall`이 포함됐습니다. Windows 관리형 Codex 연결은 별도로 인증하는 루프백 `/mcp`를 사용합니다. 소스에는 MCP 도구 58개, 리소스 6개, 프롬프트 3개, 스킬 17개가 정의돼 있습니다. HTTP 메서드와 경로를 한 쌍으로 세면 REST 엔드포인트가 153개입니다. MCP용 HTTP 경로 9개는 [API 참조](../plugin/skills/agentmemory-rest-api/REFERENCE.md)에 별도로 나옵니다. 관리형 훅 4개가 세션·사용자 입력·최종 응답을 원문 관측에 연결합니다. 프로젝트와 에이전트 범위를 지키며, 키워드·저장 그래프·선택적 벡터 검색은 각각 준비 상태가 다를 수 있습니다.
 

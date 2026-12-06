@@ -1,3 +1,4 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { appendFile, mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { zstdCompressSync } from "node:zlib";
@@ -498,6 +499,7 @@ describe("legacy assistant phase proved by the same turn completion", () => {
       const scope = {sessionId:input.sessionId,project:"a"}, managed={sourceRoot:input.sourceRoot,agentId:"codex-global"};
       await kv.set(KV.sessions,scope.sessionId,{id:scope.sessionId,project:scope.project,cwd:"C:/work/a",agentId:managed.agentId,
         startedAt:header.payload.timestamp,observationCount:0,status:"active"});
+      seedCodexThreadIndex(input.sourceRoot, { id:scope.sessionId, cwd:"C:/work/a", startedAt:header.payload.timestamp }, input.sourcePath);
       const init = {...scope,sourcePath:input.sourcePath};
       const preview=await initializeCodexSourceCapture(kv as never,{...init,dryRun:true},managed);
       if (!late) expect(preview).toMatchObject({phaseSelections:[{selectedNativeId:id,unselected:{nativeMessageId:other}}]});

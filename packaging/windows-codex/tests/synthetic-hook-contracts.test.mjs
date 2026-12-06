@@ -37,12 +37,16 @@ test("independent synthetic source and loopback contracts", async (t) => {
       const url = new URL(request.url, "http://127.0.0.1");
       const project = body.project ?? url.searchParams.get("project");
       requests.push({ path: url.pathname, project, mode, action: body.action, cwd: body.cwd });
+      if (url.pathname === "/agentmemory/sessions" && mode.startsWith("scope-")) {
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify({ sessions: [], total: 0, collectionScopeChecked: mode !== "scope-old-server", captureScope: mode === "scope-old-server" ? undefined : mode.slice(6) })); return;
+      }
       const lateOwner = mode.startsWith("late-");
       if (url.pathname === "/agentmemory/sessions" && url.searchParams.get("project") === "*" && (mode.startsWith("owner-") || lateOwner)) {
         const ownerLookups = requests.filter(row => row.mode === mode && row.path === url.pathname && row.project === "*").length;
         if (lateOwner && (ownerLookups === 1 || mode === "late-missing")) {
           response.setHeader("Content-Type", "application/json");
-          response.end(JSON.stringify({ sessions: [] })); return;
+          response.end(JSON.stringify({ sessions: [], collectionScopeChecked: true })); return;
         }
         if (mode === "owner-unavailable") {
           response.writeHead(503); response.end("Synthetic owner unavailable"); return;
@@ -52,7 +56,7 @@ test("independent synthetic source and loopback contracts", async (t) => {
         const owner = { id, project: projectB, cwd: join(root, projectB), agentId: process.env.AGENT_ID || "synthetic-agent",
           codexNativeCapture: { version: 1, source: { sessionId: id } } };
         const owners = mode === "owner-duplicate" ? [owner, { ...owner, project: projectA }] : [owner];
-        response.end(JSON.stringify({ sessions: owners.slice(0, Number(url.searchParams.get("limit"))),
+        response.end(JSON.stringify({ collectionScopeChecked: true, sessions: owners.slice(0, Number(url.searchParams.get("limit"))),
           ...(mode === "owner-total" ? { total: 2 } : {}) }));
         return;
       }
@@ -82,7 +86,7 @@ test("independent synthetic source and loopback contracts", async (t) => {
         : url.pathname === "/agentmemory/smart-search"
           ? { mode: "expanded", truncated: false, results: [entry(project), entry(project === projectA ? projectB : projectA)] }
         : url.pathname === "/agentmemory/observations" ? { observations: [], total: 0, nextOffset: null }
-        : url.pathname === "/agentmemory/sessions" ? { sessions: [] }
+        : url.pathname === "/agentmemory/sessions" ? { sessions: [], collectionScopeChecked: true }
         : url.pathname === "/agentmemory/session/exclude" ? { success: true, preservedActiveSession: true }
         : url.pathname === "/agentmemory/graph/query" ? { nodes: [], edges: [] }
         : url.pathname === "/agentmemory/memories" ? { memories: [] }
@@ -162,6 +166,36 @@ test("independent synthetic source and loopback contracts", async (t) => {
       } finally { process.stdout.write = previousWrite; }
       return JSON.parse(output.join(""));
     }
+
+    await t.test("repeated voice and exec prompt/final hooks send no recall, capture, transcript or graph requests", async () => {
+      const priorWrite = process.stdout.write, output = [];
+      try {
+        process.stdout.write = function(chunk, ...args) { output.push(String(chunk)); const callback=args.find(v=>typeof v==="function"); if(callback)callback();return true; };
+        for (mode of ["scope-voice_not_collected", "scope-exec_not_collected"]) {
+          const start = requests.length;
+          for (let n=0;n<2;n++) {
+            await product.handleTurn({ session_id:"shared-session",turn_id:"same-turn",cwd:join(root,projectA),
+              prompt:"SYNTHETIC_NON_TEXT_SENTINEL" }, "UserPromptSubmit");
+            await product.handleTurn({ session_id:"shared-session",turn_id:"same-turn",cwd:join(root,projectA),
+              last_assistant_message:"SYNTHETIC_NON_TEXT_SENTINEL" }, "Stop");
+          }
+          assert.equal(requests.length-start,4);
+          assert.ok(requests.slice(start).every(row=>row.path==="/agentmemory/sessions" && row.project==="*"));
+        }
+        assert.ok(!output.join("").includes("SYNTHETIC_NON_TEXT_SENTINEL"));
+      } finally { process.stdout.write=priorWrite;mode="normal"; }
+    });
+
+    await t.test("unconfirmed or unknown scope replies keep recall and capture closed", async () => {
+      try {
+        for (mode of ["scope-old-server", "scope-unknown-similar"]) {
+          const start=requests.length;
+          await assert.rejects(product.nativeCaptureScope("shared-session"));
+          assert.equal(requests.length-start,1);
+          assert.equal(requests.at(-1).path,"/agentmemory/sessions");
+        }
+      } finally { mode="normal"; }
+    });
 
     await t.test("hook preserves recalled original pointers when its synthetic capture endpoint fails", async () => {
       const outputValue = await submitPrompt();

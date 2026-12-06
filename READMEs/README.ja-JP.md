@@ -4,7 +4,7 @@
 
 最新の公開 Windows プレビューは **preview.19 / r269** で、AgentMemory 0.9.30 を収録しています。インストールには同じ Release のランチャー、ZIP、記述ファイル、チェックサムを組み合わせてください。[preview.19 のダウンロード](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [この版のインストールガイド](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md)
 
-**配布候補は preview.21 / r302**（`0.1.0-preview.21`）です。アップストリームの AgentMemory 0.9.34 とデータ契約バージョン 5 に対応します。直接更新の対象は AgentMemory 0.9.30 系の非公開の管理環境 preview.20 / r293 です。公開時には preview.21 の Release で配布物のソースコミット、対応する CI 実行、各ファイルのハッシュを確認できます。[公開後の preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [アップストリームのソース](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [変更履歴](../CHANGELOG.md)
+**配布候補は preview.21 / r303**（`0.1.0-preview.21`）です。アップストリームの AgentMemory 0.9.34 とデータ契約バージョン 5 に対応します。直接更新の対象は AgentMemory 0.9.30 系の非公開の管理環境 preview.20 / r293 です。公開時には preview.21 の Release で配布物のソースコミット、対応する CI 実行、各ファイルのハッシュを確認できます。[公開後の preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [アップストリームのソース](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [変更履歴](../CHANGELOG.md)
 
 既存の環境でヘルスチェックが HTTP 503 と `shutdown_failed` を返した場合は、現在のストアと終了ログを保存してから復旧手順を確認してください。[Windows の復旧手順](../packaging/windows-codex/README.md#recovering-a-session-with-a-pending-metadata-update)
 
@@ -24,6 +24,8 @@
 基準環境は Windows 11 x64、Windows PowerShell 5.1、Node.js 24+ です。新規構成の既定では REST・stream・viewer・Windows MCP がループバックの **3111–3114**、エンジンが **49134** を使用します。インストーラーは実際のポートとパスを検査します。Daemon・Watchdog のタスクおよびローカル DPAPI 認証は現在のユーザーが所有します。ローカル Qwen は任意で、グラフ抽出に使用します。 Codex Desktop と Codex CLI は同じ管理フックとループバック MCP 登録を利用します。 [インストールオプションと復旧の範囲](../INSTALL_FOR_AGENTS.md) · [運用ガイド](../packaging/windows-codex/README.md)
 
 ## 収集・検索・グラフの変更
+
+通常のテキストチャットのみを収集します。Codex の正確な exec 実行と realtime_voice 音声チャットは想起・収集を行わず、状態にそれぞれ別の件数を表示します。既存の保存記録は保持し、出典が不明な入力は引き続き確認対象です。
 
 アップストリームにステートレスな `POST /agentmemory/mcp` が追加され、9 個のコアツールに `memory_lesson_recall` が含まれます。Windows 管理下の Codex 接続には個別に認証するループバック `/mcp` を使用します。ソースには MCP ツール 58 個、リソース 6 個、プロンプト 3 個、スキル 17 個があります。HTTP メソッドとパスの組み合わせで数えた REST エンドポイントは 153 件です。MCP 用の HTTP ルート 9 件は [API リファレンス](../plugin/skills/agentmemory-rest-api/REFERENCE.md) に別途掲載しています。管理フック 4 個がセッション・ユーザー入力・最終応答を出典の観測に関連付けます。プロジェクトとエージェントの範囲を維持し、キーワード・保存済みグラフ・任意のベクトル検索は個別に準備状態を確認できます。
 

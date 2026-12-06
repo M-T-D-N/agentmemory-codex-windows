@@ -1,3 +1,5 @@
+import { codexCollectionScopeForCapture } from "../functions/codex-text-scope.js";
+import { CodexCollectionScopeError, readCodexCollectionScope } from "../functions/codex-source-index.js";
 import { parseExportOptions } from "../functions/export-options.js";
 import { isSourceIndexCwdMismatch, SOURCE_INDEX_CWD_MISMATCH_REASON } from "../functions/codex-source-index.js";
 import { NativeSourceLifecycle, type WorkerShutdownStatus } from "../shutdown.js";
@@ -1399,6 +1401,7 @@ function registerApiRoutes(
         }
       },
     });
+    if (result.status === "not_collected") return result;
     if (!result.indexPending) nativeIndexReady.add(input.sessionId);
     if (result.captured > 0) {
       try { onNativeCaptured?.(); } catch { logger.warn("Graph wake deferred after native capture was stored"); }
@@ -1517,6 +1520,17 @@ function registerApiRoutes(
           ? body.agentId.trim().slice(0, 128)
           : undefined;
       const agentId = requestAgentId ?? getAgentId();
+      if (body.collectionScope === "codex-text") {
+        if (agentId !== getAgentId()) return { status_code: 409, body: { error: "Codex collection scope is unavailable" } };
+        try {
+          const collectionScope = await codexCollectionScopeForCapture(kv, { sessionId, project, cwd, codex: true },
+            { sourceRoot: process.env.AGENTMEMORY_CODEX_SOURCE_ROOT, agentId });
+          if (collectionScope) return { status_code: 200, body: { skipped: true, captureScope: collectionScope } };
+        } catch (error) {
+          if (!(error instanceof CodexCollectionScopeError)) throw error;
+          return { status_code: 409, body: { error: "Codex collection scope is unavailable" } };
+        }
+      }
       const start = await withKeyedLock(sessionLifecycleLockKey(sessionId), async () => {
         const existing = await kv.get<Session>(KV.sessions, sessionId);
         const prepared = prepareSessionStart(existing, {
@@ -1944,6 +1958,24 @@ function registerApiRoutes(
         );
         summaries.push(...results);
       }
+      // Only the authenticated exact managed-session lookup exposes a fixed scope label.
+      const owner = getAgentId(), sourceRoot = process.env.AGENTMEMORY_CODEX_SOURCE_ROOT;
+      const scopedOwner = requestReadOwner(req.query_params?.["agentId"], req.query_params?.["callerAgentId"]);
+      const exactOwned = sessions.find(s => s.id === sessionId);
+      const collectionRequested = req.query_params?.["collectionScope"] === "codex-text";
+      if (collectionRequested) {
+        const configured = requireConfiguredSecret(secret, "Codex collection scope");
+        if (configured) return configured;
+      }
+      if (collectionRequested && (!sessionId || !owner || scopedOwner && scopedOwner !== owner ||
+          exactOwned && (exactOwned.agentId !== owner || !eligible.some(s => s.id === sessionId)) ||
+          !exactOwned && project !== "*"))
+        return { status_code: 409, body: { error: "Codex collection scope is unavailable" } };
+      let captureScope;
+      if (collectionRequested && sessionId && owner && sourceRoot) {
+        try { captureScope = await readCodexCollectionScope(sourceRoot, sessionId, exactOwned?.cwd); }
+        catch { return { status_code: 409, body: { error: "Codex collection scope is unavailable" } }; }
+      }
       const withSummary = page.map((s, i) =>
         summaries[i] ? { ...s, summary: summaries[i] } : s,
       );
@@ -1951,6 +1983,8 @@ function registerApiRoutes(
         status_code: 200,
         body: {
           sessions: withSummary,
+          ...(collectionRequested && sourceRoot ? { collectionScopeChecked: true } : {}),
+          ...(captureScope ? { captureScope } : {}),
           total: filtered.length,
           limit,
           offset: paged.offset,

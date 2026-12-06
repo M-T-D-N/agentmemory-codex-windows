@@ -1,3 +1,4 @@
+import { codexCollectionScopeForCapture } from "./codex-text-scope.js";
 import { initializeCodexSourceMetadata, CodexMetadataOnlyError } from "./codex-source-metadata.js";
 import { readCodexThreadIndex } from "./codex-source-index.js";
 import { throwIfNativeSourceStopping } from "../shutdown.js";
@@ -128,7 +129,7 @@ async function scopedSession(kv: StateKV, scope: Scope, managed: ManagedSource, 
 export async function initializeCodexSourceCapture(kv: StateKV,
   input: Scope & { sourcePath: string; dryRun: boolean; metadataOnly?: boolean; metadataOnlyMode?: "finalize-audited"; expectedVersion?: string; reason?: string; reconcileDuplicates?: boolean; retainUnmatched?: boolean; reviewSourceHolds?: boolean; reconcileSourceCwd?: boolean; readTimeoutMilliseconds?: number },
   managed: ManagedSource, readWindow: typeof readCodexWindow = readCodexWindow,
-  readIndex: typeof readCodexThreadIndex = readCodexThreadIndex,
+  readIndex?: typeof readCodexThreadIndex,
 ) {
   if (input.metadataOnly !== undefined && typeof input.metadataOnly !== "boolean") throw Error("metadataOnly must be a boolean");
   if (input.metadataOnlyMode !== undefined && (input.metadataOnly !== true || input.metadataOnlyMode !== "finalize-audited")) throw Error("Unsupported metadata-only mode");
@@ -138,6 +139,9 @@ export async function initializeCodexSourceCapture(kv: StateKV,
   if ((input.reconcileSourceCwd !== undefined && typeof input.reconcileSourceCwd !== "boolean") || (input.reviewSourceHolds !== undefined && typeof input.reviewSourceHolds !== "boolean") || (input.retainUnmatched !== undefined && typeof input.retainUnmatched !== "boolean") || (input.reconcileDuplicates !== undefined && typeof input.reconcileDuplicates !== "boolean") || typeof input.dryRun !== "boolean" || (!input.dryRun && (!/^[a-f0-9]{64}$/.test(input.expectedVersion ?? "") ||
     typeof input.reason !== "string" || !input.reason.trim() || input.reason.length > 512))) throw Error("Capture initialization requires an explicit preview or its expectedVersion and reason");
   codexInventoryWindowBound({ maxWindows: managed.maxInventoryWindows });
+  const collectionScope = await codexCollectionScopeForCapture(kv, { ...input, codex: true, signal: managed.signal }, { ...managed, readIndex });
+  throwIfNativeSourceStopping(managed.signal);
+  if (collectionScope) throw Error(collectionScope);
   if (readWindow !== readCodexWindow) return initializeCodexSourceCaptureWithReader(kv, input, managed, readWindow);
   const budget = managed.readBudget ?? new CodexReadBudget({ maxMilliseconds: input.readTimeoutMilliseconds ?? 30_000 }, managed.signal);
   return withReadOnlyCodexSource(managed.sourceRoot, input.sourcePath, input.sessionId,
@@ -364,11 +368,16 @@ async function initializeCodexSourceCaptureWithReader(kv: StateKV,
 }
 
 export async function captureCodexSourceWindow(kv: StateKV, input: Scope, managed: ManagedSource,
-  options: { readWindow?: typeof readCodexWindow; publish?: (indexRows: CompressedObservation[], eventRows: CompressedObservation[]) => Promise<void>; rebuildIndex?: boolean } = {},
+  options: { readWindow?: typeof readCodexWindow; readIndex?: typeof readCodexThreadIndex; publish?: (indexRows: CompressedObservation[], eventRows: CompressedObservation[]) => Promise<void>; rebuildIndex?: boolean } = {},
 ) {
   return withObservationWrite(() => withKeyedLock(sessionLifecycleLockKey(input.sessionId), async () => {
     throwIfNativeSourceStopping(managed.signal);
     const session = await scopedSession(kv, input, managed);
+    throwIfNativeSourceStopping(managed.signal);
+    const collectionScope = await codexCollectionScopeForCapture(kv, { ...input, codex: true, signal: managed.signal }, { ...managed, readIndex: options.readIndex });
+    throwIfNativeSourceStopping(managed.signal);
+    if (collectionScope) return { sessionId: session.id, status: "not_collected" as const, captureScope: collectionScope,
+      captured: 0, inserted: 0, indexPending: false, skipped: true };
     const canonicalSession = { id: session.id, project: session.project, agentId: session.agentId };
     const state = session.codexNativeCapture;
     if (!state || ![1, 2].includes(state.version) || !state.cursor || state.status === "reconcile_required") throw Error("Native source requires capture initialization");

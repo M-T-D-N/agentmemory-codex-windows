@@ -290,6 +290,11 @@ export function evaluateStatus(input: StatusInputs): StatusReport {
     if (native?.batch && native.batch.freshness !== "current") problems.push({ level: "warn", code: "native-capture-cycle-unverified",
       message: "Source metadata was read, but the latest collection cycle is stale or has not been observed.",
       fix: "Inspect the batch observation time and the exact current source issues; service health does not prove collection progress." });
+    const collection = native?.pipeline?.collectionScope;
+    if (collection && ((collection.voiceNotCollected ?? 0) > 0 || (collection.execNotCollected ?? 0) > 0))
+      problems.push({ level: "info", code: "native-text-only-scope",
+        message: "Text-chat collection scope: " + (collection.voiceNotCollected ?? "unverified") + " voice chats and " + (collection.execNotCollected ?? "unverified") + " exec runs are not collected.",
+        fix: "No action required for this scope choice. Existing stored records are preserved; unknown sources and collection failures remain separate." });
     if (native?.pipeline?.discoveryIssues) problems.push({ level: "warn", code: "native-discovery-attention",
       message: `Native source discovery has ${native.pipeline.discoveryIssues} issue signals in the server-wide discovery cycle. ` +
         `Known reasons on this page: ${[...new Set(native.pipeline.discoveryRecords.map(row => row.reason))].join(", ") || "details unavailable"}.`,

@@ -36,6 +36,7 @@ describe("exact indexed source inspection", () => {
     } finally { db.close(); }
   }
   async function seed(count = 2) {
+    index({rollout_path:join(root,sourcePath)});
     raw = Buffer.from([{ type: "session_meta", payload: { id: scope.sessionId, source: "vscode", cwd: root, timestamp: startedAt } },
       { type: "event_msg", payload: { type: "task_started", turn_id: "synthetic-turn" } },
       ...Array.from({ length: count }, (_, i) => message(i))].map(row => JSON.stringify(row)).join("\n") + "\n");

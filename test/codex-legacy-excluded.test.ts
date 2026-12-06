@@ -1,3 +1,4 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
 import { queryAudit } from "../src/functions/audit.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
@@ -47,6 +48,7 @@ describe("source attestation of existing excluded final responses", () => {
     root = await mkdtemp(join(tmpdir(), "agentmemory-excluded-final-"));
     await mkdir(join(root, "sessions"));
     await writeSource();
+    seedCodexThreadIndex(root, session, sourcePath);
     kv = mockKV();
     await kv.set(KV.sessions, "s", structuredClone(session));
     await kv.set(KV.observations("s"), old.id, structuredClone(old));

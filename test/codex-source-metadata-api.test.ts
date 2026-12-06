@@ -1,3 +1,4 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
@@ -46,14 +47,14 @@ describe("authenticated metadata-only API with isolated native index and files",
         type: "message", role: "user", id: "synthetic-user", content: [{ type: "input_text", text: privateText }] } },
     ].map(row => JSON.stringify(row)).join("\n") + "\n");
     kv = state(); await kv.set<Session>(KV.sessions, sessionId, { id: sessionId, project, agentId, cwd, startedAt, status: "active", observationCount: 0 });
+    seedCodexThreadIndex(root, {id:sessionId,cwd,startedAt}, oldPath);
     const managed = { sourceRoot: root, agentId }, input = { ...scope, sourcePath: oldPath, dryRun: true };
     const preview = await initializeCodexSourceCapture(kv as never, input, managed);
     await initializeCodexSourceCapture(kv as never, { ...input, dryRun: false, expectedVersion: preview.expectedVersion, reason: "synthetic initial seed" }, managed);
     await captureCodexSourceWindow(kv as never, scope, managed, { publish: async () => {} });
     await rename(join(root, oldPath), join(root, path));
     db = new DatabaseSync(join(root, "state_5.sqlite"));
-    db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, source TEXT, thread_source TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, archived INTEGER)");
-    db.prepare("INSERT INTO threads VALUES(?,?,?,?,?,?,?,?)").run(sessionId, join(root, path), cwd, "vscode", "user", Date.parse(startedAt), Date.parse(startedAt) + 1000, 1);
+    db.prepare("UPDATE threads SET rollout_path=?, updated_at_ms=?, archived=1 WHERE id=?").run(join(root,path),Date.parse(startedAt)+1000,sessionId);
     vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", root); vi.stubEnv("AGENT_ID", agentId);
     sdk = mockSdk({ looseTrigger: true });
     registerApiTriggers(sdk as never, kv as never, async () => ({ context: "", blocks: 0, tokens: 0 }), secret);

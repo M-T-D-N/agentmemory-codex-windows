@@ -236,7 +236,8 @@ async function reconcileCodexSourceMetadata(
         const page = await readIndex(managed.sourceRoot, { sessionId: initial.id, limit: 1, metadataOnly: true, signal: managed.signal });
         const entry = page.entries[0];
         if (page.version !== 5 || page.nextAfterId !== null || page.entries.length !== 1 || !entry || entry.status !== "candidate" ||
-            entry.sessionId !== initial.id || entry.cwd !== cwd || entry.sourcePath !== input.sourcePath || entry.source !== oldState.source.source) reject();
+            entry.sessionId !== initial.id || entry.cwd !== cwd || entry.sourcePath !== input.sourcePath || entry.source !== oldState.source.source ||
+            !["cli", "vscode"].includes(entry.source) || entry.threadSource === "realtime_voice") reject();
         return structuredClone({ version: page.version, entries: page.entries, nextAfterId: page.nextAfterId });
       };
       const indexed = await indexSnapshot();

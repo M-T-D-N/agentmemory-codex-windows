@@ -9,7 +9,7 @@ import { sessionLifecycleLockKey } from "./session-lifecycle.js";
 import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
 import { logger } from "../logger.js";
 import { localQwenBackgroundDeferral } from "../providers/local-qwen-lifecycle.js";
-import { iterateCodexThreadIndex, lookupCodexSourceIndex, readCodexThreadIndex, projectCodexClassificationInput, type CodexClassificationInput } from "./codex-source-index.js";
+import { iterateCodexThreadIndex, lookupCodexSourceIndex, readCodexThreadIndex, projectCodexClassificationInput, isCodexNonTextScope, type CodexClassificationInput } from "./codex-source-index.js";
 import { discoverCodexSession, existingCodexDiscoveryStatus } from "./codex-source-discovery.js";
 import { projectFor, readProjectRegistry } from "../../packaging/windows-codex/hooks/codex-project.mjs";
 import { readArchiveVisibility } from "./archive.js";
@@ -80,6 +80,8 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     const result = { scanned: 0, created: 0, initialized: 0, relocated: 0, managed: 0, excluded: 0, pending: 0, reconcileRequired: 0, unknown: 0,
       cycleComplete: false, readySessionIds: [] as string[], reconciliation: [] as Array<{ sessionId: string; reason: string }>,
       failures: [] as Array<{ sessionId: string; error: string; classificationInput?: CodexClassificationInput }> };
+    const notCollected = { voice: 0, exec: 0 };
+    Object.assign(result, { notCollected });
     let inspected = 0;
     let hasMore = false;
     for await (const next of entries) {
@@ -87,7 +89,11 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
       checkStopping();
       result.scanned++;
       try {
-        if (entry.status === "excluded") result.excluded++;
+        if (entry.status === "excluded") {
+          result.excluded++;
+          if (entry.reason === "voice_not_collected") notCollected.voice++;
+          if (entry.reason === "exec_not_collected") notCollected.exec++;
+        }
         else if (entry.status === "unknown") { result.unknown++; result.failures.push({ sessionId: entry.sessionId, error: entry.reason,
           ...(entry.classificationInput ? { classificationInput: entry.classificationInput } : {}) }); }
         else if (entry.status === "candidate") {
@@ -196,8 +202,9 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
         const attemptStartedAt = Date.now();
         try {
           const captured = await sdk.trigger({ function_id: "mem::codex-source-capture", payload: { project: session.project, sessionId: session.id } }) as {
-            status?: string; inserted?: number; bytesReadThrough?: number; snapshotBytes?: number; issue?: { reason?: string };
+            status?: string; captureScope?: unknown; inserted?: number; bytesReadThrough?: number; snapshotBytes?: number; issue?: { reason?: string };
           };
+          if (captured?.status === "not_collected" && isCodexNonTextScope(captured.captureScope) && captured.inserted === 0) break;
           if (!captured || !["pending", "caught_up", "caught_up_with_holds", "unknown"].includes(captured.status ?? "") ||
               !Number.isSafeInteger(captured.inserted) || captured.inserted! < 0 ||
               !Number.isSafeInteger(captured.bytesReadThrough) || captured.bytesReadThrough! < 0 ||
@@ -279,6 +286,8 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
   let captureCycleComplete: boolean | null = null;
   let consecutiveFailures = 0, disabled = false;
   let discoveryIssues = 0, completedDiscoveryIssues = 0, captureIssues = 0, sourceUnavailableCount = 0, archivedUnavailableCount = 0, graphFailures = 0, unresolvedCaptures = 0, sourceHolds = 0;
+  let notCollectedCycle = { voice: 0, exec: 0 }, notCollectedComplete = true;
+  let completedNotCollected: { voice: number; exec: number } | null = null;
   const discoveryRecords = new Map<string, { sessionId: string | null; category: string; reason: string; observedAt: string; classificationInput?: CodexClassificationInput }>();
   let completedDiscoveryRecords: Array<{ sessionId: string | null; category: string; reason: string; observedAt: string; classificationInput?: CodexClassificationInput }> = [];
 
@@ -321,6 +330,8 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
     pipeline: {
       scope: "server_discovery_and_graph", discoveryIssues: Math.max(discoveryIssues, completedDiscoveryIssues),
       schedulerFailures: consecutiveFailures, graphFailures,
+      collectionScope: { policy: "text_chats_only", voiceNotCollected: completedNotCollected?.voice ?? null,
+        execNotCollected: completedNotCollected?.exec ?? null },
       observedAt: lastCompletedAt === undefined ? null : new Date(lastCompletedAt).toISOString(),
       discoveryCycleCompletedAt: lastDiscoveryCompletedAt === undefined ? null : new Date(lastDiscoveryCompletedAt).toISOString(),
       discoveryIssueCount: all.length, discoveryTargetCount: new Set(all.flatMap(row => row.sessionId ? [row.sessionId] : [])).size,
@@ -356,9 +367,12 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
           const captured = await sdk.trigger({ function_id: "mem::codex-source-capture", payload: {
             sessionId: request.sessionId, project: request.project, promptTurnId: request.promptTurnId,
             ...(request.promptTextDigest !== undefined ? {promptTextDigest: request.promptTextDigest} : {}),
-          } }) as { promptCaptured?: boolean; status?: string };
-          if (!captured || typeof captured.promptCaptured !== "boolean") throw Error("Invalid prompt capture response");
-          completed = captured.promptCaptured || !["pending", "caught_up", "caught_up_with_holds"].includes(captured.status ?? "");
+          } }) as { promptCaptured?: boolean; status?: string; captureScope?: unknown };
+          if (captured?.status === "not_collected" && isCodexNonTextScope(captured.captureScope)) completed = true;
+          else {
+            if (!captured || typeof captured.promptCaptured !== "boolean") throw Error("Invalid prompt capture response");
+            completed = captured.promptCaptured || !["pending", "caught_up", "caught_up_with_holds"].includes(captured.status ?? "");
+          }
         } catch (error) {
           if (stopped && isNativeSourceShutdown(error)) return;
           promptFailure = true;
@@ -373,7 +387,7 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
       const result = await sdk.trigger({ function_id: "mem::codex-source-drain", payload: fastDrain ? { continueCapture: true } : {} }) as {
         disabled?: boolean; unknown?: number; failures?: unknown[]; captureUnknown?: number; sourceUnavailable?: number; archivedSourceUnavailable?: number; requiresReconciliation?: number; graphFailures?: number; unresolvedCaptures?: number; sourceHolds?: number;
         captureCycleComplete?: boolean; moreCaptureWork?: boolean;
-        discovery?: { disabled?: boolean; unknown?: number; reconcileRequired?: number; cycleComplete?: boolean; failures?: unknown[]; reconciliation?: unknown[] };
+        discovery?: { notCollected?: { voice: number; exec: number }; disabled?: boolean; unknown?: number; reconcileRequired?: number; cycleComplete?: boolean; failures?: unknown[]; reconciliation?: unknown[] };
       };
       if (!result || typeof result !== "object" || (result.disabled !== true &&
           (![result.captureUnknown, result.sourceUnavailable ?? 0, result.archivedSourceUnavailable ?? 0, result.requiresReconciliation, result.unknown, result.graphFailures, result.unresolvedCaptures ?? 0].every(value => Number.isSafeInteger(value) && value! >= 0) ||
@@ -397,7 +411,13 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
       recordDiscovery(result.discovery?.failures, "discovery_unknown");
       recordDiscovery(result.discovery?.reconciliation, "discovery_reconciliation");
       discoveryIssues += (result.discovery?.unknown ?? 0) + (result.discovery?.reconcileRequired ?? 0);
+      const excluded = result.discovery?.notCollected;
+      if (excluded && [excluded.voice, excluded.exec].every(v => Number.isSafeInteger(v) && v >= 0)) {
+        notCollectedCycle.voice += excluded.voice; notCollectedCycle.exec += excluded.exec;
+      } else if (result.discovery?.cycleComplete !== undefined) notCollectedComplete = false;
       if (result.discovery?.cycleComplete === true) {
+        completedNotCollected = notCollectedComplete ? { ...notCollectedCycle } : null;
+        notCollectedCycle = { voice: 0, exec: 0 }; notCollectedComplete = true;
         completedDiscoveryRecords = [...discoveryRecords.values()]; discoveryRecords.clear();
         completedDiscoveryIssues = discoveryIssues; discoveryIssues = 0; lastDiscoveryCompletedAt = Date.now();
       }

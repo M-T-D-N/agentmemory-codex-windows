@@ -1,3 +1,4 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFile, appendFile, copyFile, mkdir, mkdtemp, realpath, rename, rm, rmdir, stat, utimes, writeFile, readdir } from "node:fs/promises";
@@ -27,9 +28,10 @@ vi.mock("node:fs/promises", async importOriginal => {
   return { ...actual, readdir: vi.fn(actual.readdir) };
 });
 
-vi.mock("../src/functions/codex-source-index.js", () => {
-  const readCodexThreadIndex = vi.fn();
-  return { readCodexThreadIndex, async *iterateCodexThreadIndex(...args: unknown[]) {
+vi.mock("../src/functions/codex-source-index.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../src/functions/codex-source-index.js")>();
+  const readCodexThreadIndex = vi.fn(actual.readCodexThreadIndex);
+  return { ...actual, readCodexThreadIndex, async *iterateCodexThreadIndex(...args: unknown[]) {
     const page = await readCodexThreadIndex(...args);
     for (let index = 0; index < page.entries.length; index++) yield {
       entry: page.entries[index], hasMore: index + 1 < page.entries.length || Boolean(page.nextAfterId),
@@ -66,6 +68,8 @@ describe("source discovery without a prior Codex hook", () => {
     await mkdir(cwd); await mkdir(join(root, "sessions"));
     candidate = { status: "candidate", sessionId: "new-task", sourcePath: "sessions/rollout-new.jsonl", cwd: canonicalCodexCwd(cwd),
       source: "vscode", threadSource: "user", createdAt: "2026-09-13T00:00:01.000Z", updatedAt: "2026-09-13T00:00:02.000Z", archived: false };
+    seedCodexThreadIndex(root, {id:candidate.sessionId,cwd,startedAt:stamp}, candidate.sourcePath);
+    vi.mocked(readCodexThreadIndex).mockImplementation((await vi.importActual<typeof import("../src/functions/codex-source-index.js")>("../src/functions/codex-source-index.js")).readCodexThreadIndex);
     kv = discoveryKV(); projectForCwd.mockClear();
     await writeSource([header(), { type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } }, user, assistant]);
   });
@@ -660,8 +664,10 @@ describe("source discovery without a prior Codex hook", () => {
     const {DatabaseSync}=await import("node:sqlite");
     const db=new DatabaseSync(join(root,"state_5.sqlite"));
     try {
-      db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, source TEXT, thread_source TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, archived INTEGER, has_user_event INTEGER, tokens_used INTEGER, first_user_message TEXT)");
-      db.prepare("INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(candidate.sessionId,join(root,candidate.sourcePath),cwd,"vscode","user",Date.parse(candidate.createdAt),Date.parse(candidate.updatedAt),1,1,1,"SYNTHETIC PRIVATE INPUT");
+      db.exec("ALTER TABLE threads ADD COLUMN has_user_event INTEGER; ALTER TABLE threads ADD COLUMN tokens_used INTEGER; ALTER TABLE threads ADD COLUMN first_user_message TEXT");
+      const updated = db.prepare("UPDATE threads SET rollout_path=?, cwd=?, source=?, thread_source=?, created_at_ms=?, updated_at_ms=?, archived=?, has_user_event=?, tokens_used=?, first_user_message=? WHERE id=?")
+        .run(join(root,candidate.sourcePath),cwd,"vscode","user",Date.parse(candidate.createdAt),Date.parse(candidate.updatedAt),1,1,1,"SYNTHETIC PRIVATE INPUT",candidate.sessionId);
+      expect(updated.changes).toBe(1);
     }finally{db.close();}
     const actualIndex=await vi.importActual<typeof import("../src/functions/codex-source-index.js")>("../src/functions/codex-source-index.js");
     vi.mocked(readCodexThreadIndex).mockImplementation(actualIndex.readCodexThreadIndex);
@@ -930,10 +936,10 @@ describe("source discovery without a prior Codex hook", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(join(root, "state_5.sqlite"));
     try {
-      db.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, source TEXT, thread_source TEXT,
-        created_at_ms INTEGER, updated_at_ms INTEGER, archived INTEGER, has_user_event INTEGER, tokens_used INTEGER, first_user_message TEXT)`);
-      db.prepare("INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(candidate.sessionId, join(root, candidate.sourcePath), cwd,
-        "vscode", "user", Date.parse(candidate.createdAt), Date.parse(candidate.updatedAt), 1, 1, 10, "synthetic private prompt");
+      db.exec("ALTER TABLE threads ADD COLUMN has_user_event INTEGER; ALTER TABLE threads ADD COLUMN tokens_used INTEGER; ALTER TABLE threads ADD COLUMN first_user_message TEXT");
+      const updated = db.prepare("UPDATE threads SET rollout_path=?, cwd=?, source=?, thread_source=?, created_at_ms=?, updated_at_ms=?, archived=?, has_user_event=?, tokens_used=?, first_user_message=? WHERE id=?")
+        .run(join(root,candidate.sourcePath),cwd,"vscode","user",Date.parse(candidate.createdAt),Date.parse(candidate.updatedAt),1,1,10,"synthetic private prompt",candidate.sessionId);
+      expect(updated.changes).toBe(1);
     } finally { db.close(); }
     const actual = await vi.importActual<typeof import("../src/functions/codex-source-index.js")>("../src/functions/codex-source-index.js");
     const discovered = await actual.readCodexThreadIndex(root, { sessionId: candidate.sessionId, limit: 1 });

@@ -2,6 +2,8 @@ import { WorkerMutationLifecycle } from "../worker-lifecycle.js";
 import { resolveStoredNativeCapture, type NativeRecoveryInventories } from "./capture-native-recovery.js";
 import { sessionLifecycleLockKey } from "./session-lifecycle.js";
 import { isDelegatedNativeHook, hasLegacyNativeSessionState, LEGACY_NATIVE_SESSION_HOLD, LEGACY_NATIVE_SESSION_MESSAGE } from "./legacy-native-hold.js";
+import { CodexCollectionScopeError, isCodexNonTextScope } from "./codex-source-index.js";
+import { codexCollectionScopeForCapture } from "./codex-text-scope.js";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import type { IIIClient } from "iii-sdk";
@@ -392,7 +394,7 @@ export function registerCaptureFunctions(
   }
 
   async function attempt(rec: InboxRecord): Promise<CaptureResult> {
-    rec.attempts++;
+    rec = { ...rec, attempts: rec.attempts + 1 };
     type ObserveResult = { observationId?: string; deduplicated?: boolean; success?: boolean; error?: string; code?: string; retryable?: boolean; captureBindingMatched?: boolean; skipped?: boolean; nativeSourceManaged?: boolean; nativeOwner?: string; captureExcluded?: boolean; reason?: string };
     let result = null as ObserveResult | null;
     let failure: string | null = null;
@@ -425,6 +427,12 @@ export function registerCaptureFunctions(
       return rejectManaged(rec.eventId, MANAGED_CAPTURE_UNKNOWN);
     }
     const now = new Date();
+    if (!failure && result && (result.success === true && result.skipped === true && isCodexNonTextScope(result.reason) ||
+        result.success === false && result.code === "codex_collection_scope_unverified" && result.retryable === true)) {
+      return { status: "accepted", state: "retrying", eventId: rec.eventId, observationId: rec.observationId,
+        attempts: rec.attempts, nextAttemptAt: new Date(now.getTime() + backoffMs(rec.attempts, policy)).toISOString(),
+        error: "Codex collection scope is held; existing queued event preserved" };
+    }
     if (!failure && result && typeof result.observationId === "string") {
       if (rec.attempts > 1) counters.recovered++;
       await complete(rec, result.observationId);
@@ -471,6 +479,17 @@ export function registerCaptureFunctions(
       if (input.expectedStoreId !== undefined && !(await matchesStore(input.expectedStoreId))) {
         return { status: "rejected", eventId, error: "Capture store identity is unconfirmed", retryable: true };
       }
+      let collectionScope;
+      try {
+        collectionScope = await codexCollectionScopeForCapture(kv, { ...payload,
+          codex: !!payload.data && typeof payload.data === "object" && Object.hasOwn(payload.data, "codex_turn_id"),
+          requireInputCwd: !!payload.data && typeof payload.data === "object" && Object.hasOwn(payload.data, "codex_turn_id") });
+      } catch (error) {
+        if (!(error instanceof CodexCollectionScopeError)) throw error;
+        return { status: "rejected", eventId, error: "Codex collection scope is unverified", retryable: true };
+      }
+      if (collectionScope) return { status: "accepted", state: "completed", eventId, observationId: "", attempts: 0,
+        skipped: true, reason: collectionScope };
       const session = await kv.get<Session>(KV.sessions, payload.sessionId);
       if (hasLegacyNativeSessionState(session) && (managed || !isDelegatedNativeHook(session, payload))) {
         return { status: "rejected", eventId, code: LEGACY_NATIVE_SESSION_HOLD, error: LEGACY_NATIVE_SESSION_MESSAGE, retryable: false };
@@ -559,6 +578,18 @@ export function registerCaptureFunctions(
     return withKeyedLock(`capture:${key}`, async () => {
       const rec = await kv.get<InboxRecord>(KV.captureInbox, key);
       if (!rec) return "gone";
+      const queuedSession = await kv.get<Session>(KV.sessions, rec.sessionId);
+      try {
+        // Classification uses the canonical owner's scope. The existing recovery
+        // proof separately binds an old failed job's different project/cwd.
+        const outside = await codexCollectionScopeForCapture(kv, { ...rec.payload,
+          project: queuedSession?.project ?? rec.project, cwd: queuedSession?.cwd ?? rec.payload.cwd, checkLegacy: true,
+          codex: !!rec.payload.data && typeof rec.payload.data === "object" && Object.hasOwn(rec.payload.data, "codex_turn_id") });
+        if (outside) return "waiting";
+      } catch (error) {
+        if (!(error instanceof CodexCollectionScopeError)) throw error;
+        return "waiting";
+      }
       if (force && inventories && !rec.logicalBodyBinding && rec.eventSource === "server" && rec.status === "dead") {
         const recovered = await withKeyedLock(sessionLifecycleLockKey(rec.sessionId), async () => {
           let proof;

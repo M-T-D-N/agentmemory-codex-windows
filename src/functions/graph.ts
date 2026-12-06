@@ -1,3 +1,4 @@
+import { codexCollectionScopeForCapture } from "./codex-text-scope.js";
 import type { GraphSemanticPolicy, SemanticStatus } from "./graph-semantic-result.js";
 import { getGraphGeneration, pinGraphState, readActiveGraphGeneration, resetGraphGeneration } from "../state/graph-generation.js";
 import { runtimeDiagnosticPhase } from "../telemetry/runtime-diagnostics.js";
@@ -3400,6 +3401,10 @@ export function registerGraphFunction(
       const project = typeof data.project === "string" ? data.project.trim() : "";
       const sessionId =
         typeof data.sessionId === "string" ? data.sessionId.trim() : "";
+      if (project && sessionId) {
+        const collectionScope = await codexCollectionScopeForCapture(kv, { project, sessionId, checkLegacy: true });
+        if (collectionScope) return { success: true, skipped: collectionScope };
+      }
       let observations = data.observations;
       let completion: GraphCompletionContext | undefined;
       if (project || sessionId) {

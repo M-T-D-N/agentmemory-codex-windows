@@ -72,7 +72,8 @@ export interface NativeCaptureReport {
   pipeline?: { scope: "server_discovery_and_graph"; discoveryIssues: number; schedulerFailures: number; graphFailures: number;
     observedAt: string | null; discoveryCycleCompletedAt: string | null; discoveryIssueCount: number; discoveryTargetCount: number;
     discoveryDetailsComplete: boolean; discoveryRecords: Array<{ sessionId: string | null; category: string; reason: string; observedAt: string; classificationInput?: CodexClassificationInput }>;
-    nextOffset: number | null };
+    nextOffset: number | null;
+    collectionScope?: { policy: "text_chats_only"; voiceNotCollected: number | null; execNotCollected: number | null } };
 
   batch?: { workerStartedAt?: string | null; lastCycleCompletedAt?: string | null; observedAt: string | null; cycleComplete: boolean | null; freshness: string;
     scope: "latest_drain"; counting: "non_unique_component_sum";
@@ -229,7 +230,14 @@ export function attachCodexCaptureBatch(report: NativeCaptureReport, scheduler: 
     if (!counters.every(value => Number.isSafeInteger(value) && value >= 0) || !Array.isArray(rawPipeline.discoveryRecords)) {
       return { ...report, status: "unavailable", complete: false, verificationFailure: "pipeline_state_verification_failed" };
     }
-    pipeline = { scope: "server_discovery_and_graph", discoveryIssues: rawPipeline.discoveryIssues,
+    const collection = rawPipeline.collectionScope;
+    if (collection !== undefined && (!collection || typeof collection !== "object" || Array.isArray(collection) || collection.policy !== "text_chats_only" ||
+        ![collection.voiceNotCollected, collection.execNotCollected].every(v => v === null || Number.isSafeInteger(v) && v! >= 0))) {
+      return { ...report, status: "unavailable", complete: false, verificationFailure: "pipeline_state_verification_failed" };
+    }
+    pipeline = { scope: "server_discovery_and_graph",
+      collectionScope: { policy: "text_chats_only", voiceNotCollected: collection?.voiceNotCollected ?? null,
+        execNotCollected: collection?.execNotCollected ?? null }, discoveryIssues: rawPipeline.discoveryIssues,
       schedulerFailures: rawPipeline.schedulerFailures, graphFailures: rawPipeline.graphFailures,
       observedAt: typeof rawPipeline.observedAt === "string" && Number.isFinite(Date.parse(rawPipeline.observedAt)) ? rawPipeline.observedAt : null,
       discoveryCycleCompletedAt: typeof rawPipeline.discoveryCycleCompletedAt === "string" && Number.isFinite(Date.parse(rawPipeline.discoveryCycleCompletedAt)) ? rawPipeline.discoveryCycleCompletedAt : null,

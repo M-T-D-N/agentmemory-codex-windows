@@ -1,3 +1,5 @@
+import { CodexCollectionScopeError } from "./codex-source-index.js";
+import { codexCollectionScopeForCapture } from "./codex-text-scope.js";
 import { isCaptureKey, markCaptureEventDeleted } from "../capture/event-record.js";
 import { claimBackfillPrompt, isBackfillPrompt, recordLivePrompt } from "../capture/prompt-ledger.js";
 import { addSessionToProjectIndex } from "../state/session-index.js";
@@ -362,6 +364,13 @@ export function createObserveHandlers(
       if (await isArchived({ kind: "observation", id: obsId, sessionId: payload.sessionId }, requestedProject || undefined)) {
         return { success: true, skipped: true, captureExcluded: true, sessionId: payload.sessionId };
       }
+      let collectionScope;
+      try { collectionScope = await codexCollectionScopeForCapture(kv, { ...payload, codex: isCodexCapture, requireInputCwd: isCodexCapture }); }
+      catch (error) {
+        if (!(error instanceof CodexCollectionScopeError)) throw error;
+        return { success: false, code: error.code, error: "Codex collection scope is unverified", retryable: true };
+      }
+      if (collectionScope) return { success: true, skipped: true, reason: collectionScope, sessionId: payload.sessionId };
       const scope = KV.observations(payload.sessionId);
       const protectedSession = kv.usesManagedState || isCodexCapture || Boolean(binding || stillAdmitted) ||
         hasLegacyNativeSessionState(existingSession);

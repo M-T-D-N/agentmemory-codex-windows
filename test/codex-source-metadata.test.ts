@@ -1,3 +1,4 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
 import * as lifecycleMutex from "../src/state/keyed-mutex.js";
 import * as observationBarrier from "../src/state/observation-write.js";
 import { NativeSourceLifecycle, NativeSourceShutdownError, isNativeSourceShutdown } from "../src/shutdown.js";
@@ -86,6 +87,17 @@ describe("metadata-only source relocation through the official initializer", () 
   const apply = (expectedVersion: string, reader = readCodexWindow, index: IndexReader = readIndex, state: unknown = kv) =>
     metadata({ dryRun: false, expectedVersion, reason: "reviewed synthetic metadata relocation" }, reader, index, state);
 
+  it.each(["voice_not_collected", "exec_not_collected", "inconsistent_voice_candidate"])("rejects %s before metadata-only inventory with existing state intact", async kind => {
+    await seed();
+    const before=structuredClone(kv.store), reader=vi.fn(async()=>{throw Error("SYNTHETIC_EXCLUDED_INVENTORY_OPENED");});
+    const page=indexPage();
+    if(kind==="inconsistent_voice_candidate") (page.entries[0] as any).threadSource="realtime_voice";
+    else page.entries=[{status:"excluded",sessionId:scope.sessionId,reason:kind}];
+    readIndex.mockResolvedValue(page);
+    await expect(metadata({},reader as never)).rejects.toBeInstanceOf(CodexMetadataOnlyError);
+    expect(readIndex).toHaveBeenCalled();expect(reader).not.toHaveBeenCalled();expect(kv.store).toEqual(before);
+  });
+
   async function seed(format: Transport = "plain") {
     transport = format;
     if (format === "zstd") {
@@ -153,6 +165,7 @@ describe("metadata-only source relocation through the official initializer", () 
       { type: "event_msg", payload: { type: "task_started", turn_id: "synthetic-metadata-turn" } },
       user("synthetic-one", 1, "synthetic user one"), user("synthetic-two", 2, "synthetic user two"),
     ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    seedCodexThreadIndex(root, session, oldPath);
     kv = fixtureKV(); await kv.set(KV.sessions, scope.sessionId, structuredClone(session));
     readIndex = vi.fn<IndexReader>(async () => indexPage());
   });

@@ -1,3 +1,4 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -35,6 +36,7 @@ async function fixture(rows: unknown[]) {
   await mkdir(join(root, "sessions"));
   const sourcePath = "sessions/rollout-session-a.jsonl";
   await writeFile(join(root, sourcePath), jsonl([header, start, ...rows]));
+  seedCodexThreadIndex(root, { id: scope.sessionId, cwd: header.payload.cwd, startedAt: stamp }, sourcePath);
   return { sourceRoot: root, sourcePath, sessionId: scope.sessionId };
 }
 function parseRows(rows: unknown[]) {

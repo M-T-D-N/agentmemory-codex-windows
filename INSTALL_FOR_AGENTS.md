@@ -1,6 +1,6 @@
 # Installing AgentMemory for Codex on Windows
 
-**Candidate preview.21 / r302** (`0.1.0-preview.21`) targets upstream AgentMemory 0.9.34 and data contract 5. Its designated predecessor is the privately managed preview.20 / r293 on AgentMemory 0.9.30. Until preview.21 is published, the downloadable Windows build is preview.19 / r269. Use the four matching assets and guide for the version you install. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [Published Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [Install the published build](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md) · [Upstream 0.9.34](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751)
+**Candidate preview.21 / r303** (`0.1.0-preview.21`) targets upstream AgentMemory 0.9.34 and data contract 5. Its designated predecessor is the privately managed preview.20 / r293 on AgentMemory 0.9.30. Until preview.21 is published, the downloadable Windows build is preview.19 / r269. Use the four matching assets and guide for the version you install. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [Published Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [Install the published build](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md) · [Upstream 0.9.34](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751)
 
 For an existing installation reporting HTTP 503 and `shutdown_failed`, preserve the active store and the logs for that run. Confirm the shutdown failure stage and the state of pending writes before attempting a managed update. [Windows recovery guide](packaging/windows-codex/README.md#recovering-a-session-with-a-pending-metadata-update)
 
@@ -11,7 +11,7 @@ Use Windows 11 x64, Windows PowerShell 5.1 and Node.js 24+ under the account tha
 | Input you have | Entry point |
 |---|---|
 | Empty directory | A new managed install uses an empty, independently owned installation root with a workspace and project registry. The default execute path prepares, activates and verifies. `-Fresh` stages only; activate later with `-ActivatePrepared`. |
-| Existing managed preview.20 / r293 | Select the existing `-InstallRoot` for the ordinary **direct managed update** to preview.21 / r302. Reuse its account, registry and instance identity. Inspect both data contracts and the installer plan. The final candidate requires an exact-payload receipt for this path. |
+| Existing managed preview.20 / r293 | Select the existing `-InstallRoot` for the ordinary **direct managed update** to preview.21 / r303. Reuse its account, registry and instance identity. Inspect both data contracts and the installer plan. The final candidate requires an exact-payload receipt for this path. |
 | Original file-backed upstream installation | Select an empty destination and pass `-UpstreamPackageRoot` and `-UpstreamDataDir`. Supply `-UpstreamHome` and `-UpstreamRuntimeDir` when the original home or runtime metadata lives elsewhere. The installer reads the released package metadata, selected engine configuration and physical file-backed store. It accepts upstream 0.9.29 through the candidate’s compatibility version. |
 | Standalone MCP state only | Preserve any `standalone.json`. A standalone client or npm package alone cannot identify a complete worker store; the portable backup operation requires the worker. |
 
@@ -53,13 +53,13 @@ if ($LASTEXITCODE) { throw 'Packaging checks failed' }
 
 The expected native inputs are iii engine **0.25.1** (official x64 MSVC executable), State **0.22.22** (downstream Windows durability patch), HTTP **0.22.8** (official x64 MSVC executable), and the corresponding **III-WINDOWS-SOURCES.zip**. State's release tag is 0.22.22 but its pinned Cargo package reports 0.22.21. The source patch, Cargo lock and required PE hash identify the expected build. The stock State PE has a different hash. The manifest records the license for each component. [Pinned inputs](packaging/windows-codex/config/third-party-inputs.json)
 
-Set the variables below to verified input paths, a new output directory, the build's project-owned scratch directory, and the candidate's allocated revision `r302`. Use a new output location to preserve any existing candidate. Public version, runtime revision, source commit and payload hashes identify different things. The normal release builder runs its checks. Cache-only builders may add `-Offline` if the frozen dependencies are already present.
+Set the variables below to verified input paths, a new output directory, the build's project-owned scratch directory, and the candidate's allocated revision `r303`. Use a new output location to preserve any existing candidate. Public version, runtime revision, source commit and payload hashes identify different things. The normal release builder runs its checks. Cache-only builders may add `-Offline` if the frozen dependencies are already present.
 
 ```powershell
 $build = @{
     OutputDirectory = $NewOutputDirectory
     ScratchDirectory = $BuildScratch
-    ReleaseRevision = "r302"
+    ReleaseRevision = "r303"
     NodePath = $NodeExecutable
     IiiEnginePath = $EngineExecutable
     IiiStatePath = $PatchedStateExecutable

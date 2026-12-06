@@ -1,3 +1,4 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
 import { closeSync, fsyncSync, openSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -515,6 +516,7 @@ describe("durable native hook dispositions", () => {
     writeFileSync(join(root,sourcePath),JSON.stringify({type:"session_meta",payload:{
       id:native.sessionId,source:"vscode",cwd:native.cwd,timestamp:startedAt,
     }})+"\n");
+    seedCodexThreadIndex(root, { id:native.sessionId, cwd:native.cwd, startedAt }, sourcePath);
     const managed={sourceRoot:root,agentId:id};
     const args={project:native.project,sessionId:native.sessionId,sourcePath};
     const plan=await initializeCodexSourceCapture(owner.kv as never,{...args,dryRun:true},managed);

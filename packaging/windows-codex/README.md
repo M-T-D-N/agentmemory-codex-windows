@@ -1,6 +1,6 @@
 # AgentMemory for Codex on Windows
 
-**Windows candidate: preview.21 / r302** (`0.1.0-preview.21`), for upstream AgentMemory 0.9.34 and data contract 5. The versioned Release will identify source, CI and matching assets after publication. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [English overview](../../README.md) · [한국어](../../READMEs/README.ko-KR.md) · [日本語](../../READMEs/README.ja-JP.md)
+**Windows candidate: preview.21 / r303** (`0.1.0-preview.21`), for upstream AgentMemory 0.9.34 and data contract 5. The versioned Release will identify source, CI and matching assets after publication. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [English overview](../../README.md) · [한국어](../../READMEs/README.ko-KR.md) · [日本語](../../READMEs/README.ja-JP.md)
 
 **For a published installer**, preview.19 / r269 is the latest published Windows preview. Its upstream compatibility is 0.9.30. Use the ZIP, launcher TGZ, descriptor and checksums attached to its fixed Release and the instructions at that tag. Its source, CI and qualification are recorded separately from follow-up documentation. [Published Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [Tagged launcher guide](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md) · [r269 validation and limitations](../../docs/PREVIEW_19.md)
 
@@ -13,8 +13,15 @@ This directory owns the Windows/Codex adapter for the upstream TypeScript packag
 The public `r62` baseline and the reconciled source organize supported behavior into
 clearer boundaries without changing the upstream-compatible API or data model:
 
-- four managed Codex hooks capture normal main-task prompts and final responses
-  while excluding ambient UI, host, fork, and subagent traffic;
+- four managed Codex hooks collect normal main-task text prompts and final responses.
+  Exact Codex source exec runs and realtime_voice chats are outside this text-only
+  collection scope. They receive separate execNotCollected and voiceNotCollected
+  counts in the latest completed discovery cycle, rather than an unknown-source
+  failure. A null count means no verified complete count is available. Their hooks
+  bypass recall and capture; new transcripts, audio, handoffs and derived graph
+  output are not stored. Existing records and graph errors are preserved. Similar
+  or unknown source/subtype values keep the conservative failure path. Ambient UI,
+  host, fork and subagent exclusions remain separate;
 - durable writes remain exact-project and provenance-checked, while bounded,
   source-labelled reads may federate relevant context across projects;
 - optional Local Qwen remains credential-free, loopback-only, and restricted to
@@ -370,7 +377,7 @@ The current [upstream source identity](../../upstream-source.json) is AgentMemor
 
 ## Preview scope
 
-The preview.21 candidate uses downstream version `0.1.0-preview.21`, upstream compatibility `0.9.34`, data contract 5 and runtime revision `r302`. The builder names the output with the downstream version and identifies the runtime separately by compatibility version and revision. Use `-ReleaseRevision r302` for this candidate. The preceding public release is preview.19 / r269. Private preview.20 / r293 identifies the managed predecessor.
+The preview.21 candidate uses downstream version `0.1.0-preview.21`, upstream compatibility `0.9.34`, data contract 5 and runtime revision `r303`. The builder names the output with the downstream version and identifies the runtime separately by compatibility version and revision. Use `-ReleaseRevision r303` for this candidate. The preceding public release is preview.19 / r269. Private preview.20 / r293 identifies the managed predecessor.
 - Native Windows and Codex are the supported downstream host profile.
 - Existing versioned runtime directories are preserved. Build changed contents
   with a fresh internal revision before cutover; the installer refuses a
