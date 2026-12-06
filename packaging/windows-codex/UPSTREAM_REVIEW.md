@@ -2,7 +2,7 @@
 
 ## Windows integration of upstream 0.9.34
 
-The preview.21/r300 candidate uses AgentMemory v0.9.34, commit
+The preview.21/r301 candidate uses AgentMemory v0.9.34, commit
 `edc8b497cbe5ff33bb6d411af77f0ee90d243751` and tree
 `22cc07aa505c180035bb8583190799b89537bb00`. The upstream npm archive has
 SHA-256 `c1f71fa486913587307fe0271aa6a496a89d9d9bff1c2681f46720712c9d827d`.
