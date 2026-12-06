@@ -1,3 +1,4 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
 import { createHash } from "node:crypto";
 import { queryAudit } from "../src/functions/audit.js";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -41,6 +42,7 @@ describe("official Codex owner reconciliation entry point", () => {
     await writeFile(join(root, sourcePath), JSON.stringify({ type: "session_meta", payload: {
       id: "native-a", source: "vscode", cwd: "C:/work/a", timestamp: "2026-09-07T08:14:02Z",
     } }) + "\n");
+    seedCodexThreadIndex(root, { id: "native-a", cwd: "C:/work/a", startedAt: "2026-09-07T08:14:02Z" }, sourcePath);
     vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", root);
     vi.stubEnv("AGENT_ID", "codex-global");
     vi.stubEnv("AGENTMEMORY_AGENT_SCOPE", "isolated");

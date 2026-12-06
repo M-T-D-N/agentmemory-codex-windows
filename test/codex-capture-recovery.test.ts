@@ -1,6 +1,8 @@
+import { seedCodexThreadIndex } from "./helpers/codex-index-fixture.js";
+import { DatabaseSync } from "node:sqlite";
 import { queryAudit } from "../src/functions/audit.js";
 import { listenForFetch } from "./helpers/http-port.js";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 import { registerObserveFunction } from "../src/functions/observe.js";
 import { registerApiTriggers } from "../src/triggers/api.js";
@@ -17,6 +19,7 @@ vi.mock("../src/logger.js", () => ({
 }));
 
 describe("Codex capture recovery and response attribution", () => {
+  afterEach(() => vi.unstubAllEnvs());
   let kv: ReturnType<typeof mockKV>;
   let sdk: ReturnType<typeof mockSdk>;
   const identity = { sessionId: "capture-session", project: "project-a", cwd: "/a" };
@@ -171,20 +174,60 @@ describe("Codex capture recovery and response attribution", () => {
     const registry = join(temp, "project-repositories.json");
     const cwd = join(temp, "project-a");
     mkdirSync(cwd);
-    writeFileSync(registry, JSON.stringify({ projects: [{ id: "project-a", path: "project-a" }] }));
-    await kv.update("mem:sessions", identity.sessionId, [{ type: "set", path: "cwd", value: cwd }]);
+    writeFileSync(registry, JSON.stringify({ schema_version: 2, projects: [{ id: "project-a", path: "project-a" }] }));
+    const codexHome = join(temp, "codex");
+    const sourcePath = "sessions/rollout-capture-session.jsonl";
+    const transcriptPath = join(codexHome, sourcePath);
+    const owner = "synthetic-codex-owner";
+    const secret = "synthetic-hook-secret";
+    const startedAt = "2026-09-07T00:00:00Z";
+    mkdirSync(join(codexHome, "sessions"), { recursive: true });
+    writeFileSync(transcriptPath, JSON.stringify({
+      type: "session_meta",
+      payload: { id: identity.sessionId, source: "vscode", thread_source: "user", cwd, timestamp: startedAt },
+    }) + "\n");
+    seedCodexThreadIndex(codexHome, { id: identity.sessionId, cwd, startedAt }, sourcePath);
+    vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT", codexHome);
+    vi.stubEnv("CODEX_HOME", codexHome);
+    vi.stubEnv("AGENT_ID", owner);
+    vi.stubEnv("AGENTMEMORY_WORKSPACE_ROOT", temp);
+    vi.stubEnv("AGENTMEMORY_PROJECT_REGISTRY", registry);
+    await kv.update("mem:sessions", identity.sessionId, [
+      { type: "set", path: "cwd", value: cwd },
+      { type: "set", path: "agentId", value: owner },
+    ]);
+    registerApiTriggers(sdk as never, kv as never, async () => ({ context: "", blocks: 0, tokens: 0 }), secret);
+
+    function setThreadType(source: string, threadSource: string) {
+      const db = new DatabaseSync(join(codexHome, "state_5.sqlite"));
+      try {
+        db.prepare("UPDATE threads SET source=?, thread_source=? WHERE id=?").run(source, threadSource, identity.sessionId);
+      } finally {
+        db.close();
+      }
+    }
+
     const calls: string[] = [];
+    const scopeReplies: Array<{ status: number; checked: unknown }> = [];
     const server = createServer(async (req, res) => {
       try {
         let input = "";
         for await (const chunk of req) input += chunk;
         const body = input ? JSON.parse(input) : {};
-        const path = new URL(req.url!, "http://127.0.0.1").pathname;
+        const url = new URL(req.url!, "http://127.0.0.1");
+        const path = url.pathname;
+        const apiRequest = { body, headers: req.headers, query_params: Object.fromEntries(url.searchParams) };
         calls.push(path);
         let result: any = { sessions: [], nodes: [], edges: [], results: [] };
+        if (path === "/agentmemory/sessions") {
+          const response = await sdk.trigger("api::sessions", apiRequest) as any;
+          res.statusCode = response.status_code;
+          result = response.body;
+          scopeReplies.push({ status: res.statusCode, checked: result.collectionScopeChecked });
+        }
         if (path === "/agentmemory/observe") result = await sdk.trigger("mem::observe", body);
         if (path === "/agentmemory/session/exclude") {
-          const response = await sdk.trigger("api::session::exclude", { body }) as any;
+          const response = await sdk.trigger("api::session::exclude", apiRequest) as any;
           res.statusCode = response.status_code;
           result = response.body;
         }
@@ -200,14 +243,14 @@ describe("Codex capture recovery and response attribution", () => {
     async function run(event: Record<string, unknown>, expectedCode = 0) {
       const child = spawn(process.execPath, [resolve("packaging/windows-codex/hooks/codex-turn.mjs")], {
         env: { ...process.env, AGENTMEMORY_URL: "http://127.0.0.1:" + address.port,
-          AGENTMEMORY_SECRET: "", AGENTMEMORY_WORKSPACE_ROOT: temp,
+          AGENTMEMORY_SECRET: secret, AGENTMEMORY_WORKSPACE_ROOT: temp,
           AGENTMEMORY_PROJECT_REGISTRY: registry },
         stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
       });
       let stderr = "", stdout = "";
       child.stderr.on("data", chunk => { stderr += chunk; });
       child.stdout.on("data", chunk => { stdout += chunk; });
-      child.stdin.end(JSON.stringify({ session_id: identity.sessionId, cwd, ...event }));
+      child.stdin.end(JSON.stringify({ session_id: identity.sessionId, cwd, transcript_path: transcriptPath, ...event }));
       const timeout = setTimeout(() => child.kill(), 5000);
       try {
         const [code] = await once(child, "close");
@@ -216,6 +259,17 @@ describe("Codex capture recovery and response attribution", () => {
       return stdout;
     }
     try {
+      setThreadType("unknown", "unrecognized");
+      const before = structuredClone(kv.store);
+      const held = JSON.parse(await run({
+        hook_event_name: "UserPromptSubmit", turn_id: "unverified", prompt: "Unverified synthetic input",
+      }));
+      expect(held.systemMessage).toBeTruthy();
+      expect(kv.store).toEqual(before);
+      expect(calls).toEqual(["/agentmemory/sessions"]);
+      expect(scopeReplies).toEqual([{ status: 409, checked: undefined }]);
+
+      setThreadType("vscode", "user");
       await run({ hook_event_name: "UserPromptSubmit", turn_id: "hook-normal-1", prompt: "Normal user request" });
       await run({ hook_event_name: "Stop", turn_id: "hook-normal-1", last_assistant_message: "Normal final answer" });
       await run({ hook_event_name: "UserPromptSubmit", turn_id: "hook-internal",
@@ -231,6 +285,10 @@ describe("Codex capture recovery and response attribution", () => {
         "Normal user request", "Normal final answer", "Next normal request", "Next normal answer",
       ]);
       expect(calls).toContain("/agentmemory/session/exclude");
+      expect(calls).toContain("/agentmemory/observe");
+      const successfulReplies = scopeReplies.filter(reply => reply.status === 200);
+      expect(successfulReplies.length).toBeGreaterThan(0);
+      expect(successfulReplies.every(reply => reply.checked === true)).toBe(true);
       expect((await session()).captureExcluded).not.toBe(true);
     } finally {
       await new Promise<void>(resolveClose => server.close(() => resolveClose()));
