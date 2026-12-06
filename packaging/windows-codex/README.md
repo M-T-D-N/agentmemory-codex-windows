@@ -3459,6 +3459,40 @@ test stdout/stderr. This is not actual CLI or operating qualification. The
 [fixed local r291 evidence](../../docs/PREVIEW_20.md#local-r291-checkpoint-2026-11-06)
 and immutable r291 candidate remain separate from the refreshed source.
 
+### Native target distribution verification
+
+The explicit distribution profile `native-target-with-pretransition-holds-v1`
+calls the existing distribution verifier in `verify-with-known-holds` mode.
+It reads same-candidate Windows4 originals and the confirmed scoped native
+execution through `qualification.scoped_operating_e2e`: `config` is an
+absolute original-file `{path,sha256}` reference, alongside `evidence_root`
+and the actual wrapper `process_outcome`. It does not accept caller-provided
+Windows tokens, normalized issue arrays or a target PASS label.
+Search text stays in the native input; a legacy explicit configuration query
+must still match the authenticated event and search digests.
+
+Current producers can close this profile only when the complete current capture
+and discovery scopes have no issues and the server-wide managed-session
+`currentGraph` is complete with no current failures. Deferred sessions and
+held transport history remain explicitly scoped metadata. Historical drain graph
+warnings do not become current failures. Final source, payload and source-delivery
+checks remain required. Such an admitted preview records Windows4 and the native
+target as passed, `production_qualified:false`, `full_native_e2e:not_qualified`,
+an empty known-hold list and the actual global-stage outcomes. Its public
+`conversation_scope` is `single_completed_native_turn`. The packaging
+command accepts either an absolute qualification path or a path relative
+to its working directory.
+
+Remaining issues produce a structured HOLD and nonzero exit before ZIP/TGZ
+creation. Current discovery records lack the causal input fingerprint/time,
+latest relevant input and source/project correspondence needed to compare
+nonempty holds with independently authored pre-cutover originals. Confirmed test
+origin alone does not supply these facts. The unchanged r296 comparison algorithm
+must receive authenticated complete phase inventories before such exemptions can
+be admitted; this profile currently refuses them. Do not rewrite an old receipt,
+invent prior fields or pass normalized `identified` arrays to bypass that HOLD.
+Existing full and bounded preview profiles retain their contracts and defaults.
+
 ### Explicit bounded operating preview profile
 
 The default npm/ZIP distribution path still requires full qualification.

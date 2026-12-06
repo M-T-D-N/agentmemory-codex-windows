@@ -12,18 +12,18 @@ export const syntheticCutoverInstaller = String.raw`throw 'Inert qualification f
     $cutoverPhase = 'write-install-config'
 `;
 
-export function fixture(korean=false,isolationRoot=null,rollbackOutcome='rollback_failed', externalWorkers=false) {
+export function fixture(korean=false,isolationRoot=null,rollbackOutcome='rollback_failed', externalWorkers=false, physicalReadContract=false, sourceInputDigest='b'.repeat(64)) {
   const files=new Map();let index=0,pid=1000;
-  const raw=bytes=>{const path='in-memory-'+index++;const data=Buffer.from(bytes);files.set(path,data);return {path,sha256:hash(data)};};
+  const raw=bytes=>{const path=physicalReadContract?win32.join(isolationRoot,'raw','in-memory-'+index++):'in-memory-'+index++;const data=Buffer.from(bytes);files.set(path,data);return {path,sha256:hash(data)};};
   const bind=value=>raw(JSON.stringify(value));
   const read=ref=>JSON.parse(files.get(ref.path));
   const revise=(ref,change)=>{const x=read(ref);change(x);return bind(x);};
   const tool=raw('inert synthetic tool bytes');
   const installer=raw(syntheticCutoverInstaller);
   const stop=raw('inert stop script bytes'),start=raw('inert start script bytes');
-  const releaseRoot=isolationRoot?win32.join(isolationRoot,'candidate'):korean?'D:\\synthetic-\uD6C4\uBCF4':'D:\\synthetic-candidate',shell='C:\\synthetic-tools\\powershell.exe';
+  const releaseRoot=isolationRoot?win32.join(isolationRoot,'candidate'):korean?'D:\\synthetic-\uD6C4\uBCF4':'D:\\synthetic-candidate',shell=physicalReadContract?win32.join(isolationRoot,'tools','powershell.exe'):'C:\\synthetic-tools\\powershell.exe';
   const launcher=raw('inert candidate compiler output'),launcherSource=raw('class Launcher {}\n'),bootstrap=raw('inert evidence bootstrap');
-  const manifest={evidence_kind:'synthetic_contract',synthetic:true,production_qualified:false,source_commit:'a'.repeat(40),source_input_digest:'b'.repeat(64),release_revision:'r-test',package_relative_path:'runtime/r-test/agentmemory',
+  const manifest={...(physicalReadContract?{product_id:'agentmemory-codex-windows',downstream_version:'0.1.0-preview.9999',build_kind:'release_candidate',tests_skipped:false}:{}),evidence_kind:physicalReadContract?'windows_execution':'synthetic_contract',synthetic:!physicalReadContract,production_qualified:false,source_commit:'a'.repeat(40),source_input_digest:sourceInputDigest,release_revision:'r-test',package_relative_path:'runtime/r-test/agentmemory',
     adapter_source_hashes:{hidden_launcher:launcherSource.sha256,hidden_launcher_normalized:launcherSource.sha256},
     release_files:[{path:'Install-WindowsCodex.ps1',sha256:installer.sha256}],
     immutable_files:[{path:'scripts/agentmemory-stop.ps1',sha256:stop.sha256},{path:'scripts/agentmemory-mcp.ps1',sha256:start.sha256},
@@ -31,6 +31,7 @@ export function fixture(korean=false,isolationRoot=null,rollbackOutcome='rollbac
   files.set(win32.join(releaseRoot,'payload','src/AgentMemoryHiddenLauncher.cs'),files.get(launcherSource.path));
   const binaries=['bin/iii-state.exe','bin/iii-http.exe','bin/agentmemory-native-worker.exe'];
   if(externalWorkers) for(const path of binaries) manifest.immutable_files.push({path,sha256:hash(Buffer.from(path))});
+  if(physicalReadContract){assert(isolationRoot,'Owned physical synthetic root required');const workerPath=manifest.package_relative_path+'/dist/index.mjs',workerBytes=Buffer.from('inert synthetic worker, never executed');manifest.immutable_files.push({path:workerPath,sha256:hash(workerBytes)});files.set(win32.join(releaseRoot,'payload',workerPath),workerBytes);}
   const manifestBytes=Buffer.from(JSON.stringify(manifest));
   const identity={source_commit:manifest.source_commit,source_input_digest:manifest.source_input_digest,manifest_sha256:hash(manifestBytes)};
   const targets={
@@ -47,8 +48,8 @@ export function fixture(korean=false,isolationRoot=null,rollbackOutcome='rollbac
     for(const target of Object.values(targets))Object.assign(target,{predecessor_release_root:priorRoot,predecessor_manifest_sha256:hash(priorBytes)});
   }
   for(const t of Object.values(targets))files.set(win32.join(t.root,'scripts/agentmemory-evidence.ps1'),files.get(bootstrap.path));
-  const qualification={...identity,windows_e2e:{installations:targets,powershell:{path:shell,sha256:tool.sha256},failure_fixture:{...fixedCopyFailure},raw_root:'D:\\synthetic-captures'}};
-  const result={...identity,schema_version:2,evidence_kind:'synthetic_contract',synthetic:true,production_qualified:false,execution_id:'11111111-1111-4111-8111-111111111111',scenarios:{}};
+  const qualification={...identity,windows_e2e:{installations:targets,powershell:{path:shell,sha256:tool.sha256},failure_fixture:{...fixedCopyFailure},raw_root:physicalReadContract?win32.join(isolationRoot,'raw'):'D:\\synthetic-captures'}};
+  const result={...identity,schema_version:2,evidence_kind:physicalReadContract?'windows_execution':'synthetic_contract',synthetic:!physicalReadContract,production_qualified:false,execution_id:'11111111-1111-4111-8111-111111111111',scenarios:{}};
   const time=second=>new Date(Date.UTC(2026,0,1,0,0,second)).toISOString();
   const installed=(target,candidate=true,prepared=false)=>({
     install_root:target.root,install_nonce:target.install_nonce,release_manifest_sha256:candidate?identity.manifest_sha256:target.predecessor_manifest_sha256,

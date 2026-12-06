@@ -566,7 +566,7 @@ export async function sourceInputDigest(root, paths) {
   return { sha256: hash(JSON.stringify(files)), file_count: files.length };
 }
 
-export function verifyQualificationRecordContract({ manifest, manifestHash, inputDigest, qualification, native }) {
+function verifyCandidateQualification({ manifest, manifestHash, inputDigest, qualification }) {
   assert.equal(manifest.custom_libraries?.input_digest,qualification.library_input_digest,'Custom library input binding mismatch');
   assert.equal(manifest.build_kind, 'release_candidate', 'Not a release candidate');
   assert.equal(manifest.tests_skipped, false, 'Release tests were skipped or unrecorded');
@@ -591,6 +591,10 @@ export function verifyQualificationRecordContract({ manifest, manifestHash, inpu
   assert.equal(windows?.source_commit, manifest.source_commit, 'Windows E2E source mismatch');
   assert.equal(windows?.manifest_sha256, manifestHash, 'Windows E2E manifest mismatch');
   for (const scenario of ['fresh_install', 'managed_update', 'restart', 'failure_recovery']) assert.equal(windows[scenario], 'passed', 'Missing or failed Windows E2E scenario');
+}
+
+export function verifyQualificationRecordContract({ manifest, manifestHash, inputDigest, qualification, native }) {
+  verifyCandidateQualification({ manifest, manifestHash, inputDigest, qualification });
   assert.equal(native?.success, true, 'Native operating evidence is not confirmed');
   assert((native.profile === undefined || native.profile === 'full') &&
     native.verificationScope === undefined && native.full_native_e2e === undefined,
@@ -614,6 +618,286 @@ export function verifyQualificationRecords(value) {
     assert.equal(checked[key],contract[key], 'Verified Windows result binding mismatch');
   return { success:true, source_commit:contract.source_commit, source_input_digest:contract.source_input_digest,
     manifest_sha256:contract.manifest_sha256, validation:'distribution_evidence' };
+}
+
+
+const scopedNativeProfile = 'native-target-with-pretransition-holds-v1';
+const scopedNeed = (value, reason) => assert(value, 'Scoped target evidence rejected: ' + reason);
+const scopedHex = value => typeof value === 'string' && digestPattern.test(value);
+const scopedExact = value => typeof value === 'string' && value.length > 0 && value.length <= 512 && value.trim() === value && value !== '*' && !/[\x00-\x1f]/.test(value);
+const scopedTime = value => { scopedNeed(typeof value === 'string' && /(?:Z|[+-]\d\d:\d\d)$/.test(value) && Number.isFinite(Date.parse(value)), 'invalid_time'); return Date.parse(value); };
+async function scopedOriginal(ref) {
+  scopedNeed(ref && typeof ref.path === 'string' && isAbsolute(ref.path) && scopedHex(ref.sha256), 'original_reference');
+  const bytes = await boundedRead(ref.path);
+  scopedNeed(hash(bytes) === ref.sha256, 'original_hash');
+  return { value: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)), bytes };
+}
+
+function scopedPreservation(config, result, selected, baseline, manifest, manifestHash, activationAt) {
+  scopedNeed(selected && Object.keys(selected).length === 1 && Array.isArray(selected.rows) && selected.rows.length === 4, 'selection');
+  const sessions = new Set(), observations = new Set(), counts = [];
+  for (const row of selected.rows) {
+    scopedNeed(scopedExact(row.id) && !sessions.has(row.id) && Array.isArray(row.identities), 'selection_identity');
+    sessions.add(row.id); counts.push(row.identities.length);
+    for (const item of row.identities) {
+      scopedNeed(scopedExact(item.id) && !observations.has(item.id), 'selection_duplicate'); observations.add(item.id);
+    }
+  }
+  scopedNeed(JSON.stringify([...counts].sort((a,b)=>a-b)) === '[1,11,34,39]' && observations.size === 85, 'selection_split');
+  const before = baseline?.protectedPreservation;
+  scopedNeed(scopedHex(config.preservationPredecessorManifestSha256) && baseline.manifestSha256 === config.preservationPredecessorManifestSha256 &&
+    baseline.manifestSha256 !== manifestHash && baseline.release !== manifest.release_revision &&
+    scopedTime(baseline.at) < activationAt, 'baseline_predecessor');
+  scopedNeed(before?.version === 1 && before.selectionSha256 === config.preservationSelectionSha256 && scopedHex(before.authCiphertextSha256) &&
+    Array.isArray(before.sessions) && before.sessions.length === 4, 'baseline_binding');
+  const seen = new Set();
+  for (const old of before.sessions) {
+    const chosen = selected.rows.find(row => row.id === old.id);
+    scopedNeed(chosen && !seen.has(old.id) && scopedHex(old.identitySha256) && scopedHex(old.archiveSha256) && Array.isArray(old.observations) &&
+      old.observations.length === chosen.identities.length, 'baseline_session'); seen.add(old.id);
+    const expected = new Set(chosen.identities.map(item => item.id)), found = new Set();
+    for (const item of old.observations) {
+      scopedNeed(expected.has(item.id) && !found.has(item.id) && scopedHex(item.rowSha256) && scopedHex(item.archiveSha256), 'baseline_observation'); found.add(item.id);
+    }
+  }
+  const proof = result.protectedPreservation;
+  scopedNeed(result.preserved === 85 && result.authenticationPreserved === true &&
+    proof?.scope === 'selected-canonical-observations-and-archive-markers' && proof.observations === 85 && proof.sessionCount === 4 &&
+    JSON.stringify(proof.perSessionCounts) === JSON.stringify(counts) && proof.selectionSha256 === config.preservationSelectionSha256 &&
+    proof.baselineSha256 === config.preservationBaselineSha256 && proof.selectionPinMatched === true && proof.authenticationPreserved === true &&
+    proof.observationRowsPreserved === true && proof.selectedArchiveMarkersPreserved === true && proof.wholeDatabaseEquivalence === false, 'preservation_result');
+  return counts;
+}
+
+function scopedNativeContract(native, config, manifest, manifestHash) {
+  const pin = config.nativeEventPin, target = native.target;
+  scopedNeed(config.profile === scopedNativeProfile && config.requireFreshGraph === true &&
+    scopedExact(config.project) && scopedExact(config.sessionId) && scopedExact(pin?.agent_id), 'explicit_profile');
+  scopedNeed(native.profile === scopedNativeProfile && native.verificationScope === 'scoped_profile_execution' && native.full_native_e2e === 'not_qualified' &&
+    native.targetVerified === true && native.verificationPassed === true && native.success === true && native.exitCode === 0 && native.storageState === 'confirmed' &&
+    !native.error && !native.saveError && !native.failedStage && !native.remoteCancellation, 'native_outcome');
+  scopedNeed(native.executionId === pin.executionId && pin.session_id === config.sessionId && pin.project === config.project &&
+    native.identity?.sourceCommit === manifest.source_commit && native.identity.releaseManifestHash === manifestHash &&
+    native.identity.runtime === manifest.release_revision && native.identity.activationAt === pin.activated_at &&
+    config.expectedRevision === manifest.release_revision, 'candidate_identity');
+  const activation = scopedTime(native.identity.activationAt), start = scopedTime(native.startedAt), end = scopedTime(native.completedAt);
+  scopedNeed(activation <= start && start <= end && end <= Date.now(), 'native_window');
+  scopedNeed(target?.project === config.project && target.sessionId === config.sessionId && target.observationId === pin.observation_id &&
+    scopedHex(target.sourceKey) && target.observationId === 'obs_codex_' + target.sourceKey && scopedHex(target.narrativeDigest) &&
+    target.queryDigest === pin.query_sha256 && scopedHex(pin.query_sha256) &&
+    (config.query === undefined || typeof config.query === 'string' && hash(config.query) === pin.query_sha256), 'target_pin');
+  scopedNeed(scopedTime(native.workerIdentity) <= start && Array.isArray(native.workerChecks) && native.workerChecks.length >= 7, 'worker_evidence');
+  let previous = start;
+  for (const check of native.workerChecks) {
+    const at = scopedTime(check.at); scopedNeed(check.worker === native.workerIdentity && previous <= at && at <= end, 'worker_drift'); previous = at;
+  }
+  const names = ['worker-start','capture','discovery','drain','search','status','qualification'];
+  scopedNeed(native.stages && Object.keys(native.stages).length === names.length && names.every(name => Object.hasOwn(native.stages,name)), 'stage_inventory');
+  previous = start;
+  const globals = [];
+  for (const name of names) {
+    const stage = native.stages[name], from = scopedTime(stage.startedAt), to = scopedTime(stage.completedAt);
+    scopedNeed(previous <= from && from <= to && to <= end && stage.result && typeof stage.result === 'object', 'stage_window'); previous = to;
+    if (['discovery','drain','status'].includes(name)) {
+      scopedNeed(['passed','failed'].includes(stage.status) && (stage.status !== 'failed' || typeof stage.error === 'string' && stage.error.length > 0), 'global_stage_outcome');
+      globals.push({ stage: name, status: stage.status, resultSha256: hash(JSON.stringify(stage.result)), ...(stage.status === 'failed' ? { errorSha256: hash(stage.error) } : {}) });
+    } else scopedNeed(stage.status === 'passed' && !stage.error, 'target_stage_outcome');
+  }
+  scopedNeed(native.stages['worker-start'].result.body?.nativeCapture?.batch?.workerStartedAt === native.workerIdentity, 'worker_start');
+  const capture = native.stages.capture.result;
+  scopedNeed(capture.sessionId === config.sessionId && capture.status === 'caught_up' && Number.isSafeInteger(capture.snapshotBytes) && capture.snapshotBytes >= 0 &&
+    capture.bytesReadThrough === capture.snapshotBytes && capture.issue === null && capture.sourceHoldCount === 0 && capture.unresolvedCaptureCount === 0 && capture.indexPending === false &&
+    Number.isSafeInteger(capture.inserted) && capture.inserted >= 0 && Number.isSafeInteger(capture.captured) && capture.captured >= 0, 'capture');
+  scopedNeed(native.stages.search.result.observationId === target.observationId && native.stages.search.result.sourceKey === target.sourceKey, 'target_search');
+  const result = native.stages.qualification.result, natural = result.natural, original = natural?.native_original, row = natural?.observation;
+  scopedNeed(natural?.kind === 'existing-native-event-record-v1' && natural.session_id_sha256 === hash(config.sessionId) &&
+    natural.request_counts && Object.keys(natural.request_counts).length === 5 && ['native_original','sessions','observations','canonical_observation','search'].every(key => natural.request_counts[key] === 1) &&
+    JSON.stringify(natural.http_statuses) === '[200,200,200]' && natural.whole_conversation_verified === false &&
+    natural.raw_body_exported === false && natural.authentication_exported === false, 'natural_record');
+  const sourceKey = hash(JSON.stringify(['codex-native-v1', config.sessionId, 'assistant_final', pin.native_message_id]));
+  scopedNeed(scopedExact(pin.native_message_id) && scopedExact(pin.native_turn_id) && sourceKey === target.sourceKey &&
+    original?.provider === 'codex-app-read-thread' && original.session_id_sha256 === hash(config.sessionId) && original.kind === 'assistant_final' &&
+    original.synthetic === false && original.complete === true && original.message_id_sha256 === hash(pin.native_message_id) &&
+    original.turn_id_sha256 === hash(pin.native_turn_id) && original.body_sha256 === pin.body_sha256 && scopedHex(pin.body_sha256) && original.source_key === sourceKey,
+  'native_original');
+  scopedNeed(Number.isSafeInteger(pin.turn_started_at_epoch_seconds) && Number.isSafeInteger(pin.turn_completed_at_epoch_seconds) &&
+    scopedTime(original.turn_started_at) === pin.turn_started_at_epoch_seconds * 1000 && scopedTime(original.turn_completed_at) === pin.turn_completed_at_epoch_seconds * 1000,
+  'native_turn');
+  const at = scopedTime(row?.timestamp);
+  scopedNeed(row?.id_sha256 === hash(target.observationId) && row.session_id_sha256 === hash(config.sessionId) && row.kind === 'assistant_final' && row.deleted === false &&
+    row.native_message_id_sha256 === original.message_id_sha256 && row.source_text_sha256 === pin.body_sha256 && row.body_sha256 === pin.body_sha256 && row.source_key === sourceKey &&
+    activation <= at && scopedTime(original.turn_started_at) <= at && at < scopedTime(original.turn_completed_at) + 1000 &&
+    natural.automatic_collection?.triggered_capture === false && natural.automatic_collection.triggered_drain === false &&
+    at <= scopedTime(natural.automatic_collection.observed_at) && scopedTime(natural.automatic_collection.observed_at) <= start, 'natural_collection');
+  const search = natural.search;
+  scopedNeed(search?.mode === 'keyword' && search.format === 'compact' && search.track_access === false && search.truncated === false &&
+    search.session_id_sha256 === hash(config.sessionId) && search.query_sha256 === pin.query_sha256 &&
+    search.selected_observation_sha256 === hash(target.observationId) && search.matched_observation_sha256 === hash(target.observationId), 'natural_search');
+  const recall = result.automaticRecall, user = pin.recall;
+  scopedNeed(scopedExact(user?.ui_message_id) && /^obs_codex_[a-f0-9]{64}$/.test(user.observation_id) && scopedHex(user.body_sha256) && scopedHex(user.source_identity_sha256) &&
+    recall?.kind === 'codex-native-recall-prefix-v1' && recall.sessionIdSha256 === hash(config.sessionId) && recall.projectSha256 === hash(config.project) &&
+    recall.agentIdSha256 === hash(pin.agent_id) && recall.turnIdSha256 === hash(pin.native_turn_id) && recall.uiItemIdSha256 === hash(user.ui_message_id) &&
+    scopedHex(recall.userMessageIdSha256) && user.observation_id === 'obs_codex_' + recall.userSourceKey && recall.sourceIdentityDigest === user.source_identity_sha256 &&
+    recall.userBodyDigest === user.body_sha256 && ['userSourceKey','userTextDigest','promptDigest','querySha256','hookRecordSha256','sourceSnapshotSha256'].every(key => scopedHex(recall[key])) &&
+    typeof recall.userOrdinalVerified === 'boolean' && recall.coverage === 'bounded-pre-model-prefix' && recall.hookStatus === 'candidates' &&
+    recall.wholeTurnVerified === false && recall.retrievalExecutionVerified === false && recall.semanticVerification === false && recall.rawBodyExported === false && recall.authenticationExported === false,
+  'automatic_recall');
+  const fresh = result.freshGraph, old = result.existingGraph, extraction = fresh?.extraction, qwen = result.localQwen;
+  const graph = value => scopedNeed(value && scopedExact(value.sourceId) && scopedHex(value.sourceKey) && typeof value.graphEpoch === 'string' && scopedHex(value.graphRevision) &&
+    Array.isArray(value.nodes) && value.nodes.length > 0 && value.nodes.every(scopedExact) && new Set(value.nodes).size === value.nodes.length && Number.isSafeInteger(value.queried) && value.queried >= value.nodes.length, 'active_graph');
+  graph(fresh); graph(old);
+  scopedNeed(fresh.status === 'verified-extraction' && fresh.sourceId === target.observationId && fresh.sourceKey === target.sourceKey &&
+    old.sourceId === config.existingGraphObservationId && old.sourceId !== fresh.sourceId && ['verified-extraction','current-linked-node'].includes(old.status) &&
+    old.graphEpoch === fresh.graphEpoch && old.graphRevision === fresh.graphRevision, 'graph_binding');
+  scopedNeed(extraction?.version === 1 && extraction.id === target.observationId && extraction.sessionId === config.sessionId && extraction.project === config.project &&
+    extraction.outcome === 'extracted' && extraction.importedGraphVerified === undefined && extraction.coverage === undefined && extraction.graphEpoch === fresh.graphEpoch &&
+    extraction.sourceKeyDigest === hash(target.sourceKey) && scopedHex(extraction.inputDigest) && scopedExact(extraction.analyzer) &&
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(extraction.extractionRunId) && at <= scopedTime(extraction.completedAt) && scopedTime(extraction.completedAt) <= start,
+  'fresh_extraction');
+  scopedNeed(qwen?.provider === 'local-qwen' && qwen.analyzer === extraction.analyzer && typeof qwen.model === 'string' && /qwen/i.test(qwen.model) &&
+    qwen.observationId === target.observationId && qwen.extractionRunId === extraction.extractionRunId && qwen.completedAt === extraction.completedAt &&
+    scopedTime(extraction.completedAt) <= scopedTime(qwen.auditedAt) && scopedTime(qwen.auditedAt) <= start, 'qwen_audit');
+  return { result, activation, globals };
+}
+
+/** Consumes original files only. This is a partial binding for a future known-hold
+ * consumer; neither this return value nor a serialized copy admits a distribution. */
+export async function verifyScopedTargetEvidenceFiles(input) {
+  scopedNeed(input && Object.keys(input).length === 4 && ['releaseRoot','qualificationPath','qualificationSha256','inputDigest'].every(key => Object.hasOwn(input,key)), 'input_fields');
+  const { releaseRoot, qualificationPath, qualificationSha256, inputDigest } = input;
+  scopedNeed(isAbsolute(releaseRoot) && isAbsolute(qualificationPath) && scopedHex(qualificationSha256) && scopedHex(inputDigest), 'input');
+  const qualified = await scopedOriginal({ path: qualificationPath, sha256: qualificationSha256 }), qualification = qualified.value;
+  const manifestBytes = await boundedRead(join(releaseRoot, 'release-manifest.json')), manifestHash = hash(manifestBytes), manifest = JSON.parse(manifestBytes);
+  verifyCandidateQualification({ manifest, manifestHash, inputDigest, qualification });
+  const windows = await verifyEvidenceFiles(qualification, { manifestBytes, releaseRoot });
+  scopedNeed(windowsAcceptanceProofs.has(windows) && windows.manifest_sha256 === manifestHash, 'windows_acceptance');
+  const reference = qualification.scoped_operating_e2e;
+  scopedNeed(reference && isAbsolute(reference.evidence_root) && reference.process_outcome &&
+    !reference.process_outcome.timedOut && reference.process_outcome.signal == null, 'scoped_reference');
+  const { value: config } = await scopedOriginal(reference.config);
+  const native = await consumeNativeEvidence(reference.evidence_root, reference.process_outcome);
+  const { result, activation, globals } = scopedNativeContract(native, config, manifest, manifestHash);
+  for (const [field, file] of [['verifierHash','native-capture-e2e.mjs'],['operatingWrapperHash','native-operating-e2e.mjs']]) {
+    scopedNeed(native.identity[field] === hash(await boundedRead(new URL(file, import.meta.url))), 'producer_bytes');
+  }
+  const workerPath = manifest.package_relative_path + '/dist/index.mjs', worker = manifest.immutable_files.find(file => file.path === workerPath);
+  scopedNeed(worker && native.identity.runtimeHash === worker.sha256.toLowerCase(), 'worker_manifest');
+  const payload = resolve(releaseRoot, 'payload'), target = resolve(payload, workerPath);
+  scopedNeed(relative(payload, target) && !relative(payload, target).startsWith('..') && hash(await boundedRead(target)) === native.identity.runtimeHash, 'worker_bytes');
+  const selected = await scopedOriginal({ path: config.selectionPath, sha256: config.preservationSelectionSha256 });
+  const baseline = await scopedOriginal({ path: config.baselinePath, sha256: config.preservationBaselineSha256 });
+  const counts = scopedPreservation(config, result, selected.value, baseline.value, manifest, manifestHash, activation);
+  const proof = Object.freeze({ kind: 'scoped-target-evidence-binding-v1', scope: 'same-candidate-windows-and-native-target-only',
+    distribution_qualified: false, production_qualified: false, full_native_e2e: 'not_qualified', known_hold_comparison: 'not_consumed',
+    source_commit: manifest.source_commit, source_input_digest: inputDigest, manifest_sha256: manifestHash,
+    windows4: 'verified_execution', native_target: 'verified_confirmed_execution', native_result_sha256: reference.process_outcome.resultHash,
+    execution_id_sha256: hash(native.executionId), preserved_observations: 85, per_session_counts: Object.freeze(counts), global_stages: Object.freeze(globals.map(Object.freeze)) });
+  return proof;
+}
+
+export class KnownHoldEvidenceHold extends Error {
+  constructor(code, details = {}) { super(code); this.name = 'KnownHoldEvidenceHold'; this.code = code; this.details = details; }
+}
+const knownHold = (code, details) => { throw new KnownHoldEvidenceHold(code, details); };
+const knownCount = value => Number.isSafeInteger(value) && value >= 0;
+const knownZero = value => knownCount(value) && value === 0;
+
+/** This reads confirmed originals; accepting a normalized inventory object here
+ * would turn missing input provenance into an operator-authored success label. */
+export async function verifyKnownHoldNativeScopeFiles(input) {
+  const partial = await verifyScopedTargetEvidenceFiles(input);
+  const {value:qualification} = await scopedOriginal({path:input.qualificationPath,sha256:input.qualificationSha256});
+  const ref = qualification.scoped_operating_e2e;
+  const native = await consumeNativeEvidence(ref.evidence_root,ref.process_outcome);
+  scopedNeed(ref.process_outcome.resultHash === partial.native_result_sha256, 'native_result_changed');
+  const status = native.stages.status.result, current = status?.nativeCapture, graph = current?.currentGraph, pipeline = current?.pipeline;
+  if (!current || current.readOnly !== true || current.complete !== true || !knownCount(current.issueCount) || !Array.isArray(current.issues))
+    knownHold('KNOWN_HOLD_CURRENT_CAPTURE_INCOMPLETE');
+  if (!Number.isFinite(Date.parse(current.readAt)) || Date.parse(current.readAt) < Date.parse(native.stages.status.startedAt) ||
+      Date.parse(current.readAt) > Date.parse(native.stages.status.completedAt)) knownHold('KNOWN_HOLD_CURRENT_STATUS_STALE');
+  if (!graph || graph.scope !== 'current_canonical_managed_sessions' || graph.project !== null || graph.complete !== true ||
+      !['sessionCount','failureSessions','heldTransportHistorySessions','deferredSessions'].every(key=>knownCount(graph[key])))
+    knownHold('KNOWN_HOLD_CURRENT_GRAPH_INCOMPLETE');
+  if(BigInt(graph.failureSessions)+BigInt(graph.heldTransportHistorySessions)+BigInt(graph.deferredSessions)>BigInt(graph.sessionCount))
+    knownHold('KNOWN_HOLD_CURRENT_GRAPH_INCOMPLETE');
+  if (graph.failureSessions !== 0) knownHold('KNOWN_HOLD_CURRENT_GRAPH_FAILURES',{failure_sessions:graph.failureSessions});
+  if (!pipeline || pipeline.scope !== 'server_discovery_and_graph' || pipeline.discoveryDetailsComplete !== true ||
+      !['discoveryIssues','discoveryIssueCount','discoveryTargetCount','schedulerFailures','graphFailures'].every(key=>knownCount(pipeline[key])) || !Array.isArray(pipeline.discoveryRecords))
+    knownHold('KNOWN_HOLD_CURRENT_DISCOVERY_INCOMPLETE');
+  if (pipeline.schedulerFailures !== 0) knownHold('KNOWN_HOLD_SCHEDULER_FAILURES',{scheduler_failures:pipeline.schedulerFailures});
+  if (current.issueCount !== 0 || pipeline.discoveryIssues !== 0 || pipeline.discoveryIssueCount !== 0) {
+    // Current product records do not identify the causal input, latest input,
+    // physical source and project for every discovery failure. No adapter for
+    // caller-authored normalized rows can recover the missing old measurements.
+    knownHold('KNOWN_HOLD_FAILURE_INPUT_PROVENANCE_MISSING',{
+      capture_issue_count:current.issueCount,discovery_issue_count:pipeline.discoveryIssueCount,
+      missing:['exact_failed_input_sha256_and_time','cause_fingerprint','latest_relevant_input_provenance','project_and_source_correspondence','complete_phase_inventory','independent_precutover_original'],
+      producer_locations:['src/functions/codex-source-index.ts:classifyThread','src/functions/codex-source-backlog.ts:discoveryRecords','src/functions/codex-source-status.ts:pipeline.discoveryRecords']
+    });
+  }
+  if (current.nextOffset !== null || current.issues.length !== 0 || !knownZero(current.uniqueSessionCount) || !knownZero(current.uniqueEventCount) ||
+      !current.components || !['unknownSessions','reconciliationSessions','failureSessions'].every(key=>knownZero(current.components[key])) ||
+      pipeline.nextOffset !== null || pipeline.discoveryRecords.length !== 0) knownHold('KNOWN_HOLD_CURRENT_INVENTORY_NOT_CLOSED');
+  const batch = current.batch;
+  const runStartedAt = Date.parse(native.startedAt);
+  const statusCompletedAt = Date.parse(native.stages.status.completedAt);
+  const measuredDuringRun = value => {
+    const measuredAt = Date.parse(value);
+    return runStartedAt <= measuredAt && measuredAt <= statusCompletedAt;
+  };
+  if (!batch || batch.scope !== 'latest_drain' || batch.freshness !== 'current' || batch.workerStartedAt !== native.workerIdentity ||
+      !measuredDuringRun(batch.observedAt) || !measuredDuringRun(batch.lastCycleCompletedAt)) knownHold('KNOWN_HOLD_COLLECTION_CYCLE_UNVERIFIED');
+  const discovery = native.stages.discovery.result, drain = native.stages.drain.result;
+  const clean = value => value && value.disabled !== true && knownZero(value.unknown) && Array.isArray(value.failures) && value.failures.length === 0;
+  if (!clean(discovery) || !knownZero(discovery.reconcileRequired) || !Array.isArray(discovery.reconciliation) || discovery.reconciliation.length !== 0 || discovery.cycleComplete !== true)
+    knownHold('KNOWN_HOLD_DISCOVERY_EXECUTION_NOT_CLOSED');
+  if(native.stages.discovery.status !== 'passed') knownHold('KNOWN_HOLD_DISCOVERY_EXECUTION_NOT_CLOSED');
+  if (!clean(drain) || !knownZero(drain.captureUnknown) || !knownZero(drain.requiresReconciliation) || !knownZero(drain.graphFailures) ||
+      !drain.discovery || drain.discovery.disabled === true || !knownZero(drain.discovery.unknown) || !knownZero(drain.discovery.reconcileRequired) ||
+      drain.discovery.failures !== undefined && (!Array.isArray(drain.discovery.failures) || drain.discovery.failures.length !== 0) || drain.captureCycleComplete !== true)
+    knownHold('KNOWN_HOLD_DRAIN_EXECUTION_NOT_CLOSED');
+  if(native.stages.drain.status !== 'passed') knownHold('KNOWN_HOLD_DRAIN_EXECUTION_NOT_CLOSED');
+  if (!Array.isArray(status.problems)) knownHold('KNOWN_HOLD_DIAGNOSTICS_INCOMPLETE');
+  const actionable = status.problems.filter(problem=>['warn','error'].includes(problem.level));
+  // 7503f7c makes currentGraph authoritative for current canonical failures.
+  // A retained latest-drain snapshot warning is disclosed, never reclassified
+  // as a current source failure or an identified pre-cutover exemption.
+  if (actionable.some(problem=>problem.level !== 'warn' || problem.code !== 'native-graph-extraction-failed') ||
+      actionable.length !== (pipeline.graphFailures > 0 ? 1 : 0)) knownHold('KNOWN_HOLD_UNMAPPED_CURRENT_DIAGNOSTIC');
+  if(actionable.length ? native.stages.status.status !== 'failed' || native.stages.status.error !== 'Actionable diagnostic failure' : native.stages.status.status !== 'passed')
+    knownHold('KNOWN_HOLD_STATUS_EXECUTION_MISMATCH');
+  return Object.freeze({ ...partial, current_issue_scope:'no_current_issues', known_hold_comparison:'not_needed_no_current_issues',
+    known_holds:Object.freeze([]), current_graph:Object.freeze({scope:graph.scope,project:graph.project,complete:graph.complete,
+      sessionCount:graph.sessionCount,failureSessions:graph.failureSessions,heldTransportHistorySessions:graph.heldTransportHistorySessions,deferredSessions:graph.deferredSessions}), historical_drain_graph_failures:pipeline.graphFailures,
+    historical_graph_snapshot_warning:actionable.length > 0 });
+}
+
+async function verifyWithKnownHolds(sourceRoot,releaseRoot,qualificationPath,expectedCommit) {
+  if (!sourceRoot || !releaseRoot || !qualificationPath || !/^[a-f0-9]{40}$/.test(expectedCommit ?? '')) knownHold('KNOWN_HOLD_ARGUMENTS_REQUIRED');
+  qualificationPath = resolve(qualificationPath);
+  let qBytes, qualification;
+  try { qBytes=await boundedRead(qualificationPath);qualification=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(qBytes)); }
+  catch { return knownHold('KNOWN_HOLD_QUALIFICATION_ORIGINAL_UNAVAILABLE'); }
+  if (!qualification.scoped_operating_e2e) knownHold('KNOWN_HOLD_CONFIRMED_TARGET_REFERENCE_MISSING');
+  if(!qualification.windows_e2e?.evidence?.path || !qualification.windows_e2e.evidence.sha256) knownHold('KNOWN_HOLD_WINDOWS_ORIGINAL_REFERENCE_MISSING');
+  if(!qualification.scoped_operating_e2e.config?.path || !qualification.scoped_operating_e2e.config.sha256) knownHold('KNOWN_HOLD_NATIVE_CONFIG_REFERENCE_MISSING');
+  let checked;
+  try { checked=await verifyKnownHoldNativeScopeFiles({releaseRoot,qualificationPath,qualificationSha256:hash(qBytes),inputDigest:qualification.source_input_digest}); }
+  catch(error) { if(error instanceof KnownHoldEvidenceHold)throw error;
+    const reason=/^Scoped target evidence rejected: ([a-z_]+)$/.exec(error?.message??'')?.[1];
+    return knownHold('KNOWN_HOLD_TARGET_ORIGINALS_REJECTED',{component:reason??(error?.code==='ENOENT'?'referenced_file_missing':'windows_native_binding')}); }
+  let snapshot;
+  try { snapshot=await trackedSourceDigest(sourceRoot); } catch { return knownHold('KNOWN_HOLD_FINAL_SOURCE_INVENTORY_UNAVAILABLE'); }
+  const raw=await boundedRead(join(releaseRoot,'release-manifest.json')),manifest=JSON.parse(raw);
+  if(manifest.source_commit !== expectedCommit || manifest.source_input_digest !== snapshot.sha256 || checked.manifest_sha256 !== hash(raw)) knownHold('KNOWN_HOLD_FINAL_SOURCE_CHANGED');
+  const location=relative(resolve(releaseRoot),resolve(qualificationPath));
+  scopedNeed(location==='..'||location.startsWith('..'+sep)||isAbsolute(location),'immutable_qualification_location');
+  try { await verifyUserLibraryFiles(join(releaseRoot,'payload'),manifest,qualification); await verifyNativeSourceEvidenceFiles(releaseRoot,manifest); }
+  catch { return knownHold('KNOWN_HOLD_PAYLOAD_ORIGINALS_REJECTED'); }
+  scopedNeed(hash(await boundedRead(qualificationPath)) === hash(qBytes),'qualification_changed');
+  return {...checked,status:'admitted_with_known_holds',validation:scopedNativeProfile,distribution_qualified:true,
+    production_qualified:false,conversation_scope:'single_completed_native_turn',full_native_e2e:'not_qualified',windows4:'passed',native_target:'passed',source_input_digest:snapshot.sha256,
+    whole_database_or_original_equivalence_verified:false};
 }
 
 async function trackedSourceDigest(sourceRoot) {
@@ -642,6 +926,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.log(JSON.stringify({sha256:payloadDigest(manifest)}));
     }
     else if (mode === 'snapshot') console.log(JSON.stringify(await trackedSourceDigest(sourceRoot)));
+    else if (mode === 'verify-with-known-holds') console.log(JSON.stringify(await verifyWithKnownHolds(sourceRoot,releaseRoot,qualificationPath,expectedCommit)));
     else {
       assert.equal(mode, 'verify');
       const snapshot = await trackedSourceDigest(sourceRoot);
@@ -659,5 +944,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const native = await consumeNativeEvidence(operating.evidence_root, operating.process_outcome);
       console.log(JSON.stringify(verifyQualificationRecords({ manifest, manifestHash: hash(raw), inputDigest: snapshot.sha256, qualification, native, windowsEvidence })));
     }
-  } catch (error) { console.error(error.message); process.exitCode = 1; }
+  } catch (error) { if(error instanceof KnownHoldEvidenceHold) { console.log(JSON.stringify({status:'hold',validation:scopedNativeProfile,distribution_qualified:false,production_qualified:false,full_native_e2e:'not_qualified',code:error.code,...error.details})); console.error('Known-hold distribution HOLD: '+error.code); process.exitCode=2; } else { console.error(error.message); process.exitCode=1; } }
 }
