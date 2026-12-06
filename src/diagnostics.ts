@@ -9,4 +9,6 @@ export {
   type CodexSourceIdentity,
 } from "./functions/codex-source-identity.js";
 
-export { readNativeRecallProof, isNativeRecallProof, NativeRecallProofError, type NativeRecallProofInput, type NativeRecallProof, type NativeRecallFailure } from "./functions/codex-native-recall-proof.js";
+export { readNativeRecallProof, readNativeRecallFilePin, isNativeRecallProof, NativeRecallProofError,
+  type NativeRecallProofInput, type NativeRecallProof, type NativeRecallFailure,
+  type NativeRecallFilePinInput, type NativeRecallFilePin } from "./functions/codex-native-recall-proof.js";

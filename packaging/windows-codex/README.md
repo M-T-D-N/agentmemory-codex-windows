@@ -1891,6 +1891,40 @@ Treat `starting` as not ready. A later response must independently satisfy the
 normal readiness contract. This is not a guarantee that every installation
 starts within its existing deadline or that a failed startup was recovered.
 
+### Native recall physical file pins
+
+Before fixing a new native recall verification input, use the qualified source's
+existing operating verifier entrypoint:
+
+```powershell
+node packaging/windows-codex/verification/native-operating-e2e.mjs pin-recall pin-input.json
+```
+
+`pin-input.json` supplies `installRoot`, `releaseRoot`, `expectedRevision`, the
+managed `sourceRoot`, the already scoped `relativePath`, and
+`scope: { sessionId, cwd, sourceIdentityDigest }`. This read-only mode checks the
+active installation/candidate manifest, installed diagnostics bytes and managed
+profile, then calls public `diagnostics.readNativeRecallFilePin`. It reads bigint
+device/file IDs from the same open handle whose physical path and source header
+are verified, and returns `NATIVE_FILE_PIN` metadata with exact decimal `dev` and
+`ino`, the verified source digest and a new `measuredAt`. It performs no engine,
+REST, authentication or model call and writes no file.
+
+Keep that new measurement as independent review evidence and fix its `dev` and
+`ino` in the existing `nativeEventPin.recall` input. The normal `run` consumer and
+its one exact file-pin check remain unchanged: a mismatching fixed pin or file
+replacement is rejected. Do not regenerate a fixed pin to make a failed run pass
+or assign the new measurement an earlier timestamp. A fresh pin does not prove
+that the current file was physically identical at an earlier capture.
+
+The general incremental collection cursor format is unchanged. Its legacy
+Number-based `fileIdentity` is not a source for a physical recall proof pin;
+converting an already rounded ID to a string cannot recover the original. This
+change neither migrates those cursors nor declares their historical file identity
+verified. Existing cursor holds still require the scoped `initialize-source`
+preview and reviewed/audited apply workflow; pin production does not authorize
+cursor replacement, reinitialization or historical reindexing.
+
 ### Test-only native dispatch boundaries
 
 The [dispatch budget](verification/native-dispatch-budget.mjs) shares one

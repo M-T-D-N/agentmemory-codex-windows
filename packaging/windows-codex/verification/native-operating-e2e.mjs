@@ -26,6 +26,26 @@ const nativeDependencies = {
     return registerWorker(engineUrl);
   },
 };
+
+// Metadata production is explicit and separate from run. The existing verifier
+// continues to check its independently fixed file pin once, without refreshing it.
+export async function produceNativeRecallFilePin(config, dependencies = nativeDependencies) {
+  assert(config && !Object.hasOwn(config, "fixture"), "Fixture pin production is unavailable");
+  const json = async path => JSON.parse((await dependencies.readFile(path, "utf8")).replace(/^\uFEFF/, ""));
+  const install = resolve(config.installRoot), installed = await json(join(install, "config/install-manifest.json"));
+  const manifestBytes = await dependencies.readFile(join(config.releaseRoot, "release-manifest.json")), manifest = JSON.parse(manifestBytes);
+  assert(installed.installation_status === "activated" && installed.release_revision === config.expectedRevision &&
+    manifest.release_revision === config.expectedRevision && hash(manifestBytes) === installed.release_manifest_sha256?.toLowerCase(), "Recall pin candidate differs from the active installation");
+  const workspace = await json(join(install, "config/codex-workspace.json"));
+  const sourceRoot = workspace.codex_source_root ?? join(homedir(), ".codex");
+  assert(win32.isAbsolute(sourceRoot) && typeof config.sourceRoot === "string" &&
+    win32.resolve(config.sourceRoot).toLowerCase() === win32.resolve(sourceRoot).toLowerCase(), "Recall source root differs from the managed profile");
+  const relative = join(installed.package_relative_path, "dist/diagnostics.mjs"), path = childPath(install, relative);
+  const entry = manifest.immutable_files?.find(file => file.path === relative.replaceAll("\\", "/"));
+  assert(entry && hash(await dependencies.readFile(path)) === entry.sha256.toLowerCase(), "Installed recall reader differs from the candidate manifest");
+  const diagnostics = await dependencies.loadDiagnostics(path);
+  return diagnostics.readNativeRecallFilePin({ sourceRoot, relativePath: config.relativePath, scope: config.scope });
+}
 export const runNativeOperatingE2e = (input, dependencies = nativeDependencies) => {
   assert(input.config && !Object.hasOwn(input.config, "fixture"), "Fixture CLI execution is unavailable");
   return executeOperating(input, dependencies);
@@ -444,8 +464,13 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const [mode, configPath, executionId] = process.argv.slice(2);
   try {
     const config = JSON.parse(await readFile(configPath, "utf8"));
-    const result = await runNativeOperatingE2e({ mode, config, executionId,
-      ...(mode === "run" && config.profile === TARGET_WITH_PRETRANSITION_HOLDS ? { nativeInput: process.stdin } : {}) });
-    console.log(mode === "baseline" ? JSON.stringify(result) : "NATIVE_EVIDENCE " + JSON.stringify(result.storage));
+    if (mode === "pin-recall") {
+      assert(executionId === undefined, "A current file pin does not accept a historical execution identity");
+      console.log("NATIVE_FILE_PIN " + JSON.stringify(await produceNativeRecallFilePin(config)));
+    } else {
+      const result = await runNativeOperatingE2e({ mode, config, executionId,
+        ...(mode === "run" && config.profile === TARGET_WITH_PRETRANSITION_HOLDS ? { nativeInput: process.stdin } : {}) });
+      console.log(mode === "baseline" ? JSON.stringify(result) : "NATIVE_EVIDENCE " + JSON.stringify(result.storage));
+    }
   } catch (error) { console.error(JSON.stringify({ error: error.message, result: error.result ?? null })); process.exitCode = 1; }
 }

@@ -15,6 +15,20 @@ export interface NativeRecallProofInput {
   observation: CompressedObservation;
 }
 
+export interface NativeRecallFilePinInput {
+  sourceRoot: string;
+  relativePath: string;
+  scope: Pick<NativeRecallProofInput["scope"], "sessionId" | "cwd" | "sourceIdentityDigest">;
+}
+
+export interface NativeRecallFilePin {
+  readonly kind: "codex-native-recall-file-pin-v1";
+  readonly dev: string;
+  readonly ino: string;
+  readonly sourceIdentityDigest: string;
+  readonly measuredAt: string;
+}
+
 export type NativeRecallFailure = "invalid_binding" | "canonical_mismatch" | "unsupported_layout" |
   "source_boundary" | "file_changed" | "incomplete_window" | "invalid_record" | "turn_mismatch" |
   "user_mismatch" | "intervening_user" | "compaction" | "missing_hook" | "ambiguous_hook" | "hook_mismatch";
@@ -97,6 +111,26 @@ function hookQuery(text: string, turnId: string, project: string, promptDigest: 
     typeof plan.query === "string" && !!plan.query.trim() && JSON.stringify(plan.query).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").length <= 400 &&
     (plan.scopeMode === undefined && plan.scopeProject === undefined || plan.scopeMode === "current" && plan.scopeProject === project), "hook_mismatch");
   return hash(plan!.query as string);
+}
+
+/** A new current measurement, not a recovery of a historical file identity.
+ * Read bigint IDs from the same handle whose path and header the owner verifies;
+ * never derive a proof pin from the collection cursor's Number-based identity. */
+export async function readNativeRecallFilePin(input: NativeRecallFilePinInput, signal?: AbortSignal): Promise<NativeRecallFilePin> {
+  try {
+    const scope = { ...input.scope };
+    check(exact(scope.sessionId) && digest(scope.sourceIdentityDigest) && typeof scope.cwd === "string", "invalid_binding");
+    const budget = new CodexReadBudget({ maxPhysicalBytes: 4 * 1024 ** 2, maxDecodedBytes: 4 * 1024 ** 2, maxMilliseconds: 3000, maxWindowBytes: 1024 ** 2 }, signal);
+    const pin = await withReadOnlyCodexPhysicalSource(input.sourceRoot, input.relativePath, scope.sessionId, async (source, file, _headerBytes, identity) => {
+      check(!source.fork && !source.continuation && !(await file.stat()).identity, "unsupported_layout");
+      check(codexSourceIdentityDigest(source) === scope.sourceIdentityDigest && canonicalCodexCwd(source.cwd) === canonicalCodexCwd(scope.cwd), "canonical_mismatch");
+      return { dev: identity.dev, ino: identity.ino, sourceIdentityDigest: scope.sourceIdentityDigest };
+    }, budget);
+    return Object.freeze({ kind: "codex-native-recall-file-pin-v1", ...pin, measuredAt: new Date().toISOString() });
+  } catch (error) {
+    if (error instanceof NativeRecallProofError) throw error;
+    return fail("source_boundary");
+  }
 }
 
 /** Inputs must be acquired by the scoped verifier from its approved configuration,

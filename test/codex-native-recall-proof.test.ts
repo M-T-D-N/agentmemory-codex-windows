@@ -6,8 +6,10 @@ import { tmpdir } from "node:os";
 import { readNativeRecallProof, isNativeRecallProof, NativeRecallProofError, type NativeRecallProofInput } from "../src/functions/codex-native-recall-proof.js";
 import { codexSourceIdentityDigest, parseCodexSourceIdentity } from "../src/functions/codex-source-identity.js";
 import { parseRecallTranscript } from "../packaging/windows-codex/hooks/codex-recall-evidence.mjs";
+import { readNativeRecallFilePin } from "../src/diagnostics.js";
 
-const effects = vi.hoisted(() => ({ afterRead: undefined as undefined | (() => Promise<void>), beforeFinalStat: undefined as undefined | (() => Promise<void>) }));
+const effects = vi.hoisted(() => ({ afterRead: undefined as undefined | (() => Promise<void>), beforeFinalStat: undefined as undefined | (() => Promise<void>),
+  physicalIdentity: undefined as undefined | { dev: string; ino: string } }));
 vi.mock("../src/functions/codex-source-identity.js", async importOriginal => {
   const owner = await importOriginal<typeof import("../src/functions/codex-source-identity.js")>();
   return { ...owner, withReadOnlyCodexPhysicalSource: (...args: Parameters<typeof owner.withReadOnlyCodexPhysicalSource>) => {
@@ -18,7 +20,7 @@ vi.mock("../src/functions/codex-source-identity.js", async importOriginal => {
         if (++statCalls === 2) await effects.beforeFinalStat?.();
         return file.stat();
       } };
-      const value = await callback(source, guarded, headerBytes, physicalIdentity);
+      const value = await callback(source, guarded, headerBytes, effects.physicalIdentity ?? physicalIdentity);
       await effects.afterRead?.();
       return value;
     };
@@ -87,10 +89,45 @@ async function rejected(input: NativeRecallProofInput, reason: string) {
 afterEach(async () => {
   effects.afterRead = undefined;
   effects.beforeFinalStat = undefined;
+  effects.physicalIdentity = undefined;
   for (const root of fixtureRoots.splice(0)) await rm(root, { recursive: true });
 });
 
 describe("bounded actual-source recall proof", () => {
+  it("produces exact large file pins through the public diagnostic without using the rounded cursor", async () => {
+    const f = await fixture(), ino = "9007199254740993";
+    effects.physicalIdentity = { dev: "3271495041", ino };
+    const pin = await readNativeRecallFilePin({ sourceRoot: f.root, relativePath: f.input.relativePath, scope: f.input.scope });
+    expect(String(Number(ino))).toBe("9007199254740992");
+    expect(pin).toMatchObject({ kind: "codex-native-recall-file-pin-v1", dev: "3271495041", ino, sourceIdentityDigest: f.input.scope.sourceIdentityDigest });
+    expect(Number.isFinite(Date.parse(pin.measuredAt))).toBe(true);
+    expect(isNativeRecallProof(pin)).toBe(false);
+    f.input.filePin = { dev: pin.dev, ino: pin.ino };
+    expect(isNativeRecallProof(await readNativeRecallProof(f.input))).toBe(true);
+    for (const value of [prompt, f.root, cwd, sessionId]) expect(JSON.stringify(pin)).not.toContain(value);
+  });
+  it("does not approve a rounded existing pin or a different large ID that rounds to the same Number", async () => {
+    const f = await fixture();
+    effects.physicalIdentity = { dev: "3271495041", ino: "9007199254740993" };
+    const pin = await readNativeRecallFilePin({ sourceRoot: f.root, relativePath: f.input.relativePath, scope: f.input.scope });
+    f.input.filePin = { dev: pin.dev, ino: String(Number(pin.ino)) };
+    await rejected(f.input, "file_changed");
+    f.input.filePin = { dev: pin.dev, ino: pin.ino };
+    effects.physicalIdentity = { dev: pin.dev, ino: "9007199254740992" };
+    expect(Number(effects.physicalIdentity.ino)).toBe(Number(pin.ino));
+    await rejected(f.input, "file_changed");
+  });
+  it("fresh pin production verifies the same physical owner/header and never issues historical proof", async () => {
+    const f = await fixture();
+    const input = { sourceRoot: f.root, relativePath: f.input.relativePath, scope: { ...f.input.scope } };
+    const pin = await readNativeRecallFilePin(input);
+    expect({ dev: pin.dev, ino: pin.ino }).toEqual(f.input.filePin);
+    input.scope.sourceIdentityDigest = sha("another original");
+    await expect(readNativeRecallFilePin(input)).rejects.toMatchObject({ reason: "canonical_mismatch" });
+    input.scope.sourceIdentityDigest = f.input.scope.sourceIdentityDigest;
+    effects.afterRead = async () => { await rename(f.path, f.path + ".preserved"); await writeFile(f.path, lines([metadata, ...f.rows]).join(""), { flag: "wx" }); };
+    await expect(readNativeRecallFilePin(input)).rejects.toMatchObject({ reason: "source_boundary" });
+  });
   it("accepts a commentary AgentMessage followed by its exact wire boundary", async () => {
     const f = await fixture([start, user(), appUser(), developer(), agentMirror(), agentWire()]);
     f.input.userPin.uiItemId = "app-user-id";
