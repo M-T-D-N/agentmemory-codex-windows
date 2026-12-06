@@ -106,7 +106,7 @@ try {
         Check ($fn.Count -eq 1) 'Rollback helper is ambiguous'
         . ([scriptblock]::Create($fn[0].Extent.Text))
     }
-    Case 'stopped engine retries only the mapped file and pins both directions of cutover' {
+    Case 'stopped engine handles temporary mapping and sharing conflicts without losing file identity' {
         $rel = 'bin/iii.exe'
         $trial = Join-Path $root 'engine-mapping'
         $live = Join-Path $trial 'installed'
@@ -124,41 +124,63 @@ try {
         $script:foreignWriteCode = 0
         function Start-Sleep([int]$Milliseconds) {
             $script:enginePolls++
-            if ($mode -eq 'held') { [Threading.Thread]::Sleep($Milliseconds); return }
-            try { [IO.File]::WriteAllText($dest,'foreign bytes') } catch { $script:foreignWriteCode = $_.Exception.GetBaseException().HResult -band 65535 }
+            if ($mode -in 'held','sharing-held') { [Threading.Thread]::Sleep($Milliseconds); return }
+            if ($mode -ne 'source-sharing') {
+                try { [IO.File]::WriteAllText($dest,'foreign bytes') } catch { $script:foreignWriteCode = $_.Exception.GetBaseException().HResult -band 65535 }
+            }
             if ($mode -eq 'last') { [Threading.Thread]::Sleep(5000) }
-            $view.Dispose(); $map.Dispose(); $stream.Dispose()
+            if ($view) { $view.Dispose() }
+            if ($map) { $map.Dispose() }
+            $stream.Dispose()
+            if ($mode -eq 'changed') { [IO.File]::WriteAllText($dest,'changed while waiting') }
         }
         try {
-            foreach ($mode in 'release','last','held','sharing','restore','unchanged') {
+            foreach ($mode in 'release','last','held','sharing','sharing-held','source-sharing','pin-sharing','pin-unproven','changed','restore','restore-sharing','unchanged') {
                 [IO.File]::WriteAllText($dest,'original')
                 $state = @{}
                 $script:enginePolls = 0
                 $script:foreignWriteCode = 0
                 $failure = $null
-                if ($mode -eq 'restore') { Copy-CutoverAdapterFile $live $payload $file $before $added $state }
+                if ($mode -in 'restore','restore-sharing') { Copy-CutoverAdapterFile $live $payload $file $before $added $state }
                 $stream = $map = $view = $null
                 try {
-                    if ($mode -in 'sharing','unchanged') {
+                    if ($mode -eq 'source-sharing') {
+                        $stream = [IO.File]::Open($src,'Open','Read','None')
+                    } elseif ($mode -in 'pin-sharing','pin-unproven') {
+                        if ($mode -eq 'pin-sharing') {
+                            $anchor = [AgentMemoryCutoverAdapterFile]::OpenIdentityPin($dest)
+                            try { $state['id'] = [AgentMemoryCutoverAdapterFile]::Identity($anchor,$dest) }
+                            finally { $anchor.Dispose() }
+                        }
+                        $stream = [IO.File]::Open($dest,'Open','Read','None')
+                    } elseif ($mode -in 'sharing','sharing-held','changed','restore-sharing','unchanged') {
                         $stream = [IO.File]::Open($dest,'Open','Read','Read')
                     } else {
                         $stream = [IO.File]::Open($dest,'Open','Read','ReadWrite')
                         $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($stream,[guid]::NewGuid().ToString(),0,'Read','None',$true)
                         $view = $map.CreateViewAccessor(0,0,'Read')
                     }
-                    if ($mode -in 'restore','unchanged') { Restore-CutoverEngineFile $live $cold $before $state }
+                    if ($mode -in 'restore','restore-sharing','unchanged') { Restore-CutoverEngineFile $live $cold $before $state }
                     else { Copy-CutoverAdapterFile $live $payload $file $before $added $state }
-                } catch { $failure = $_.Exception }
+                } catch {
+                    $failure = $_.Exception
+                    if ($mode -eq 'sharing-held') { $script:heldEngineError = $_ }
+                }
                 finally { if ($view) {$view.Dispose()}; if ($map) {$map.Dispose()}; if ($stream) {$stream.Dispose()} }
-                if ($mode -in 'held','sharing') {
-                    $errorCode = if ($mode -eq 'held') { 1224 } else { 32 }
+                if ($mode -in 'held','last','sharing-held') {
+                    $errorCode = if ($mode -eq 'sharing-held') { 32 } else { 1224 }
                     Check ($failure -and ($failure.HResult -band 65535) -eq $errorCode -and (Get-FileHash $dest).Hash -eq $oldHash) "Lost Windows error or original engine: $mode"
-                    Check (($mode -eq 'held') -eq ($script:enginePolls -gt 0)) 'Waited for an unrelated error'
+                    Check ($script:enginePolls -gt 0) 'Temporary contention did not get a chance to clear'
+                } elseif ($mode -eq 'pin-unproven') {
+                    Check ($failure -and $script:enginePolls -eq 0 -and (Get-FileHash -LiteralPath $dest).Hash -ceq $oldHash) 'Blocked destination was adopted without a baseline'
+                } elseif ($mode -eq 'changed') {
+                    Check ($failure -and ([IO.File]::ReadAllText($dest) -ceq 'changed while waiting')) 'Unexpected bytes were overwritten'
                 } else {
                     if ($failure) { throw $failure }
-                    $expected = if ($mode -in 'restore','unchanged') { $oldHash } else { $file.sha256 }
+                    $expected = if ($mode -in 'restore','restore-sharing','unchanged') { $oldHash } else { $file.sha256 }
                     Check ((Get-FileHash $dest).Hash -eq $expected -and $state['hash'] -eq $expected) "Final engine differs: $mode"
                     if ($mode -eq 'unchanged') { Check ($script:enginePolls -eq 0) 'Unchanged engine required a write' }
+                    elseif ($mode -eq 'source-sharing') { Check ($script:enginePolls -eq 1) 'Source lock release was missed' }
                     else { Check ($script:enginePolls -eq 1 -and $script:foreignWriteCode -eq 32) 'Concurrent writer entered or map release was missed' }
                 }
             }
@@ -381,10 +403,20 @@ try {
     $resumeTry=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.TryStatementAst] -and $n.Body.Statements.Count -gt 4 -and $n.Body.Statements[0] -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Body.Statements[0].Left.Extent.Text -ceq '$cutoverLock'},$true))
     Check ($resumeIf.Count -eq 1 -and $resumeTry.Count -eq 1) 'Actual pending recovery boundary is ambiguous'
     $resumePreflight=[scriptblock]::Create($resumeIf[0].Extent.Text)
-    $resumeStopBoundary=[scriptblock]::Create(($resumeTry[0].Body.Statements[0..4]|ForEach-Object {$_.Extent.Text}) -join "`n")
+    $installedEnginePin=$null
+    $stopCommand=@($resumeTry[0].Body.Statements | Where-Object {$_.Extent.Text -match '^Stop-OwnedRuntimeForCutover '})
+    Check ($stopCommand.Count -eq 1) 'Actual owned-stop boundary is ambiguous'
+    $throughStop=$resumeTry[0].Body.Statements | Where-Object {$_.Extent.EndOffset -le $stopCommand[0].Extent.EndOffset}
+    $resumeStopBoundary=[scriptblock]::Create(($throughStop | ForEach-Object {$_.Extent.Text}) -join "`n")
     foreach($variant in @('valid','foreign-sid','foreign-marker','corrupt-pending','unsupported-closeout')) {
         Case ('actual failed-update pending resumption before stop '+$variant) {
             $fixture=Join-Path $root ('resume-owner-'+$variant)
+            $engineState=@{}
+            $installedEnginePin=$null
+            if ($variant -eq 'valid') {
+                [void][IO.Directory]::CreateDirectory((Join-Path $fixture 'bin'))
+                [IO.File]::WriteAllText((Join-Path $fixture 'bin/iii.exe'),'synthetic installed engine')
+            }
             foreach($name in @('config','data')){[void][IO.Directory]::CreateDirectory((Join-Path $fixture $name))}
             $owner=[pscustomobject]@{schema_version=1;install_nonce='synthetic-resume-owner';intended_root=$fixture}
             $prior=[pscustomobject]@{schema_version=3;installation_status='activated';install_root=$fixture;install_nonce=$owner.install_nonce;release_revision='r701';data_contract_version=5;package_relative_path='runtime/0.9.30-codex-r701/agentmemory'}
@@ -413,13 +445,31 @@ try {
                 if($variant -eq 'valid') {
                     . $resumePreflight
                     . $resumeStopBoundary
+                    Check ($null -ne $installedEnginePin -and $engineState['id'] -ceq [AgentMemoryCutoverAdapterFile]::Identity($installedEnginePin,(Join-Path $fixture 'bin/iii.exe'))) 'Installed engine identity was not pinned before backup'
+                    $statements=$resumeTry[0].Body.Statements
+                    $coldBackup=@($statements | Where-Object {$_.Extent.Text -match '^\$generatedBackupFiles\s*=\s*New-AgentMemoryColdRecovery\b'})
+                    $afterIdentityCheck=@($statements | Where-Object {$_.Extent.Text.StartsWith('if ($RetirementScopePath -and')})
+                    Check ($coldBackup.Count -eq 1 -and $afterIdentityCheck.Count -eq 1) 'Cold backup boundary is ambiguous'
+                    $postBackup=$statements | Where-Object {$_.Extent.StartOffset -ge $coldBackup[0].Extent.EndOffset -and $_.Extent.EndOffset -le $afterIdentityCheck[0].Extent.StartOffset}
+                    $verifyBackupIdentity=[scriptblock]::Create(($postBackup | ForEach-Object {$_.Extent.Text}) -join "`n")
+                    $sourceDigest=(Get-FileHash -LiteralPath $installedEnginePath).Hash
+                    $generatedBackupFiles=@{'bin/iii.exe'=$sourceDigest}
+                    . $verifyBackupIdentity
+                    $movedEngine=$installedEnginePath+'.original'
+                    [IO.File]::Move($installedEnginePath,$movedEngine)
+                    [IO.File]::Copy($movedEngine,$installedEnginePath)
+                    Reject { . $verifyBackupIdentity } 'identity changed|redirected'
+                    Check ((Get-FileHash -LiteralPath $installedEnginePath).Hash -ceq $sourceDigest -and (Get-FileHash -LiteralPath $movedEngine).Hash -ceq $sourceDigest) 'The rejected replacement changed either file'
                     Check ($resumeUpgrade -and $previousReleaseManifest.release_revision -ceq 'r701' -and $cutoverOwnerSid -ceq $actorSid -and $script:resumeTaskChecks -eq 2 -and $script:resumeStopCalls -eq 1) 'Supported failed pending update did not reach owned stop'
                 } else {
                     Reject {. $resumePreflight;. $resumeStopBoundary} 'owner|SID|recovery|closeout'
                     Check ($script:resumeStopCalls -eq 0) 'Unproven failed update reached stop'
                 }
                 Check ((Get-FileHash -LiteralPath $path).Hash -ceq $installedMetadataSha256) 'Owner proof changed the synthetic installed manifest'
-            } finally {if($cutoverLock){$cutoverLock.Dispose()}}
+            } finally {
+                if($installedEnginePin){$installedEnginePin.Dispose()}
+                if($cutoverLock){$cutoverLock.Dispose()}
+            }
         }
     }
     Case 'actual backup allocation follows owned stop and allocation failure restarts only unchanged predecessor' {
@@ -792,6 +842,10 @@ public static class SyntheticNode {
         Check ($recorded.installation_status -ceq 'activated' -and $recorded.release_revision -ceq 'synthetic-predecessor') 'Predecessor identity changed'
         Check ($recorded.cutover_failure.original_error -ceq $original.Exception.Message -and $recorded.cutover_failure.original_error_id -ceq $original.FullyQualifiedErrorId) 'Original error identity lost'
         Check ($recorded.cutover_failure.runtime_ready -and $recorded.cutover_failure.restoration_completed -and -not $recorded.cutover_failure.runtime_stopped) 'Incorrect automatic rollback outcome'
+        Write-CutoverOutcome -Installed $state -InstallManifestPath $statePath -OriginalFailure $script:heldEngineError -Phase 'copy-adapter' -BackupRoot $backup -Outcome 'automatic_rollback' -RestorationCompleted $true -RuntimeReady $true -RuntimeStopped $false
+        $detail=(Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json).cutover_failure
+        Check ($detail.original_error_hresult -eq -2147024864 -and $detail.original_error_id -ceq $script:heldEngineError.FullyQualifiedErrorId) 'Sharing violation identity was lost'
+        Check ($detail.engine_copy.direction -ceq 'forward' -and $detail.engine_copy.attempts -gt 1 -and -not $detail.engine_copy.write_started) 'File operation and pre-write state were lost'
     }
     Case 'incomplete automatic rollback cannot publish success' {
         $state=[pscustomobject]@{installation_status='cutover'}

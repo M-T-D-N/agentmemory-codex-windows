@@ -484,6 +484,9 @@ function Write-CutoverOutcome {
         original_error_hresult = $OriginalFailure.Exception.HResult; restoration_completed = $RestorationCompleted
         runtime_ready = $RuntimeReady; runtime_stopped = $RuntimeStopped }
     if ($RestoreError) { $record.restore_error = $RestoreError }
+    if ($OriginalFailure.Exception.Data.Contains('AgentMemoryEngineCopy')) {
+        $record.engine_copy = $OriginalFailure.Exception.Data['AgentMemoryEngineCopy']
+    }
     if ($Outcome -eq 'automatic_rollback' -and (-not $RestorationCompleted -or -not $RuntimeReady)) { throw 'Automatic rollback requires restoration and fresh readiness.' }
     Set-ObjectProperty -Object $Installed -Name 'cutover_failure' -Value ([pscustomobject]$record)
     if ($Outcome -ne 'automatic_rollback') {
@@ -500,13 +503,20 @@ function Invoke-RollbackRestoration {
     catch {
         $restoreFailure = $_
         Set-ObjectProperty -Object $Installed -Name 'installation_status' -Value 'rollback_failed'
-        Set-ObjectProperty -Object $Installed -Name 'cutover_failure' -Value ([pscustomobject]@{
+        $record = [ordered]@{
             outcome = 'rollback_failed'; phase = $Phase; backup_root = $BackupRoot
             original_error = $OriginalFailure.Exception.Message
             original_error_id = $OriginalFailure.FullyQualifiedErrorId; original_error_hresult = $OriginalFailure.Exception.HResult
             restoration_completed = $false; runtime_ready = $false
             restore_error = $restoreFailure.Exception.Message; runtime_stopped = $true
-        })
+        }
+        if ($OriginalFailure.Exception.Data.Contains('AgentMemoryEngineCopy')) {
+            $record.engine_copy = $OriginalFailure.Exception.Data['AgentMemoryEngineCopy']
+        }
+        if ($restoreFailure.Exception.Data.Contains('AgentMemoryEngineCopy')) {
+            $record.restore_engine_copy = $restoreFailure.Exception.Data['AgentMemoryEngineCopy']
+        }
+        Set-ObjectProperty -Object $Installed -Name 'cutover_failure' -Value ([pscustomobject]$record)
         $stateFailure = ''
         try { Write-Utf8NoBom -Path $InstallManifestPath -Content ($Installed | ConvertTo-Json -Depth 14) }
         catch { $stateFailure = " Failure-state write also failed: $($_.Exception.Message)" }
@@ -589,23 +599,37 @@ public static class AgentMemoryCutoverAdapterFile {
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool SetFileInformationByHandle(SafeFileHandle h, int kind, ref byte value, uint size);
 
-    public static FileStream OpenEngineFile(string path, bool write, bool allowWriter) {
+    public static FileStream OpenEngineFile(string path, bool write, bool allowWriter, string operation) {
         var handle = CreateFile(path, write ? 0xC0000000U : 0x80000000U, allowWriter ? 3U : 1U,
                                 IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
         if (handle.IsInvalid) {
             int error = Marshal.GetLastWin32Error();
             handle.Dispose();
-            throw new IOException(new Win32Exception(error).Message, unchecked((int)(0x80070000U | (uint)error)));
+            throw new IOException("bin/iii.exe (" + operation + "): " + new Win32Exception(error).Message,
+                                  unchecked((int)(0x80070000U | (uint)error)));
         }
-        try { return new FileStream(handle, write ? FileAccess.ReadWrite : FileAccess.Read); }
+        // An unsuccessful write must not leave a managed buffer for Dispose to replay.
+        try { return new FileStream(handle, write ? FileAccess.ReadWrite : FileAccess.Read, write ? 1 : 4096); }
         catch { handle.Dispose(); throw; }
     }
 
-    public static string Verify(FileStream file, string path, string sha) {
+    // Keep the physical identity for comparison; metadata-only access need not block a rename.
+    public static SafeFileHandle OpenIdentityPin(string path) {
+        var handle = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        if (handle.IsInvalid) {
+            int error = Marshal.GetLastWin32Error(); handle.Dispose();
+            throw new IOException("bin/iii.exe (identity anchor): " + new Win32Exception(error).Message,
+                                  unchecked((int)(0x80070000U | (uint)error)));
+        }
+        try { Identity(handle, path); return handle; }
+        catch { handle.Dispose(); throw; }
+    }
+
+    public static string Identity(SafeFileHandle handle, string path) {
         Info info;
-        if (!GetFileInformationByHandle(file.SafeFileHandle, out info)) throw new Win32Exception();
+        if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception();
         var final = new StringBuilder(32768);
-        uint n = GetFinalPathNameByHandle(file.SafeFileHandle, final, (uint)final.Capacity, 0);
+        uint n = GetFinalPathNameByHandle(handle, final, (uint)final.Capacity, 0);
         if (n == 0 || n >= final.Capacity) throw new IOException("Adapter file physical path unavailable.");
         string name = final.ToString();
         if (name.StartsWith(@"\\?\UNC\")) name = @"\\" + name.Substring(8);
@@ -613,12 +637,17 @@ public static class AgentMemoryCutoverAdapterFile {
         if (info.links != 1 || (info.indexLow == 0 && info.indexHigh == 0) || (info.attributes & (uint)(FileAttributes.ReparsePoint|FileAttributes.Directory)) != 0 ||
             !string.Equals(name, Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
             throw new IOException("Adapter file is shared or redirected: " + path);
+        return info.volume + ":" + info.indexHigh + ":" + info.indexLow + ":" + info.creation.dwHighDateTime + ":" + info.creation.dwLowDateTime;
+    }
+
+    public static string Verify(FileStream file, string path, string sha) {
+        string id = Identity(file.SafeFileHandle, path);
         file.Position = 0;
         using (var digest = SHA256.Create()) {
             if (!string.Equals(BitConverter.ToString(digest.ComputeHash(file)).Replace("-",""), sha, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Adapter file content changed: " + path);
         }
-        return info.volume + ":" + info.indexHigh + ":" + info.indexLow + ":" + info.creation.dwHighDateTime + ":" + info.creation.dwLowDateTime;
+        return id;
     }
 
     public static string CopyNew(string source, string path, string sha) {
@@ -646,51 +675,134 @@ public static class AgentMemoryCutoverAdapterFile {
 }
 
 function Sync-CutoverEngineFile {
-    param([string]$Source, [string]$Destination, [string]$SourceHash, [string]$ExpectedHash, [hashtable]$State)
+    param([string]$Source, [string]$Destination, [string]$SourceHash, [string]$ExpectedHash, [hashtable]$State,
+        [ValidateSet('forward','restore')][string]$Direction = 'forward')
     if ($SourceHash -notmatch '^[0-9a-fA-F]{64}$' -or $ExpectedHash -notmatch '^[0-9a-fA-F]{64}$') { throw 'Missing cutover engine digest.' }
     Assert-AgentMemoryRetentionPath $Source
     Assert-AgentMemoryRetentionPath $Destination
     Initialize-CutoverAdapterFile
     $inputFile = $pin = $writer = $null
+    $anchors = @{}
+    $duration = [Diagnostics.Stopwatch]::StartNew()
+    $failureToThrow = $null
+    $retry = @{ clock = [Diagnostics.Stopwatch]::new(); cause = $null; attempts = 1; operation = 'pin_source_identity'
+        deadline_before = $null; write_started = $false }
+    $check = {
+        param($next)
+        if ($null -ne $retry.cause -and $retry.clock.ElapsedMilliseconds -ge 5000L) {
+            $retry.deadline_before = $next
+            throw $retry.cause
+        }
+    }
+    $wait = {
+        param($cause)
+        $retry.clock.Start()
+        $retry.cause = $cause
+        $remaining = 5000L - $retry.clock.ElapsedMilliseconds
+        if ($remaining -le 0) { $retry.deadline_before = $retry.operation; throw $cause }
+        Start-Sleep -Milliseconds ([int][Math]::Min(200L, $remaining))
+    }
+    # Retry only a failed open. Neither identity/content verification nor copied bytes are replayed.
+    $open = {
+        param($path, $write, $allowWriter, $operation, $expectedId, $requirePriorIdentity)
+        $retry.operation = $operation
+        $retry.attempts = 0
+        while ($true) {
+            & $check $operation
+            $retry.attempts++
+            try { $file = [AgentMemoryCutoverAdapterFile]::OpenEngineFile($path, $write, $allowWriter, $operation) }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause.HResult -ne -2147024864 -and (-not $write -or $cause.HResult -ne -2147023672)) { throw $cause }
+                $retry.clock.Start()
+                $retry.cause = $cause
+                if ($requirePriorIdentity -and -not $expectedId) { throw 'Installed cutover engine baseline unavailable before blocked read.' }
+                if (-not $anchors.ContainsKey($path)) {
+                    $anchor = [AgentMemoryCutoverAdapterFile]::OpenIdentityPin($path)
+                    $anchors[$path] = $anchor
+                    $anchorId = [AgentMemoryCutoverAdapterFile]::Identity($anchor, $path)
+                    if ($expectedId -and $anchorId -cne $expectedId) { throw 'Installed cutover engine identity changed while blocked.' }
+                }
+                & $wait $cause
+                continue
+            }
+            $retry.clock.Stop()
+            $retry.cause = $null
+            try {
+                $openedId = [AgentMemoryCutoverAdapterFile]::Identity($file.SafeFileHandle, $path)
+                if ($expectedId -and $openedId -cne $expectedId) { throw 'Cutover engine identity changed.' }
+                if ($anchors.ContainsKey($path) -and [AgentMemoryCutoverAdapterFile]::Identity($anchors[$path], $path) -cne $openedId) { throw 'Cutover engine anchor identity changed.' }
+            } catch {
+                $openFailure = $_.Exception.GetBaseException()
+                try { $file.Dispose() } catch {}
+                throw $openFailure
+            }
+            return $file
+        }
+    }
     try {
-        $inputFile = [AgentMemoryCutoverAdapterFile]::OpenEngineFile($Source, $false, $false)
+        $sourceAnchor = [AgentMemoryCutoverAdapterFile]::OpenIdentityPin($Source)
+        $anchors[$Source] = $sourceAnchor
+        $sourceId = [AgentMemoryCutoverAdapterFile]::Identity($sourceAnchor, $Source)
+        $inputFile = & $open $Source $false $false 'open_source' $sourceId $false
+        $retry.operation = 'verify_source'
+        $retry.attempts = 1
         [void][AgentMemoryCutoverAdapterFile]::Verify($inputFile, $Source, $SourceHash)
         $needsWrite = $SourceHash -ine $ExpectedHash
-        # Keep the same physical file pinned while acquiring exclusive write access.
-        $pin = [AgentMemoryCutoverAdapterFile]::OpenEngineFile($Destination, $false, $needsWrite)
+        $pin = & $open $Destination $false $needsWrite 'pin_installed' $State['id'] $true
+        $retry.operation = 'verify_installed'
+        $retry.attempts = 1
         $id = [AgentMemoryCutoverAdapterFile]::Verify($pin, $Destination, $ExpectedHash)
-        if ($State['id'] -and $State['id'] -cne $id) { throw 'Installed cutover engine identity changed.' }
         $State['id'] = $id
         if ($needsWrite) {
-            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $writer = & $open $Destination $true $false 'open_installed_for_write' $id $false
+            $retry.operation = 'verify_writer'
+            $retry.attempts = 1
+            if ([AgentMemoryCutoverAdapterFile]::Verify($writer, $Destination, $ExpectedHash) -cne $id) { throw 'Cutover engine changed before write.' }
+            $retry.operation = 'truncate_installed'
+            $retry.attempts = 0
             while ($true) {
-                try {
-                    if (-not $writer) {
-                        $writer = [AgentMemoryCutoverAdapterFile]::OpenEngineFile($Destination, $true, $false)
-                        if ([AgentMemoryCutoverAdapterFile]::Verify($writer, $Destination, $ExpectedHash) -cne $id) { throw 'Cutover engine changed before write.' }
-                    }
-                    # Only truncation or opening a mapped file is retriable. Never replay a partial write.
-                    $writer.SetLength(0)
-                    break
-                } catch {
+                & $check 'truncate_installed'
+                $retry.attempts++
+                try { $writer.SetLength(0); $retry.write_started = $true; $retry.clock.Stop(); $retry.cause = $null; break }
+                catch {
                     $cause = $_.Exception.GetBaseException()
-                    $remaining = 5000L - $clock.ElapsedMilliseconds
-                    if ($cause.HResult -ne -2147023672 -or $remaining -le 0) { throw $cause }
-                    Start-Sleep -Milliseconds ([int][Math]::Min(200L, $remaining))
+                    if ($cause.HResult -ne -2147023672) { throw $cause }
+                    & $wait $cause
                 }
             }
             $inputFile.Position = 0
             $writer.Position = 0
+            $retry.operation = 'copy'
+            $retry.attempts = 1
             $inputFile.CopyTo($writer)
+            $retry.operation = 'flush'
             $writer.Flush($true)
+            $retry.operation = 'verify_result'
             [void][AgentMemoryCutoverAdapterFile]::Verify($writer, $Destination, $SourceHash)
         }
         $State['hash'] = $SourceHash
-    } catch { throw $_.Exception.GetBaseException() }
+    } catch { $failureToThrow = $_.Exception.GetBaseException() }
     finally {
-        if ($writer) { $writer.Dispose() }
-        if ($pin) { $pin.Dispose() }
-        if ($inputFile) { $inputFile.Dispose() }
+        foreach ($ownedHandle in (@($writer, $pin, $inputFile) + @($anchors.Values))) {
+            if ($null -eq $ownedHandle) { continue }
+            try { $ownedHandle.Dispose() }
+            catch {
+                if ($null -eq $failureToThrow) {
+                    $failureToThrow = $_.Exception.GetBaseException()
+                    $retry.operation = 'close_handles'
+                    $retry.attempts = 1
+                }
+            }
+        }
+    }
+    if ($null -ne $failureToThrow) {
+        $failureToThrow.Data['AgentMemoryEngineCopy'] = @{
+            path = 'bin/iii.exe'; direction = $Direction; operation = $retry.operation
+            attempts = $retry.attempts; elapsed_ms = $duration.ElapsedMilliseconds
+            write_started = $retry.write_started; deadline_before = $retry.deadline_before
+        }
+        throw $failureToThrow
     }
 }
 
@@ -699,7 +811,7 @@ function Restore-CutoverEngineFile {
     if (-not $Inventory.Contains('bin/iii.exe')) { return }
     $backupHash = $Inventory['bin/iii.exe']
     $expectedHash = if ($State['hash']) { $State['hash'] } else { $backupHash }
-    Sync-CutoverEngineFile (Join-Path $BackupRoot 'bin\iii.exe') (Join-Path $Root 'bin\iii.exe') $backupHash $expectedHash $State
+    Sync-CutoverEngineFile (Join-Path $BackupRoot 'bin\iii.exe') (Join-Path $Root 'bin\iii.exe') $backupHash $expectedHash $State -Direction restore
 }
 
 function Copy-CutoverAdapterFile {
@@ -1275,6 +1387,7 @@ $cutoverLock = $null
 $cutoverWatchdogLease = @{ root = $root; handle = $null }
 $addedAdapterFiles = [Collections.Generic.List[object]]::new()
 $engineState = @{}
+$installedEnginePin = $null
 $cutoverTouched = $false
 $candidateStartAttempted = $false
 $cutoverPhase = 'stop-and-backup'
@@ -1283,6 +1396,12 @@ try {
     if ((Get-FileHash -LiteralPath $installManifestPath -Algorithm SHA256).Hash -ine $installedMetadataSha256) { throw 'Installation metadata changed before owned cutover.' }
     Assert-AgentMemoryCloseoutMetadata -Manifest $installed -InstallRoot $root -Operation update
     $cutoverOwnerSid = Get-OwnedInstallSidForCutover -Root $root -Installed $installed -Registrations $taskRegistrations
+    $installedEnginePath = Join-Path $root 'bin\iii.exe'
+    if (Test-Path -LiteralPath $installedEnginePath -PathType Leaf) {
+        Initialize-CutoverAdapterFile
+        $installedEnginePin = [AgentMemoryCutoverAdapterFile]::OpenIdentityPin($installedEnginePath)
+        $engineState['id'] = [AgentMemoryCutoverAdapterFile]::Identity($installedEnginePin, $installedEnginePath)
+    }
     Stop-OwnedRuntimeForCutover -Root $root -Registrations $taskRegistrations -WatchdogLease $cutoverWatchdogLease
     $stoppedRunProof = $cutoverWatchdogLease.stopped_run
     try {
@@ -1310,6 +1429,18 @@ try {
         throw "Release backup allocation failed; unchanged predecessor restarted with fresh readiness. Preserve any partial allocation at $backupRoot. Allocation: $($allocationFailure.Exception.Message)"
     }
     $generatedBackupFiles=New-AgentMemoryColdRecovery -InstallRoot $root -BackupRoot $backupRoot -PreviousManifest $installed -IncludeData:($distinctRevision -and -not $resumeUpgrade) -ManagedRequirementsPath $managedRequirements -PassThru
+    if ($generatedBackupFiles.Contains('bin/iii.exe') -ne ($null -ne $installedEnginePin)) {
+        throw 'Installed engine presence changed during cold backup.'
+    }
+    if ($installedEnginePin) {
+        $currentEnginePin = [AgentMemoryCutoverAdapterFile]::OpenIdentityPin($installedEnginePath)
+        try {
+            if ([AgentMemoryCutoverAdapterFile]::Identity($currentEnginePin, $installedEnginePath) -cne $engineState['id'] -or
+                [AgentMemoryCutoverAdapterFile]::Identity($installedEnginePin, $installedEnginePath) -cne $engineState['id']) {
+                throw 'Installed engine identity changed during cold backup.'
+            }
+        } finally { $currentEnginePin.Dispose() }
+    }
     if ($RetirementScopePath -and (-not $distinctRevision -or $resumeUpgrade)) {
         $generatedTransientBackup=[pscustomobject]@{path=$backupRoot;creation_ticks=$backupCreationTicks;inventory=$generatedBackupFiles}
         Assert-AgentMemoryGeneratedTransientBackup -InstallRoot $root -Path $backupRoot -Proof $generatedTransientBackup -Manifest $installed
@@ -1488,6 +1619,7 @@ catch {
     throw "AgentMemory cutover failed; owned predecessor files restored and fresh readiness confirmed. Backup: $backupRoot. Original ($cutoverPhase): $($failure.Exception.Message)"
 }
 finally {
+    if ($installedEnginePin) { $installedEnginePin.Dispose() }
     if ($cutoverWatchdogLease.handle) { $cutoverWatchdogLease.handle.Dispose(); $cutoverWatchdogLease.handle = $null }
     if ($cutoverLock) { $cutoverLock.Dispose() }
 }
