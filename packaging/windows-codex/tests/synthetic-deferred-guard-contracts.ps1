@@ -245,8 +245,11 @@ try{
  Check ($errors.Count -eq 0) 'Actual installer syntax invalid'
  $tries=@($installAst.FindAll({param($n)$n -is [Management.Automation.Language.TryStatementAst] -and $n.Body.Statements.Count -gt 4 -and $n.Body.Statements[0] -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Body.Statements[0].Left.Extent.Text -ceq '$cutoverLock'},$true))
  Check ($tries.Count -eq 1) 'Actual cutover boundary ambiguous'
- $first=@($tries[0].Body.Statements[0..4]|ForEach-Object {$_.Extent.Text})
- Check ($first[1] -match 'installedMetadataSha256' -and $first[2] -match '^Assert-AgentMemoryCloseoutMetadata ' -and $first[3] -match '^\$cutoverOwnerSid = Get-OwnedInstallSidForCutover ' -and $first[4] -match '^Stop-OwnedRuntimeForCutover ') 'Guard no longer precedes actual owner lookup and stop'
+ $statements=$tries[0].Body.Statements
+ $stop=@($statements | Where-Object {$_.Extent.Text -match '^Stop-OwnedRuntimeForCutover '})
+ Check ($stop.Count -eq 1) 'Actual owned-stop boundary ambiguous'
+ $first=@($statements | Where-Object {$_.Extent.EndOffset -le $stop[0].Extent.EndOffset} | ForEach-Object {$_.Extent.Text})
+ Check ($first.Count -ge 5 -and $first[1] -match 'installedMetadataSha256' -and $first[2] -match '^Assert-AgentMemoryCloseoutMetadata ' -and $first[3] -match '^\$cutoverOwnerSid = Get-OwnedInstallSidForCutover ') 'Guard no longer precedes actual owner lookup and stop'
  $cutoverBoundary=[scriptblock]::Create($first -join "`n")
  function Get-OwnedInstallSidForCutover {$script:effects.task++;throw 'Unexpected cutover owner lookup'}
  function Stop-OwnedRuntimeForCutover {$script:effects.task++;throw 'Unexpected cutover stop'}

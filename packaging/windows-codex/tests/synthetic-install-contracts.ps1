@@ -808,7 +808,7 @@ public static class SyntheticNode {
         } finally {$env:SYNTHETIC_NODE_MODE='v24.22.2';[Environment]::SetEnvironmentVariable('SYNTHETIC_NODE_COUNTER',$null,'Process')}
     }
     Remove-Item Function:Stop-ScheduledTask,Function:Start-ScheduledTask
-    $original=$null;try{throw 'synthetic original copy failure'}catch{$original=$_}
+    $original=$null;try{throw ('synthetic original copy failure '+[char]0xAC00)}catch{$original=$_}
     Case 'rollback write lock preserves original error restoration error phase and stopped state' {
         Put 'restore-target.txt' 'synthetic predecessor'
         $path=Join-Path $root 'restore-target.txt'
@@ -818,7 +818,7 @@ public static class SyntheticNode {
         try {
             Reject { Invoke-RollbackRestoration -OriginalFailure $original -Phase 'copy-adapter' -BackupRoot $backup -Installed $state -InstallManifestPath $statePath -Action { [IO.File]::WriteAllText($path,'synthetic restored') } } 'Original \(copy-adapter\): synthetic original copy failure.*Restore:'
         } finally {$locked.Dispose()}
-        $recorded=Get-Content -LiteralPath $statePath -Raw|ConvertFrom-Json
+        $recorded=Get-Content -Encoding UTF8 -LiteralPath $statePath -Raw|ConvertFrom-Json
         Check ($recorded.installation_status -ceq 'rollback_failed') 'False rollback success'
         Check ($recorded.cutover_failure.original_error -ceq $original.Exception.Message) 'Original failure lost'
         Check ($recorded.cutover_failure.restore_error -and $recorded.cutover_failure.runtime_stopped -and $recorded.cutover_failure.backup_root -ceq $backup) 'Recovery diagnostic incomplete'
@@ -838,12 +838,12 @@ public static class SyntheticNode {
         $state=[pscustomobject]@{installation_status='activated';release_revision='synthetic-predecessor'}
         $statePath=Join-Path $root 'automatic-rollback.json'
         Write-CutoverOutcome -Installed $state -InstallManifestPath $statePath -OriginalFailure $original -Phase 'copy-adapter' -BackupRoot $backup -Outcome 'automatic_rollback' -RestorationCompleted $true -RuntimeReady $true -RuntimeStopped $false
-        $recorded=Get-Content -LiteralPath $statePath -Raw|ConvertFrom-Json
+        $recorded=Get-Content -Encoding UTF8 -LiteralPath $statePath -Raw|ConvertFrom-Json
         Check ($recorded.installation_status -ceq 'activated' -and $recorded.release_revision -ceq 'synthetic-predecessor') 'Predecessor identity changed'
         Check ($recorded.cutover_failure.original_error -ceq $original.Exception.Message -and $recorded.cutover_failure.original_error_id -ceq $original.FullyQualifiedErrorId) 'Original error identity lost'
         Check ($recorded.cutover_failure.runtime_ready -and $recorded.cutover_failure.restoration_completed -and -not $recorded.cutover_failure.runtime_stopped) 'Incorrect automatic rollback outcome'
         Write-CutoverOutcome -Installed $state -InstallManifestPath $statePath -OriginalFailure $script:heldEngineError -Phase 'copy-adapter' -BackupRoot $backup -Outcome 'automatic_rollback' -RestorationCompleted $true -RuntimeReady $true -RuntimeStopped $false
-        $detail=(Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json).cutover_failure
+        $detail=(Get-Content -Encoding UTF8 -LiteralPath $statePath -Raw | ConvertFrom-Json).cutover_failure
         Check ($detail.original_error_hresult -eq -2147024864 -and $detail.original_error_id -ceq $script:heldEngineError.FullyQualifiedErrorId) 'Sharing violation identity was lost'
         Check ($detail.engine_copy.direction -ceq 'forward' -and $detail.engine_copy.attempts -gt 1 -and -not $detail.engine_copy.write_started) 'File operation and pre-write state were lost'
     }
