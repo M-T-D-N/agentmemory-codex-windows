@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { join, isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { CodexCaptureExclusion, CompressedObservation, Session } from "../types.js";
+import type { AuditEntry, CodexCaptureExclusion, CompressedObservation, Session } from "../types.js";
 import type { StateKV } from "../state/kv.js";
 import { isDeletedObservation } from "../state/kv.js";
 import { KV } from "../state/schema.js";
@@ -16,11 +16,12 @@ import { readCodexWindow, readCodexWindowFromFile, validCodexCursorParser } from
 import { matchCodexMessages, unmatchedCodexCaptures } from "../replay/codex-match.js";
 import { CodexReadBudget } from "../replay/codex-read-budget.js";
 import { isNativeSourceShutdown, throwIfNativeSourceStopping } from "../shutdown.js";
-import { recordAudit } from "./audit.js";
+import { auditMonthOf, recordAudit } from "./audit.js";
 import { METADATA_DIGEST_VERSION, metadataAuditDigest } from "./metadata-audit-digest.js";
 
 export interface CodexSourceMetadataInput {
   project: string; sessionId: string; sourcePath: string; dryRun: boolean; metadataOnly?: boolean;
+  metadataOnlyMode?: "finalize-audited";
   expectedVersion?: string; reason?: string; reconcileDuplicates?: boolean; retainUnmatched?: boolean;
   reviewSourceHolds?: boolean; reconcileSourceCwd?: boolean; readTimeoutMilliseconds?: number;
 }
@@ -89,6 +90,53 @@ async function hasScopedContentionDiagnostic(kv: StateKV, input: CodexSourceMeta
   } catch { return false; }
 }
 
+async function appliedMetadataAudit(kv: StateKV, sessionId: string,
+  intent: NonNullable<NonNullable<Session["codexNativeCapture"]>["metadataIntent"]>, budget: CodexReadBudget,
+  signal?: AbortSignal,
+): Promise<{ scope: string; entry: AuditEntry }> {
+  const check = () => { throwIfNativeSourceStopping(signal); budget.check(); };
+  check();
+  const auditScopes = async () => [...new Set((await kv.listGroups())
+    .filter(group => group === KV.audit || /^mem:audit:\d{4}-(?:0[1-9]|1[0-2])$/.test(group)))].sort();
+  const scopes = await auditScopes();
+  const matching = new Map<string, { scope: string; entry: AuditEntry }>();
+  for (const scope of scopes) {
+    let offset = 0, total: number | undefined;
+    const seen = new Set<string>();
+    for (;;) {
+      check();
+      const page = await kv.listPage<AuditEntry>(scope, offset);
+      check();
+      if (!page || !Array.isArray(page.entries) || !Number.isSafeInteger(page.total) || page.total < 0 ||
+          total !== undefined && page.total !== total || offset + page.entries.length > page.total ||
+          (page.next_offset === null ? offset + page.entries.length !== page.total :
+            !page.entries.length || page.next_offset !== offset + page.entries.length || page.next_offset >= page.total)) reject();
+      total = page.total;
+      for (const entry of page.entries) {
+        if (!entry || typeof entry.key !== "string" || seen.has(entry.key)) reject();
+        seen.add(entry.key);
+        const row = entry.value;
+        if (row?.details?.expectedVersion !== intent.expectedVersion || !Array.isArray(row.targetIds) || !row.targetIds.includes(sessionId)) continue;
+        if (entry.key !== row.id || !exact(row.id) || typeof row.timestamp !== "string" || !Number.isFinite(Date.parse(row.timestamp)) ||
+          (scope !== KV.audit && scope !== KV.auditMonth(auditMonthOf(row.timestamp))) ||
+          Date.parse(row.timestamp) < Date.parse(intent.createdAt) || row.operation !== "observe" ||
+          row.functionId !== "mem::codex-source-initialize" || !isDeepStrictEqual(row.targetIds, [sessionId]) ||
+          row.details.phase !== "metadata-only" || row.details.metadataDigestVersion !== METADATA_DIGEST_VERSION ||
+          row.details.previousMetadataDigest !== intent.previousMetadataDigest || row.details.nextMetadataDigest !== intent.nextMetadataDigest ||
+          row.details.reviewedPendingVersion !== intent.reviewedPendingVersion ||
+          matching.has(row.id) && !isDeepStrictEqual(matching.get(row.id)!.entry, row)) reject();
+        matching.set(row.id, { scope, entry: structuredClone(row) });
+      }
+      if (page.next_offset === null) break;
+      offset = page.next_offset;
+    }
+  }
+  if (!isDeepStrictEqual(scopes, await auditScopes())) reject();
+  check();
+  if (matching.size !== 1) reject();
+  return matching.values().next().value!;
+}
+
 /** A strict source relocation, never observation recovery or capture progress. */
 export async function initializeCodexSourceMetadata(
   kv: StateKV, input: CodexSourceMetadataInput, managed: Managed,
@@ -115,6 +163,7 @@ async function reconcileCodexSourceMetadata(
   let shutdownPending = false;
   let pendingDetected = false;
   let pendingVersion: string | undefined;
+  let finalizedReviewedIntent = false;
   let committedState: NonNullable<Session["codexNativeCapture"]> | undefined;
   let committedIntent: NonNullable<NonNullable<Session["codexNativeCapture"]>["metadataIntent"]> | undefined;
   let auditDetails: Record<string, unknown> | undefined;
@@ -122,7 +171,9 @@ async function reconcileCodexSourceMetadata(
   let committedObservations: CompressedObservation[] | undefined;
   let committedExclusions: CodexCaptureExclusion[] | undefined;
   try {
+    const finalizeAudited = input.metadataOnlyMode === "finalize-audited";
     if (input.metadataOnly !== true || typeof input.dryRun !== "boolean" ||
+        (input.metadataOnlyMode !== undefined && !finalizeAudited) ||
         ![input.project, managed.agentId].every(exact) ||
         !managed.sourceRoot || typeof input.sourcePath !== "string" || !input.sourcePath || input.sourcePath.length > 2048 ||
         [input.reconcileDuplicates, input.retainUnmatched, input.reviewSourceHolds, input.reconcileSourceCwd].some(v => v !== undefined && v !== false) ||
@@ -143,6 +194,7 @@ async function reconcileCodexSourceMetadata(
           typeof session.cwd !== "string" || isExcludedCodexAmbientSession(session)) reject();
       const initial = session!;
       const state = initial.codexNativeCapture;
+      if (finalizeAudited && state?.metadataIntent === undefined) reject();
       if (state?.metadataIntent !== undefined) {
         pendingDetected = true;
         const intent = state.metadataIntent;
@@ -213,6 +265,10 @@ async function reconcileCodexSourceMetadata(
             last.cursor.sourceIdentity !== oldCursor.sourceIdentity || last.cursor.version !== 1 ||
             last.cursor.byteOffset !== last.snapshotBytes || !Number.isSafeInteger(last.snapshotBytes) ||
             !isDeepStrictEqual({ ...oldCursor, fileIdentity: last.cursor.fileIdentity }, last.cursor)) reject();
+        // Finalization is not another relocation. The intent's completed
+        // source, physical cursor and EOF size must still be the current proof.
+        if (finalizeAudited && (!isDeepStrictEqual(oldState.source, last.source) ||
+            !isDeepStrictEqual(oldCursor, last.cursor) || oldState.snapshotBytes !== last.snapshotBytes)) reject();
         const messages = [...full.messages, ...full.legacyMessages];
         const decisions = matchCodexMessages(messages, observations, { sessionId: initial.id, project: initial.project,
           agentId: managed.agentId, canonicalSession: { id: initial.id, project: initial.project, agentId: managed.agentId },
@@ -225,13 +281,22 @@ async function reconcileCodexSourceMetadata(
           excluded: decisions.filter(row => row.action === "excluded").length };
       };
       const proof = await inventory();
-      const verifyCanonical = async () => {
+      const unmarked = { ...oldState }; delete unmarked.metadataIntent;
+      const pendingIntent = oldState.metadataIntent;
+      if (finalizeAudited && (!pendingIntent || pendingIntent.previousMetadataDigest === pendingIntent.nextMetadataDigest ||
+          metadataAuditDigest(unmarked) !== pendingIntent.nextMetadataDigest)) reject();
+      const completedAudit = finalizeAudited ? await appliedMetadataAudit(kv, initial.id, pendingIntent!, budget, managed.signal) : undefined;
+      const verifyCanonical = async (expectedSession: Session = initial) => {
         throwIfNativeSourceStopping(managed.signal);
-        if (!isDeepStrictEqual(initial, await kv.get(KV.sessions, initial.id)) ||
+        if (!isDeepStrictEqual(expectedSession, await kv.get(KV.sessions, initial.id)) ||
             !isDeepStrictEqual(sorted(observations), sorted(await kv.list<CompressedObservation>(KV.observations(initial.id), { includeDeleted: true }))) ||
             !isDeepStrictEqual(sorted(exclusions), sorted((await kv.list<CodexCaptureExclusion>(KV.codexCaptureExclusions)).filter(row => row.sessionId === initial.id))) ||
             !isDeepStrictEqual(indexed, await indexSnapshot())) reject();
         if (kv.requiresWriteRecovery() || await kv.get(KV.graphWritePlan, "current")) reject();
+        // One complete scan per call. This exact row is rechecked while apply
+        // holds the existing exclusive StateKV writer barrier; no audit is
+        // written in this mode and the same-session metadata lock is retained.
+        if (completedAudit && !isDeepStrictEqual(completedAudit.entry, await kv.get(completedAudit.scope, completedAudit.entry.id))) reject();
         // Respect StateKV's protected-session rules, including its automatic visible count.
         if (kv.hasObservationRecovery(initial.id)) {
           const visible = await kv.list<CompressedObservation>(KV.observations(initial.id));
@@ -246,16 +311,36 @@ async function reconcileCodexSourceMetadata(
       await verifyCanonical();
       const expectedVersion = hash(["codex-metadata-only-v1", canonicalCodexCwd(managed.sourceRoot),
         input.readTimeoutMilliseconds ?? 30_000, managed.maxInventoryWindows ?? 256,
-        initial, sorted(observations), sorted(exclusions), indexed, proof]);
+        initial, sorted(observations), sorted(exclusions), indexed, proof,
+        ...(completedAudit ? ["finalize-audited", pendingVersion, metadataAuditDigest(completedAudit)] : [])]);
       const safe = { metadataOnly: true as const, expectedVersion, sessionId: initial.id,
+        ...(finalizeAudited ? { metadataOnlyMode: "finalize-audited" as const } : {}),
         adopt: 0, missing: 0, sourceHoldCount: 0, unresolvedCaptureCount: 0, excluded: proof.excluded };
       if (input.dryRun) return { ...safe, dryRun: true as const };
       if (input.expectedVersion !== expectedVersion) reject();
-      // A fresh full pass detects content changes away from the tail anchor too.
-      if (!isDeepStrictEqual(proof, await inventory())) reject();
+      // Ordinary relocation keeps its existing second full pass here.
+      if (!completedAudit && !isDeepStrictEqual(proof, await inventory())) reject();
       await verifyCanonical();
       throwIfNativeSourceStopping(managed.signal);
-      budget.check(); budget.finishReading();
+      budget.check();
+      if (completedAudit) {
+        // The original relocation and its exact audit already exist. Preserve
+        // every current field; confirm their durability before clearing intent.
+        await kv.flush();
+        await verifyCanonical();
+        // Finalize-only's second full pass belongs after the durability flush,
+        // immediately before stop/budget checks and the intent-removal write.
+        if (!isDeepStrictEqual(proof, await inventory())) reject();
+        throwIfNativeSourceStopping(managed.signal);
+        budget.finishReading();
+        const clean: Session = { ...initial, codexNativeCapture: unmarked };
+        mutationStarted = true;
+        await kv.set(KV.sessions, initial.id, clean); await kv.flush();
+        await verifyCanonical(clean);
+        finalizedReviewedIntent = true;
+        return { ...safe, dryRun: false as const, initialized: true as const, metadataUpdated: false as const };
+      }
+      budget.finishReading();
       const checkedAt = new Date().toISOString();
       const nextState = { ...oldState, source: proof.source, cursor: proof.cursor, snapshotBytes: proof.snapshotBytes,
         checkedAt, status: "caught_up" as const };
@@ -302,7 +387,7 @@ async function reconcileCodexSourceMetadata(
       initialSessionLockBusy = true;
       return reject();
     });
-    if (!input.dryRun) {
+    if (!input.dryRun && !finalizedReviewedIntent) {
       // Leave the exclusive writer barrier before taking audit's month-index mutex.
       // Otherwise an ordinary audit holding that mutex while waiting to write could deadlock.
       await recordAudit(kv, "observe", "mem::codex-source-initialize", [input.sessionId], auditDetails!);

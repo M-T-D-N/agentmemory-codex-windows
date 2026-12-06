@@ -126,11 +126,12 @@ async function scopedSession(kv: StateKV, scope: Scope, managed: ManagedSource, 
 }
 
 export async function initializeCodexSourceCapture(kv: StateKV,
-  input: Scope & { sourcePath: string; dryRun: boolean; metadataOnly?: boolean; expectedVersion?: string; reason?: string; reconcileDuplicates?: boolean; retainUnmatched?: boolean; reviewSourceHolds?: boolean; reconcileSourceCwd?: boolean; readTimeoutMilliseconds?: number },
+  input: Scope & { sourcePath: string; dryRun: boolean; metadataOnly?: boolean; metadataOnlyMode?: "finalize-audited"; expectedVersion?: string; reason?: string; reconcileDuplicates?: boolean; retainUnmatched?: boolean; reviewSourceHolds?: boolean; reconcileSourceCwd?: boolean; readTimeoutMilliseconds?: number },
   managed: ManagedSource, readWindow: typeof readCodexWindow = readCodexWindow,
   readIndex: typeof readCodexThreadIndex = readCodexThreadIndex,
 ) {
   if (input.metadataOnly !== undefined && typeof input.metadataOnly !== "boolean") throw Error("metadataOnly must be a boolean");
+  if (input.metadataOnlyMode !== undefined && (input.metadataOnly !== true || input.metadataOnlyMode !== "finalize-audited")) throw Error("Unsupported metadata-only mode");
   if (input.metadataOnly === true) return initializeCodexSourceMetadata(kv, input, managed, readWindow, readIndex);
   if (input.readTimeoutMilliseconds !== undefined && (!Number.isSafeInteger(input.readTimeoutMilliseconds) ||
       input.readTimeoutMilliseconds < 30_000 || input.readTimeoutMilliseconds > 90_000)) throw Error("Invalid capture initialization read timeout");

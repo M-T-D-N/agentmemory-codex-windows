@@ -5,7 +5,7 @@ import { WorkerMutationLifecycle } from "../src/worker-lifecycle.js";
 import { createWorkerRuntimeShutdown } from "../src/worker-runtime-shutdown.js";
 import { managedShutdownBridge } from "../src/shutdown-bridge.js";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
@@ -1224,6 +1224,248 @@ describe("metadata-only source relocation through the official initializer", () 
       await expect(state.set(KV.config, "unsafe-unrelated-write", {})).rejects.toThrow("uncertain");
     });
 
+  async function auditedPending() {
+    await seed(); await relocate();
+    const oldState = structuredClone(stored().codexNativeCapture!);
+    const first = realState(); await first.state.initializeObservationRecovery();
+    const preview = await metadata({}, readCodexWindow, readIndex, first.state);
+    const backend = first.trigger.getMockImplementation()!;
+    first.trigger.mockImplementation(async request => {
+      const capture = request.payload?.value?.codexNativeCapture;
+      if (request.function_id === "state::set" && request.payload.scope === KV.sessions && capture?.source.relativePath === newPath && !capture.metadataIntent)
+        throw Error("synthetic clear not dispatched");
+      return backend(request);
+    });
+    await rejected(() => apply(preview.expectedVersion, readCodexWindow, readIndex, first.state), "metadata_only_unknown");
+    const intent = stored().codexNativeCapture!.metadataIntent!;
+    const unmarked = { ...stored().codexNativeCapture! }; delete unmarked.metadataIntent;
+    expect(metadataAuditDigest(unmarked)).toBe(intent.nextMetadataDigest);
+    expect(intent.nextMetadataDigest).not.toBe(intent.previousMetadataDigest);
+    const audits = () => [...kv.store.entries()].filter(([name]) => /^mem:audit:\d{4}-\d{2}$/.test(name))
+      .flatMap(([, rows]) => [...rows.values()]).filter((row: any) => row.details?.phase === "metadata-only") as any[];
+    expect(audits()).toHaveLength(1);
+    const restarted = realState(); await restarted.state.initializeObservationRecovery();
+    return { ...restarted, intent: structuredClone(intent), oldState, audits };
+  }
+  const finalizePreview = (options: Record<string, unknown>, reader = readCodexWindow, index: IndexReader = readIndex, state: unknown = kv) =>
+    metadata({ ...options, metadataOnlyMode: "finalize-audited" }, reader, index, state);
+  const finalizeApply = (expectedVersion: string, reader = readCodexWindow, index: IndexReader = readIndex, state: unknown = kv) =>
+    finalizePreview({ dryRun: false, expectedVersion, reason: "reviewed synthetic intent finalization" }, reader, index, state);
+  it.each(["legacy-to-finalize", "finalize-to-legacy"] as const)("reviewed applied intent rejects %s preview versions without mutation",async direction=>{
+    const pending=await auditedPending(),version=metadataAuditDigest(pending.intent);
+    const preview=await (direction==="legacy-to-finalize"?metadata:finalizePreview)({expectedVersion:version},readCodexWindow,readIndex,pending.state);
+    const before=structuredClone(kv.store),count=pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set").length;
+    await rejected(()=>(direction==="legacy-to-finalize"?finalizeApply:apply)(preview.expectedVersion,readCodexWindow,readIndex,pending.state),"metadata_only_unknown");
+    expect(kv.store).toEqual(before);expect(pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set")).toHaveLength(count);
+  });
+  it("reviewed applied intent clears once without replaying metadata or audit, and rejects repetition", async () => {
+    const pending = await auditedPending(), before = structuredClone(kv.store), audit = structuredClone(pending.audits());
+    const review = await finalizePreview({ expectedVersion: metadataAuditDigest(pending.intent) }, readCodexWindow, readIndex, pending.state);
+    const calls = pending.trigger.mock.calls.length;
+    const result = await finalizeApply(review.expectedVersion, readCodexWindow, readIndex, pending.state);
+    expect(result).toMatchObject({ initialized: true, metadataUpdated: false });
+    const writes = pending.trigger.mock.calls.slice(calls).filter(([r]) => r.function_id === "state::set");
+    expect(writes).toHaveLength(1); expect(writes[0][0].payload.scope).toBe(KV.sessions);
+    const expected = structuredClone(before.get(KV.sessions)!.get(scope.sessionId)) as Session;
+    delete expected.codexNativeCapture!.metadataIntent;
+    expect(stored()).toEqual(expected); expect(pending.audits()).toEqual(audit);
+    expect(observationBucket()).toEqual(before.get(KV.observations(scope.sessionId)));
+    const after = structuredClone(kv.store), count = pending.trigger.mock.calls.filter(([r]) => r.function_id === "state::set").length;
+    await rejected(() => finalizeApply(review.expectedVersion, readCodexWindow, readIndex, pending.state));
+    expect(kv.store).toEqual(after);
+    expect(pending.trigger.mock.calls.filter(([r]) => r.function_id === "state::set")).toHaveLength(count);
+  });
+  it("recognizes the same audit entry in the legacy bucket and its recorded month", async () => {
+    const pending = await auditedPending(), row = pending.audits()[0];
+    kv.store.set(KV.audit, new Map([[row.id, structuredClone(row)]]));
+    const review = await finalizePreview({ expectedVersion: metadataAuditDigest(pending.intent) }, readCodexWindow, readIndex, pending.state);
+    expect(review).toMatchObject({ dryRun: true, metadataOnlyMode: "finalize-audited" });
+  });
+  it.each(["absent", "duplicate", "wrong-month-copy", "digest", "version", "target", "old-state", "unreadable"] as const)(
+    "reviewed applied intent preserves pending when audit proof is %s", async fault => {
+      const pending = await auditedPending(), row = pending.audits()[0];
+      const bucket = [...kv.store.entries()].find(([name, rows]) => /^mem:audit:\d{4}-\d{2}$/.test(name) && rows.has(row.id))![1];
+      if (fault === "absent") bucket.delete(row.id);
+      if (fault === "duplicate") bucket.set("synthetic-second-audit", { ...structuredClone(row), id: "synthetic-second-audit" });
+      if (fault === "wrong-month-copy") {
+        expect(row.timestamp).not.toMatch(/^1900-01/);
+        kv.store.set(KV.auditMonth("1900-01"), new Map([[row.id, structuredClone(row)]]));
+      }
+      if (fault === "digest") row.details.nextMetadataDigest = "0".repeat(64);
+      if (fault === "version") row.details.metadataDigestVersion = "unknown-version";
+      if (fault === "target") row.targetIds = [scope.sessionId, "another-session"];
+      if (fault === "old-state") stored().codexNativeCapture = { ...pending.oldState, metadataIntent: pending.intent };
+      if (fault === "unreadable") {
+        const backend = pending.trigger.getMockImplementation()!;
+        pending.trigger.mockImplementation(async request => { if (request.function_id === "state::list_groups") throw Error(privateValue); return backend(request); });
+      }
+      const before = structuredClone(kv.store), count = pending.trigger.mock.calls.filter(([r]) => r.function_id === "state::set").length;
+      await rejected(() => finalizePreview({ expectedVersion: metadataAuditDigest(pending.intent) }, readCodexWindow, readIndex, pending.state), "metadata_only_unknown");
+      expect(kv.store).toEqual(before);
+      expect(pending.trigger.mock.calls.filter(([r]) => r.function_id === "state::set")).toHaveLength(count);
+    });
+  it.each(["audit", "observation", "exclusion", "intent"] as const)("reviewed applied intent binds %s to preview before clear", async drift => {
+    const pending = await auditedPending();
+    const review = await finalizePreview({ expectedVersion: metadataAuditDigest(pending.intent) }, readCodexWindow, readIndex, pending.state);
+    if (drift === "audit") pending.audits()[0].details.reason = "changed audit after preview";
+    if (drift === "observation") (observationBucket().values().next().value as any).importance = 9;
+    if (drift === "exclusion") kv.store.set(KV.codexCaptureExclusions, new Map([["new", { id: "new", sessionId: scope.sessionId }]]));
+    if (drift === "intent") stored().codexNativeCapture!.metadataIntent!.createdAt = "2026-02-01T00:00:00.000Z";
+    const before = structuredClone(kv.store), count = pending.trigger.mock.calls.filter(([r]) => r.function_id === "state::set").length;
+    await rejected(() => finalizeApply(review.expectedVersion, readCodexWindow, readIndex, pending.state), "metadata_only_unknown");
+    expect(kv.store).toEqual(before);expect(pending.trigger.mock.calls.filter(([r]) => r.function_id === "state::set")).toHaveLength(count);
+  });
+  it.each(["operation", "session", "writer"] as const)("reviewed applied intent preserves pending under %s contention", async lock => {
+    const pending = await auditedPending();
+    const review = await finalizePreview({ expectedVersion: metadataAuditDigest(pending.intent) }, readCodexWindow, readIndex, pending.state);
+    let ready!:()=>void, release!:()=>void;
+    const held=new Promise<void>(resolve=>{ready=resolve;}),resume=new Promise<void>(resolve=>{release=resolve;});
+    const holding=lock==="writer" ? withObservationRecovery(async()=>{ready();await resume;}) :
+      withKeyedLock(lock==="session"?sessionLifecycleLockKey(scope.sessionId):`codex-source-metadata:${scope.sessionId}`,async()=>{ready();await resume;});
+    await held;
+    const before=structuredClone(kv.store),count=pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set").length;
+    try {await rejected(()=>finalizeApply(review.expectedVersion,readCodexWindow,readIndex,pending.state));}
+    finally {release();await holding;}
+    expect(kv.store).toEqual(before);expect(pending.state.requiresWriteRecovery()).toBe(false);
+    expect(pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set")).toHaveLength(count);
+  });
+  it.each(["recovery-fence", "shutdown"] as const)("reviewed applied intent preserves pending before clear on %s",async fault=>{
+    const pending=await auditedPending();
+    const review=await finalizePreview({expectedVersion:metadataAuditDigest(pending.intent)},readCodexWindow,readIndex,pending.state);
+    if(fault==="recovery-fence")pending.state.markWriteRecoveryRequired();
+    else {const controller=new AbortController();controller.abort();shutdownSignal=controller.signal;}
+    const before=structuredClone(kv.store),count=pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set").length;
+    await rejected(()=>finalizeApply(review.expectedVersion,readCodexWindow,readIndex,pending.state));
+    expect(kv.store).toEqual(before);expect(pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set")).toHaveLength(count);
+  });
+  it.each(["clear-before", "clear-after", "readback", "flush"] as const)("reviewed applied intent fences %s uncertainty without replay",async fault=>{
+    const pending=await auditedPending();
+    const review=await finalizePreview({expectedVersion:metadataAuditDigest(pending.intent)},readCodexWindow,readIndex,pending.state);
+    const audits=structuredClone(pending.audits()),backend=pending.trigger.getMockImplementation()!;
+    let clearing=false,injected=false;
+    pending.trigger.mockImplementation(async request=>{
+      const capture=request.payload?.value?.codexNativeCapture;
+      const clear=request.function_id==="state::set"&&request.payload.scope===KV.sessions&&capture?.source.relativePath===newPath&&!capture.metadataIntent;
+      if(clear)clearing=true;
+      const hit=!injected&&((clear&&fault.startsWith("clear-"))||clearing&&fault==="readback"&&request.function_id==="state::get"&&request.payload.scope===KV.sessions||clearing&&fault==="flush"&&request.function_id==="state::flush");
+      if(hit){injected=true;if(fault!=="clear-before")await backend(request);throw Error(privateValue);}
+      return backend(request);
+    });
+    const count=pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set").length;
+    await rejected(()=>finalizeApply(review.expectedVersion,readCodexWindow,readIndex,pending.state),"metadata_only_unknown");
+    expect(injected).toBe(true);expect(pending.state.requiresWriteRecovery()).toBe(true);expect(pending.audits()).toEqual(audits);
+    expect(pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set")).toHaveLength(count+1);
+    if(fault==="clear-before")expect(stored().codexNativeCapture!.metadataIntent).toEqual(pending.intent);
+  });
+  it("reviewed applied intent confirms existing audit durability before dispatching clear",async()=>{
+    const pending=await auditedPending();
+    const review=await finalizePreview({expectedVersion:metadataAuditDigest(pending.intent)},readCodexWindow,readIndex,pending.state);
+    const backend=pending.trigger.getMockImplementation()!,before=structuredClone(kv.store);
+    pending.trigger.mockImplementation(async request=>{if(request.function_id==="state::flush")throw Error(privateValue);return backend(request);});
+    const count=pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set").length;
+    await rejected(()=>finalizeApply(review.expectedVersion,readCodexWindow,readIndex,pending.state),"metadata_only_unknown");
+    expect(pending.state.requiresWriteRecovery()).toBe(true);expect(kv.store).toEqual(before);
+    expect(pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set")).toHaveLength(count);
+  });
+  it.each(["complete", "total-drift", "duplicate-key", "row-drift", "group-drift", "shutdown", "timeout"] as const)("reviewed applied intent validates %s across audit pages",async fault=>{
+    const pending=await auditedPending(),row=pending.audits()[0];
+    const bucket=[...kv.store.entries()].find(([name,rows])=>/^mem:audit:\d{4}-\d{2}$/.test(name)&&rows.has(row.id))!;
+    for(let i=0;i<3;i++)bucket[1].set(`unrelated-${i}`,{...structuredClone(row),id:`unrelated-${i}`,targetIds:["another-session"]});
+    const backend=pending.trigger.getMockImplementation()!;let pages=0,groups=0;
+    const controller=new AbortController();if(fault==="shutdown")shutdownSignal=controller.signal;
+    pending.trigger.mockImplementation(async request=>{
+      if(request.function_id==="state::list_groups"&&fault==="group-drift")return {groups:[...kv.store.keys(),...((++groups)>1?["mem:audit:2040-01"]:[])]};
+      if(request.function_id==="state::list_page"&&request.payload.scope===bucket[0]){
+        pages++;const offset=request.payload.offset??0,entries=[...bucket[1]].sort(([a],[b])=>a.localeCompare(b));
+        const next=offset+Math.min(2,entries.length-offset);
+        const result={entries:entries.slice(offset,next).map(([key,value])=>({key,value:structuredClone(value)})),total:entries.length,next_offset:next<entries.length?next:null};
+        if(fault==="row-drift"){const target=result.entries.find(entry=>entry.key===row.id);if(target)(target.value as any).details.reason="synthetic inconsistent page row";}
+        if(offset>0){
+          if(fault==="total-drift")result.total++;
+          if(fault==="duplicate-key")result.entries[0].key=entries[0][0];
+          if(fault==="shutdown")controller.abort();
+          if(fault==="timeout")vi.spyOn(performance,"now").mockReturnValue(1e12);
+        }
+        return result;
+      }
+      return backend(request);
+    });
+    const before=structuredClone(kv.store),count=pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set").length;
+    if(fault==="complete"){
+      const preview=await finalizePreview({expectedVersion:metadataAuditDigest(pending.intent)},readCodexWindow,readIndex,pending.state);
+      expect(preview.metadataOnlyMode).toBe("finalize-audited");expect(pages).toBe(Math.ceil(bucket[1].size/2));
+    }else await rejected(()=>finalizePreview({expectedVersion:metadataAuditDigest(pending.intent)},readCodexWindow,readIndex,pending.state),"metadata_only_unknown");
+    expect(kv.store).toEqual(before);expect(pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set")).toHaveLength(count);
+  });
+  it("finalize-only physical binding accepts unchanged proof with equal audit and intent time",async()=>{
+    const pending=await auditedPending();pending.audits()[0].timestamp=pending.intent.createdAt;
+    const preview=await finalizePreview({expectedVersion:metadataAuditDigest(pending.intent)},readCodexWindow,readIndex,pending.state);
+    const before=structuredClone(kv.store),count=pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set").length;
+    const result=await finalizeApply(preview.expectedVersion,readCodexWindow,readIndex,pending.state);
+    expect(result).toMatchObject({metadataUpdated:false,metadataOnlyMode:"finalize-audited"});
+    const expected=structuredClone(before.get(KV.sessions)!.get(scope.sessionId)) as Session;delete expected.codexNativeCapture!.metadataIntent;
+    expect(stored()).toEqual(expected);expect(pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set")).toHaveLength(count+1);
+    expect(pending.audits()).toHaveLength(1);
+  });
+  it.each(["replaced-file", "moved-again", "audit-before-intent"] as const)(
+    "finalize-only physical binding refuses %s without clearing or rewriting",async drift=>{
+      const pending=await auditedPending();
+      let targetPath=newPath,index:IndexReader=readIndex;
+      if(drift==="replaced-file"){
+        const bytes=await readFile(join(root,newPath));
+        const replacement=join(root,"archived_sessions/rollout-finalize-replacement.jsonl");
+        await writeFile(replacement,bytes);await rm(join(root,newPath));await rename(replacement,join(root,newPath));
+        const current=await readCodexWindow({sourceRoot:root,sourcePath:newPath,sessionId:scope.sessionId,includeExcludedMessages:true});
+        expect(current.cursor.fileIdentity).not.toBe(stored().codexNativeCapture!.cursor!.fileIdentity);
+      }
+      if(drift==="moved-again"){
+        targetPath="archived_sessions/rollout-finalize-moved-again.jsonl";
+        await rename(join(root,newPath),join(root,targetPath));
+        index=vi.fn(async()=>{const page=indexPage();return {...page,entries:[{...page.entries[0],sourcePath:targetPath}]};}) as IndexReader;
+      }
+      if(drift==="audit-before-intent")pending.audits()[0].timestamp=new Date(Date.parse(pending.intent.createdAt)-1).toISOString();
+      const before=structuredClone(kv.store),count=pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set").length;
+      let failure:unknown;
+      try {
+        const options={metadataOnlyMode:"finalize-audited",sourcePath:targetPath};
+        const preview=await metadata({...options,expectedVersion:metadataAuditDigest(pending.intent)},readCodexWindow,index,pending.state);
+        await metadata({...options,dryRun:false,expectedVersion:preview.expectedVersion,reason:"synthetic exact finalization"},readCodexWindow,index,pending.state);
+      }catch(error){failure=error;}
+      expect(pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set")).toHaveLength(count);
+      expect(failure).toMatchObject({code:"metadata_only_unknown"});expect(kv.store).toEqual(before);
+      expect(stored().codexNativeCapture!.metadataIntent).toEqual(pending.intent);
+    });
+  it.each(["replace", "shutdown", "timeout"] as const)("finalize flush boundary preserves marker on %s before final source read",async fault=>{
+    const pending=await auditedPending();
+    const preview=await finalizePreview({expectedVersion:metadataAuditDigest(pending.intent)},readCodexWindow,readIndex,pending.state);
+    const flush=pending.state.flush.bind(pending.state),before=structuredClone(kv.store);
+    const controller=new AbortController();if(fault==="shutdown")shutdownSignal=controller.signal;
+    let injected=false;
+    vi.spyOn(pending.state,"flush").mockImplementation(async()=>{
+      await flush();if(injected)return;injected=true;
+      if(fault==="replace"){
+        const bytes=await readFile(join(root,newPath)),replacement=join(root,"archived_sessions/rollout-flush-replacement.jsonl");
+        await writeFile(replacement,bytes);await rm(join(root,newPath));await rename(replacement,join(root,newPath));
+      }
+      if(fault==="shutdown")controller.abort();
+      if(fault==="timeout")vi.spyOn(performance,"now").mockReturnValue(1e12);
+    });
+    const count=pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set").length;
+    let failure:unknown;try{await finalizeApply(preview.expectedVersion,readCodexWindow,readIndex,pending.state);}catch(error){failure=error;}
+    expect(injected).toBe(true);expect(pending.trigger.mock.calls.filter(([r])=>r.function_id==="state::set")).toHaveLength(count);
+    expect(failure).toMatchObject({code:"metadata_only_unknown"});expect(kv.store).toEqual(before);
+    expect(stored().codexNativeCapture!.metadataIntent).toEqual(pending.intent);
+  });
+  it("finalize flush boundary uses one preview scan and exactly two apply scans",async()=>{
+    const pending=await auditedPending(),reader=vi.fn(readCodexWindow);
+    const preview=await finalizePreview({expectedVersion:metadataAuditDigest(pending.intent)},reader,readIndex,pending.state);
+    expect(reader).toHaveBeenCalledOnce();reader.mockClear();
+    const flush=pending.state.flush.bind(pending.state);let scansAtFirstFlush:number|undefined;
+    vi.spyOn(pending.state,"flush").mockImplementation(async()=>{scansAtFirstFlush??=reader.mock.calls.length;await flush();});
+    const result=await finalizeApply(preview.expectedVersion,reader,readIndex,pending.state);
+    expect(result).toMatchObject({metadataUpdated:false});expect(reader).toHaveBeenCalledTimes(2);
+    expect(scansAtFirstFlush).toBe(1);expect(stored().codexNativeCapture!.metadataIntent).toBeUndefined();expect(pending.audits()).toHaveLength(1);
+  });
 });
 
 describe("canonical-json-v1 metadata audit digest", () => {

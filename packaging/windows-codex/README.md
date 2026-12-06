@@ -3231,6 +3231,17 @@ version and a reason can resume reconciliation. Automatic discovery never
 acknowledges a pending version or clears its marker. Unreadable or conflicting
 state remains held, and no automatic rollback restores observations or data.
 
+When the recorded source change has already been applied and audited, the
+operator can request `metadataOnlyMode: "finalize-audited"` on the authenticated
+`initialize-source` action. Keep `metadataOnly: true`, name the exact project,
+session and indexed source path, and preview with the pending version from
+`locate-source`. Apply in the same mode using the returned preview version and
+a reason. The operation checks the source, cursor, observations and exclusions
+and requires one matching audit entry. It clears the pending marker, flushes
+the change and reads it back. A successful response reports
+`metadataUpdated: false`. Ambiguous audit history, changed inputs or an
+expired read budget leave the session pending for review.
+
 Native collection diagnostics retain batch.workerStartedAt and batch.lastCycleCompletedAt
 from the current scheduler. These timestamps survive subsequent incomplete batches
 but reset on worker startup. A fresh completed cycle and current issue counters

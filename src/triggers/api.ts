@@ -1441,10 +1441,11 @@ function registerApiRoutes(
           }
           if (body.action === "initialize-source") {
             if (body.metadataOnly !== undefined && typeof body.metadataOnly !== "boolean") return { status_code: 400, body: { error: "metadataOnly must be a boolean" } };
-            if (body.metadataOnly === true && Object.keys(body).some(key => !["action", "project", "sessionId", "sourcePath", "dryRun", "metadataOnly", "expectedVersion", "reason", "reconcileDuplicates", "retainUnmatched", "reviewSourceHolds", "reconcileSourceCwd"].includes(key))) return { status_code: 400, body: { error: "Unsupported metadata-only initialization option" } };
+            if (body.metadataOnlyMode !== undefined && (body.metadataOnly !== true || body.metadataOnlyMode !== "finalize-audited")) return { status_code: 400, body: { error: "Unsupported metadata-only mode" } };
+            if (body.metadataOnly === true && Object.keys(body).some(key => !["action", "project", "sessionId", "sourcePath", "dryRun", "metadataOnly", "metadataOnlyMode", "expectedVersion", "reason", "reconcileDuplicates", "retainUnmatched", "reviewSourceHolds", "reconcileSourceCwd"].includes(key))) return { status_code: 400, body: { error: "Unsupported metadata-only initialization option" } };
             const result = await sdk.trigger({ function_id: "mem::codex-source-initialize", payload: {
               project: body.project, sessionId: body.sessionId, sourcePath: body.sourcePath,
-              dryRun: body.dryRun, metadataOnly: body.metadataOnly, expectedVersion: body.expectedVersion, reason: body.reason, reconcileDuplicates: body.reconcileDuplicates, retainUnmatched: body.retainUnmatched, reviewSourceHolds: body.reviewSourceHolds, reconcileSourceCwd: body.reconcileSourceCwd,
+              dryRun: body.dryRun, metadataOnly: body.metadataOnly, metadataOnlyMode: body.metadataOnlyMode, expectedVersion: body.expectedVersion, reason: body.reason, reconcileDuplicates: body.reconcileDuplicates, retainUnmatched: body.retainUnmatched, reviewSourceHolds: body.reviewSourceHolds, reconcileSourceCwd: body.reconcileSourceCwd,
             } });
             return { status_code: 200, body: result };
           }

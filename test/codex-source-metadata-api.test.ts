@@ -12,6 +12,7 @@ import { ObservationRecoveryBusyError, withObservationRecovery, withObservationW
 import { KV } from "../src/state/schema.js";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 import type { Session } from "../src/types.js";
+import { metadataAuditDigest } from "../src/functions/metadata-audit-digest.js";
 
 describe("authenticated metadata-only API with isolated native index and files", () => {
   let parent: string, root: string, kv: ReturnType<typeof state>, sdk: ReturnType<typeof mockSdk>, db: DatabaseSync;
@@ -22,7 +23,9 @@ describe("authenticated metadata-only API with isolated native index and files",
   const contentionMessage = "Metadata-only source reconciliation blocked by lock contention before session work; this request made no changes; existing pending state was not inspected";
   function state() {
     let uncertain = false;
-    return Object.assign(mockKV(), { initializeObservationRecovery: async () => {}, requiresWriteRecovery: () => uncertain,
+    const base=mockKV();
+    return Object.assign(base, { initializeObservationRecovery: async () => {}, requiresWriteRecovery: () => uncertain,
+      listPage:async(group:string,offset=0)=>{const rows=[...(base.store.get(group)??new Map())].sort(([a],[b])=>a.localeCompare(b));const next=Math.min(rows.length,offset+2);return {entries:rows.slice(offset,next).map(([key,value])=>({key,value})),total:rows.length,next_offset:next<rows.length?next:null};},
       markWriteRecoveryRequired: () => { uncertain = true; }, flush: vi.fn(async () => {}) });
   }
   const call = (patch: Record<string, unknown> = {}, auth: string | null = "Bearer " + secret) => sdk.trigger("api::session::start", {
@@ -185,5 +188,43 @@ describe("authenticated metadata-only API with isolated native index and files",
     const broad = await call({ metadataOnly: false }), before = structuredClone(kv.store);
     const result = await call({ dryRun: false, expectedVersion: broad.body.expectedVersion, reason: "synthetic mode mismatch" });
     expect(result.status_code).toBe(409); expect(kv.store).toEqual(before);
+  });
+  async function retainAuditedIntent(){
+    const preview=await call(),set=kv.set.bind(kv);let intent:unknown;
+    const spy=vi.spyOn(kv,"set").mockImplementation(async(...args)=>{const value=args[2] as Session;if(args[0]===KV.sessions&&value.codexNativeCapture?.metadataIntent)intent=structuredClone(value.codexNativeCapture.metadataIntent);return set(...args);});
+    const result=await call({dryRun:false,expectedVersion:preview.body.expectedVersion,reason:"synthetic original relocation"});spy.mockRestore();expect(result.status_code).toBe(200);expect(intent).toBeDefined();
+    const current=(await kv.get<Session>(KV.sessions,sessionId))!;current.codexNativeCapture!.metadataIntent=intent as never;
+    return metadataAuditDigest(intent);
+  }
+  it("routes authenticated finalize-audited preview/apply without repeating relocation or audit",async()=>{
+    const pendingVersion=await retainAuditedIntent(),mode={metadataOnlyMode:"finalize-audited"};
+    const preview=await call({...mode,expectedVersion:pendingVersion});expect(preview.status_code).toBe(200);expect(preview.body.metadataOnlyMode).toBe("finalize-audited");
+    const before=structuredClone(kv.store),set=vi.spyOn(kv,"set"),trigger=vi.spyOn(sdk,"trigger");
+    const result=await call({...mode,dryRun:false,expectedVersion:preview.body.expectedVersion,reason:"synthetic reviewed finalization"});
+    expect(result.status_code).toBe(200);expect(result.body).toMatchObject({metadataOnlyMode:"finalize-audited",metadataUpdated:false,initialized:true});
+    expect(set).toHaveBeenCalledOnce();expect(set.mock.calls[0][0]).toBe(KV.sessions);
+    const expected=structuredClone(before.get(KV.sessions)!.get(sessionId)) as Session;delete expected.codexNativeCapture!.metadataIntent;
+    expect(await kv.get(KV.sessions,sessionId)).toEqual(expected);
+    for(const [scope,rows]of before)if(scope!==KV.sessions)expect(kv.store.get(scope)).toEqual(rows);
+    expect(nestedIds(trigger)).toEqual(["api::session::start","mem::codex-source-initialize"]);
+    expect(JSON.stringify(result)).not.toContain(privateText);expect(JSON.stringify(result)).not.toContain(root);
+  });
+  it.each(["legacy-to-finalize","finalize-to-legacy"])("rejects API %s preview crossing",async direction=>{
+    const pendingVersion=await retainAuditedIntent();
+    const preview=await call({expectedVersion:pendingVersion,...(direction==="finalize-to-legacy"?{metadataOnlyMode:"finalize-audited"}:{})});
+    expect(preview.status_code).toBe(200);const before=structuredClone(kv.store),set=vi.spyOn(kv,"set");
+    const result=await call({dryRun:false,expectedVersion:preview.body.expectedVersion,reason:"synthetic wrong mode",...(direction==="legacy-to-finalize"?{metadataOnlyMode:"finalize-audited"}:{})});
+    expect(result.status_code).toBe(409);expect(set).not.toHaveBeenCalled();expect(kv.store).toEqual(before);
+  });
+  it.each([null,true,"other"])("rejects invalid finalize mode %j before nested initialization",async mode=>{
+    const before=structuredClone(kv.store),trigger=vi.spyOn(sdk,"trigger");
+    expect((await call({metadataOnlyMode:mode})).status_code).toBe(400);expect(nestedIds(trigger)).toEqual(["api::session::start"]);expect(kv.store).toEqual(before);
+  });
+  it("checks auth and exact scope before any opt-in finalization",async()=>{
+    const pendingVersion=await retainAuditedIntent(),before=structuredClone(kv.store),set=vi.spyOn(kv,"set");
+    expect((await call({metadataOnlyMode:"finalize-audited",expectedVersion:pendingVersion},null)).status_code).toBe(401);
+    expect((await call({metadataOnlyMode:"finalize-audited",expectedVersion:pendingVersion,project:"foreign"})).status_code).toBe(409);
+    expect((await call({metadataOnlyMode:"finalize-audited",metadataOnly:false})).status_code).toBe(400);
+    expect(set).not.toHaveBeenCalled();expect(kv.store).toEqual(before);
   });
 });
