@@ -986,6 +986,13 @@ The values describe the files at read time. If a plain current segment moved
 to the archive with a compressed prior segment, automatic relocation preserves
 the cursor and reports `archived_continuation_transport_requires_reconciliation`.
 
+On the same request, `verifyEof: true` also checks whether the stored cursor
+matches the complete cursor read from the two segments. A complete inspection
+with status `ready` returns `eofProof`: the SHA-256 of each physical file
+(compressed bytes for a Zstandard file), the canonical cursor digest, and
+`matchesStoredCursor`. The additional read uses the same open files and read
+budget. A partial final record yields no proof. This inspection is read-only.
+
 `action: "initialize-source"` on the same endpoint previews the initial native
 correspondence with `dryRun: true`. Applying requires the returned `expectedVersion`,
 `dryRun: false`, and a non-empty `reason`; the source root remains server-owned.

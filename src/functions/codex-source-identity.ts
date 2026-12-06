@@ -1,6 +1,6 @@
 import { lstat, open, realpath } from "node:fs/promises";
 import { isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
-import { withCodexSourceSegments, type CodexSourceFile } from "./codex-source-segments.js";
+import { plainContentDigest, withCodexSourceSegments, type CodexSourceFile } from "./codex-source-segments.js";
 import { withCodexCompressedFile } from "./codex-source-compressed.js";
 import { CodexReadBudget } from "../replay/codex-read-budget.js";
 import { createHash } from "node:crypto";
@@ -215,6 +215,8 @@ export async function withReadOnlyCodexPhysicalSource<T>(
   try {
     const identity = await file.stat({ bigint: true });
     if (!identity.isFile()) throw new Error("Codex source is not a regular file");
+    const physical = budget.physical(file);
+    let hashedPhysicalBytes = false;
     const inspect = async (logical: CodexSourceFile) => {
       const originalSize = (await logical.stat()).size;
       const maximumHeaderBytes = 2 * 1024 * 1024;
@@ -232,16 +234,21 @@ export async function withReadOnlyCodexPhysicalSource<T>(
       const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, end)).replace(/^\uFEFF/, ""));
       const source = parseCodexSourceIdentity(parsed, sessionId, segments.join("/"));
       if (source.fork && parsed.payload.thread_source === "user") logical.desktopUserForkParentId = source.fork.parentSessionId;
-      return read(source, { ...logical, sourceTransports: { current: compressed ? "zstd" : "plain" } },
-        end + 1, { dev: identity.dev.toString(), ino: identity.ino.toString() });
+      return read(source, {
+        ...logical, sourceTransports: { current: compressed ? "zstd" : "plain" },
+        async readPhysicalHashes() {
+          hashedPhysicalBytes = true;
+          return { current: await plainContentDigest(physical, budget) };
+        },
+      }, end + 1, { dev: identity.dev.toString(), ino: identity.ino.toString() });
     };
-    const physical = budget.physical(file);
     const result = compressed ? await withCodexCompressedFile(physical, path, inspect, budget) : await inspect(physical);
     await rejectLinkedComponents(path);
     if (canonicalCodexCwd(await realpath(path)) !== canonicalCodexCwd(path)) throw new Error("Codex source path identity changed");
     const current = await lstat(path, { bigint: true });
     if (current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino ||
-        compressed && (current.size !== identity.size || current.mtimeNs !== identity.mtimeNs)) {
+        (compressed || hashedPhysicalBytes) && (current.size !== identity.size || current.mtimeNs !== identity.mtimeNs) ||
+        hashedPhysicalBytes && current.ctimeNs !== identity.ctimeNs) {
       throw new Error("Codex source file changed while reading identity");
     }
     budget.check();

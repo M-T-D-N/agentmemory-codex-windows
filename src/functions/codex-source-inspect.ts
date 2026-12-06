@@ -10,12 +10,14 @@ import { readCodexWindow, readCodexWindowFromFile } from "../replay/codex-window
 import { matchCodexMessages, unmatchedCodexCaptures } from "../replay/codex-match.js";
 import { readCodexRetainedSources } from "./codex-retained-source.js";
 import { readCodexInventory } from "../replay/codex-inventory.js";
+import { metadataAuditDigest } from "./metadata-audit-digest.js";
 
 export interface CodexSourceInspectInput {
   project: string;
   sessionId: string;
   sourcePath?: string;
   includeTransports?: boolean;
+  verifyEof?: boolean;
   limit?: number;
 }
 
@@ -48,6 +50,9 @@ export async function inspectCodexSource(
   readIndex: typeof readCodexThreadIndex = readCodexThreadIndex,
 ) {
   if (input?.includeTransports !== undefined && typeof input.includeTransports !== "boolean") throw Error("includeTransports must be a boolean");
+  if (input?.verifyEof !== undefined && (typeof input.verifyEof !== "boolean" || input.verifyEof && input.includeTransports !== true)) {
+    throw Error("EOF verification requires a boolean option and continuation transport inspection");
+  }
   if (input?.includeTransports === true) {
     if (typeof input.sourcePath !== "string" || readWindow !== readCodexWindow) throw Error("Transport inspection requires an explicit logical path and the original reader");
     return inspectCodexContinuationTransports(kv, input as CodexSourceInspectInput & { sourcePath: string }, managed, readIndex);
@@ -123,7 +128,15 @@ async function inspectCodexContinuationTransports(
         ? readCodexWindowFromFile(options, source, file) : readCodexWindow(options);
       const inspected = await inspectCodexSourceAtPath(kv, input, managed, reader);
       if (inspected.source.source !== indexed.source || canonicalCodexCwd(inspected.verifiedCurrentCwd ?? inspected.source.cwd) !== indexed.cwd) throw Error("Source scope mismatch");
-      return { ...inspected, sourceTransports: { current: transports.current, prior: transports.prior },
+      let eofProof;
+      if (inspected.status === "ready" && inspected.verifiedCursorSha256) {
+        const hashes = await file.readPhysicalHashes?.();
+        if (!hashes?.prior) throw Error("Physical source bytes unavailable");
+        const stored = session.codexNativeCapture!.cursor;
+        eofProof = { currentSha256: hashes.current, priorSha256: hashes.prior, cursorSha256: inspected.verifiedCursorSha256,
+          matchesStoredCursor: stored !== undefined && metadataAuditDigest(stored) === inspected.verifiedCursorSha256 };
+      }
+      return { ...inspected, eofProof, sourceTransports: { current: transports.current, prior: transports.prior },
         transportEvidence: "opened_current_and_prior" as const };
     });
     if (!isDeepStrictEqual(indexed, await index()) || !isDeepStrictEqual(initial, await kv.get(KV.sessions, session.id))) throw Error("Inspection binding changed");
@@ -140,6 +153,7 @@ async function inspectCodexContinuationTransports(
         sourceIdentitySha256: codexSourceIdentityDigest(result.source),
         sourceIdentityMatchesStored: codexSourceIdentityDigest(session.codexNativeCapture!.source) === codexSourceIdentityDigest(result.source) },
       sourceTransports: result.sourceTransports, transportEvidence: result.transportEvidence,
+      ...(result.eofProof ? { eofProof: result.eofProof } : {}),
     };
   } catch { throw Error("Continuation transport inspection unavailable, changed or scope denied"); }
 }
@@ -196,6 +210,7 @@ async function inspectCodexSourceAtPath(
     readOnly: true, sessionId: session.id, project: session.project, source: last.source,
     ...(transitioned ? { verifiedCurrentCwd: canonicalCwd } : {}),
     inspectedAt: new Date().toISOString(), completeNativeInventory: last.caughtUp,
+    ...(input.verifyEof && last.caughtUp ? { verifiedCursorSha256: metadataAuditDigest(last.cursor) } : {}),
     ownerReconciliationRequired,
     status: last.issue || counts.blocked || ownerReconciliationRequired || (last.caughtUp && unreviewed) ? "blocked"
       : !last.caughtUp ? "incomplete" : session.codexNativeCapture?.sourceHolds?.length ? "ready_with_source_holds" : unmatched.length ? "ready_with_unresolved" : "ready",

@@ -7,6 +7,7 @@ import type { CodexReadBudget } from "../replay/codex-read-budget.js";
 
 export interface CodexSourceFile {
   sourceTransports?: Readonly<{ current: "plain" | "zstd"; prior?: "plain" | "zstd" }>;
+  readPhysicalHashes?: () => Promise<{ current: string; prior?: string }>;
   desktopUserForkParentId?: string;
   /** Recompute the origin using the same open physical files, never a supplied identity. */
   continuationIdentityAt?: (basePath: string) => Promise<string>;
@@ -21,9 +22,10 @@ export type CodexPhysicalReader = <T>(root: string, path: string, sessionId: str
 const verifiedPrefixes = new Map<string, boolean>();
 const fingerprint = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-async function plainContentDigest(file: CodexSourceFile, budget?: CodexReadBudget) {
+export async function plainContentDigest(file: CodexSourceFile, budget?: CodexReadBudget) {
   const before = await file.stat();
   if (before.identity) throw Error("Plain continuation content verification requires plain files");
+  if (!Number.isSafeInteger(before.size)) throw Error("Native file exceeds the supported size");
   const hash = createHash("sha256"), buffer = Buffer.alloc(64 * 1024);
   let position = 0;
   while (position < before.size) {
@@ -118,7 +120,11 @@ export async function withCodexSourceSegments<T>(root: string, path: string, ses
       }
       const baseSnapshot = await base.stat();
       const baseKey = [basePath, baseSnapshot.dev, baseSnapshot.ino, baseSnapshot.size, baseSnapshot.mtimeMs];
+      const hashCurrent = current.readPhysicalHashes, hashPrior = base.readPhysicalHashes;
       const logical: CodexSourceFile = {
+        ...(hashCurrent && hashPrior ? { readPhysicalHashes: async () => ({
+          current: (await hashCurrent()).current, prior: (await hashPrior()).current,
+        }) } : {}),
         ...(current.sourceTransports && base.sourceTransports ? { sourceTransports: {
           current: current.sourceTransports.current, prior: base.sourceTransports.current,
         } } : {}),

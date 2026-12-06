@@ -16,6 +16,7 @@ import * as codexWindows from "../src/replay/codex-window.js";
 import { CodexCursorValidationError } from "../src/replay/codex-window.js";
 import { CodexMetadataOnlyError } from "../src/functions/codex-source-metadata.js";
 import { inspectCodexSource } from "../src/functions/codex-source-inspect.js";
+import { metadataAuditDigest } from "../src/functions/metadata-audit-digest.js";
 import { readCodexWindow } from "../src/replay/codex-window.js";
 import { registerApiTriggers } from "../src/triggers/api.js";
 import { KV } from "../src/state/schema.js";
@@ -680,6 +681,44 @@ describe("source discovery without a prior Codex hook", () => {
     const {inspectCodexSource:inspect}=await import("../src/functions/codex-source-inspect.js");
     await expect(inspect(kv as never,scope,managed())).rejects.toThrow("Indexed source inspection unavailable");
   });
+  it("binds full EOF proof to both physical byte streams and the stored parser state", async () => {
+    const { scope, base } = await transport46Fixture();
+    const input = { ...scope, sourcePath: candidate.sourcePath, includeTransports: true, verifyEof: true };
+    const current = join(root, candidate.sourcePath);
+    const expectedBytes = async (path: string) => createHash("sha256").update(await readFile(path)).digest("hex");
+    const { cursor, caughtUp } = await readCodexWindow({ sourceRoot: root, sourcePath: candidate.sourcePath, sessionId: scope.sessionId, includeExcludedMessages: true });
+    expect(caughtUp).toBe(true);
+    const expected = { currentSha256: await expectedBytes(current), priorSha256: await expectedBytes(base + ".zst"), cursorSha256: metadataAuditDigest(cursor) };
+    const inspect = () => inspectCodexSource(kv as never, input, managed());
+    expect(await inspect()).toMatchObject({ eofProof: { ...expected, matchesStoredCursor: false } });
+    const owner = (await kv.get<Session>(KV.sessions, scope.sessionId))!;
+    owner.codexNativeCapture!.cursor = structuredClone(cursor);
+    expect(await inspect()).toMatchObject({ eofProof: { ...expected, matchesStoredCursor: true } });
+    owner.codexNativeCapture!.cursor!.ordinal--;
+    expect(await inspect()).toMatchObject({ eofProof: { ...expected, matchesStoredCursor: false } });
+    owner.codexNativeCapture!.cursor = structuredClone(cursor);
+    owner.codexNativeCapture!.cursor.parser.finalDigests.push(createHash("sha256").update("synthetic parser state").digest("hex"));
+    expect(await inspect()).toMatchObject({ eofProof: { ...expected, matchesStoredCursor: false } });
+    expect(await inspectCodexSource(kv as never, { ...input, verifyEof: false }, managed())).not.toHaveProperty("eofProof");
+    await appendFile(current, '{"type":');
+    expect(await inspect()).not.toHaveProperty("eofProof");
+  });
+  it("rejects EOF evidence if the current file grows after parsing", async () => {
+    const { scope } = await transport46Fixture();
+    const originalList = kv.list;
+    let appended = false;
+    kv.list = async <T>(key: string, ...args: any[]) => {
+      if (!appended && key === KV.observations(scope.sessionId)) {
+        appended = true;
+        await appendFile(join(root, candidate.sourcePath), "\n");
+      }
+      return (originalList as any)(key, ...args) as Promise<T[]>;
+    };
+    await expect(inspectCodexSource(kv as never, {
+      ...scope, sourcePath: candidate.sourcePath, includeTransports: true, verifyEof: true,
+    }, managed())).rejects.toThrow("Continuation transport inspection unavailable");
+    expect(appended).toBe(true);
+  });
   it.each(["owner","project","index-id","index-source","index-path","index-cwd","index-read","index-race","prior-read","source-metadata","current-replaced-during-read"])(
     "transport46: no diagnostic success when binding/read fails: %s",async kind=>{
       const {scope,base,index}=await transport46Fixture();
@@ -741,6 +780,14 @@ describe("source discovery without a prior Codex hook", () => {
     const call=(extra:Record<string,unknown>={},authorization="Bearer synthetic-key-46")=>sdk.trigger("api::session::start",{
       headers:{authorization},body:{action:"inspect-source",...scope,sourcePath:candidate.sourcePath,includeTransports:true,...extra}}) as Promise<any>;
     expect(await call({},"")).toMatchObject({status_code:401});
+    expect(await call({verifyEof:true},"")).toMatchObject({status_code:401});
+    for (const options of [{verifyEof:"true"},{verifyEof:true,includeTransports:false},{verifyEof:true,sourcePath:undefined}]) {
+      expect(await call(options)).toMatchObject({status_code:400});
+    }
+    const verified = await call({verifyEof:true});
+    expect(verified).toMatchObject({status_code:200,body:{eofProof:{matchesStoredCursor:false}}});
+    expect(Object.keys(verified.body.eofProof).sort()).toEqual(["currentSha256","cursorSha256","matchesStoredCursor","priorSha256"]);
+    expect(verified.body).not.toHaveProperty("verifiedCursorSha256");
     for(const body of [{includeTransports:"true"},{sourcePath:undefined},{sourceRoot:"untrusted"},{expectedVersion:"x"}])expect(await call(body)).toMatchObject({status_code:400});
     const response=await call();expect(response).toMatchObject({status_code:200,body:{sourceTransports:{current:"plain",prior:"zstd"},privateDetailsOmitted:true}});
     for(const forbidden of [root,candidate.sourcePath,"SYNTHETIC PRIVATE INPUT","synthetic-key-46"])expect(JSON.stringify(response)).not.toContain(forbidden);
