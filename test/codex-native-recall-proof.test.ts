@@ -33,6 +33,14 @@ const metadata = { type: "session_meta", payload: { id: sessionId, source: "cli"
 const start = { type: "event_msg", payload: { type: "task_started", turn_id: turnId } };
 const user = (text = prompt, id = nativeMessageId) => ({ type: "response_item", timestamp, payload: { type: "message", role: "user", id, content: [{ type: "input_text", text }] } });
 const model = { type: "response_item", payload: { type: "reasoning", summary: [] } };
+const commentaryText = "synthetic commentary only", commentaryId = "synthetic-agent-display";
+const appUser = () => ({ type: "event_msg", payload: { type: "item_completed", turn_id: turnId,
+  item: { type: "UserMessage", id: "app-user-id", content: [{ type: "text", text: prompt }] } } });
+const agentMirror = () => ({ type: "event_msg", payload: { type: "item_completed", turn_id: turnId,
+  item: { type: "AgentMessage", id: commentaryId, phase: "commentary", content: [{ type: "Text", text: commentaryText }] } } });
+const agentWire = () => ({ type: "response_item", payload: { type: "message", role: "assistant", id: commentaryId,
+  phase: "commentary", status: "completed", content: [{ type: "output_text", text: commentaryText, annotations: [], logprobs: [] }],
+  internal_chat_message_metadata_passthrough: {} } });
 const marker = (overrides: { project?: string; turnId?: string; promptDigest?: string; query?: string; complete?: boolean } = {}) => {
   const p = overrides.project ?? project;
   const plan = JSON.stringify({ version: 1, project: p, query: overrides.query ?? "synthetic query", promptDigest: overrides.promptDigest ?? sha(prompt), complete: overrides.complete ?? true, retainSources: false });
@@ -83,6 +91,77 @@ afterEach(async () => {
 });
 
 describe("bounded actual-source recall proof", () => {
+  it("accepts a commentary AgentMessage followed by its exact wire boundary", async () => {
+    const f = await fixture([start, user(), appUser(), developer(), agentMirror(), agentWire()]);
+    f.input.userPin.uiItemId = "app-user-id";
+    const proof = await readNativeRecallProof(f.input);
+    expect(isNativeRecallProof(proof)).toBe(true);
+    expect(proof).toMatchObject({ coverage: "bounded-pre-model-prefix", wholeTurnVerified: false, retrievalExecutionVerified: false, semanticVerification: false });
+    expect(JSON.stringify(proof)).not.toContain(commentaryText);
+  });
+  it.each(["wrong turn", "wrong phase", "user ID reused", "wrong Text type", "non-string text", "extra part", "missing phase", "external Text tag"])("rejects unsupported AgentMessage mirror: %s", async variant => {
+    const m = agentMirror();
+    if (variant === "wrong turn") m.payload.turn_id = "other-turn";
+    if (variant === "wrong phase") m.payload.item.phase = "final_answer";
+    if (variant === "user ID reused") m.payload.item.id = nativeMessageId;
+    if (variant === "wrong Text type") m.payload.item.content[0].type = "text";
+    if (variant === "non-string text") Object.assign(m.payload.item.content[0], { text: [] });
+    if (variant === "extra part") m.payload.item.content.push({ type: "Text", text: "extra" });
+    if (variant === "missing phase") Reflect.deleteProperty(m.payload.item, "phase");
+    if (variant === "external Text tag") Object.assign(m.payload.item, { content: [{ Text: { text: commentaryText } }] });
+    const f = await fixture([start, user(), developer(), m, agentWire()]);
+    await rejected(f.input, variant === "wrong turn" ? "turn_mismatch" : "invalid_record");
+  });
+  it.each(["ID", "text", "trim-only match", "phase", "status", "role", "part type", "extra part", "turn ID"])("requires exact adjacent commentary model wire: %s", async variant => {
+    const w = agentWire(), p = w.payload;
+    if (variant === "ID") p.id = "other-assistant";
+    if (variant === "text") p.content[0].text = "other synthetic commentary";
+    if (variant === "trim-only match") p.content[0].text += " ";
+    if (variant === "phase") p.phase = "final_answer";
+    if (variant === "status") p.status = "in_progress";
+    if (variant === "role") p.role = "tool";
+    if (variant === "part type") p.content[0].type = "Text";
+    if (variant === "extra part") p.content.push({ ...p.content[0] });
+    if (variant === "turn ID") Object.assign(p, { turn_id: "other-turn" });
+    await rejected((await fixture([start, user(), developer(), agentMirror(), w])).input, variant === "turn ID" ? "turn_mismatch" : "invalid_record");
+  });
+  it.each(["metadata omitted", "metadata added", "same explicit turn"])("preserves the same bound commentary meaning with %s", async variant => {
+    const m = agentMirror(), w = agentWire();
+    if (variant === "metadata omitted") {
+      Reflect.deleteProperty(w.payload, "internal_chat_message_metadata_passthrough");
+      Reflect.deleteProperty(w.payload.content[0], "annotations");
+      Reflect.deleteProperty(w.payload.content[0], "logprobs");
+    }
+    if (variant === "metadata added") {
+      Object.assign(m.payload.item, { rendererMetadata: { synthetic: true } });
+      Object.assign(m.payload.item.content[0], { annotations: [] });
+      Object.assign(w.payload, { rendererMetadata: { synthetic: true } });
+      Object.assign(w.payload.content[0], { rendererMetadata: { synthetic: true } });
+    }
+    if (variant === "same explicit turn") Object.assign(w.payload, { turn_id: turnId });
+    expect(isNativeRecallProof(await readNativeRecallProof((await fixture([start, user(), developer(), m, w])).input))).toBe(true);
+  });
+  it.each([
+    { label: "no wire", next: undefined, reason: "incomplete_window" },
+    { label: "duplicate mirror", next: agentMirror(), reason: "invalid_record" },
+    { label: "reasoning only", next: model, reason: "invalid_record" },
+    { label: "metadata gap", next: { type: "world_state", payload: { full: true, state: {} } }, reason: "invalid_record" },
+    { label: "user", next: user("other synthetic question", "another-user"), reason: "intervening_user" },
+    { label: "user mirror", next: appUser(), reason: "intervening_user" },
+    { label: "compaction", next: { type: "compacted", payload: {} }, reason: "compaction" },
+    { label: "different turn", next: { ...start, payload: { type: "task_started", turn_id: "other-turn" } }, reason: "turn_mismatch" },
+  ])("does not use a display mirror alone or across another record: $label", async ({ next, reason }) => {
+    const rows: unknown[] = [start, user(), developer(), agentMirror()];
+    if (next) rows.push(next, agentWire());
+    await rejected((await fixture(rows)).input, reason);
+  });
+  it("does not replace a missing trusted hook with an AgentMessage", async () => {
+    await rejected((await fixture([start, user(), agentMirror(), agentWire()])).input, "missing_hook");
+  });
+  it("does not ignore other completed item types", async () => {
+    const item = agentMirror(); item.payload.item.type = "ToolCall";
+    await rejected((await fixture([start, user(), developer(), item, agentWire()])).input, "intervening_user");
+  });
   it.each(["valid", "other item", "other turn", "other text", "duplicate mirror", "invalid world", "other context"])("reads desktop user item and intervening metadata (%s)", async variant => {
     const mirror = { type: "event_msg", payload: { type: "item_completed", turn_id: variant === "other turn" ? "another-turn" : turnId,
       item: { type: "UserMessage", id: variant === "other item" ? "other-app-item" : "app-user-id",
