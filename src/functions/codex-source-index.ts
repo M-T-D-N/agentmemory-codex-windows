@@ -35,21 +35,29 @@ export type CodexThreadIndexEntry = CodexThreadCandidate | {
 export interface CodexClassificationInput {
   source: "cli" | "vscode" | "exec" | "unknown" | "other";
   threadSource: "not_evaluated" | "memory_consolidation" | "other";
+  threadSourceTextSha256?: string;
 }
 
 // Diagnostic labels describe only the inputs evaluated by these two branches.
 // They neither authorize capture/exclusion nor identify an original or its age.
 export function projectCodexClassificationInput(value: unknown, reason: unknown): CodexClassificationInput | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value) ||
-      Object.keys(value).sort().join(",") !== "source,threadSource") return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const keys = Object.keys(value).sort().join(",");
+  const measured = keys === "source,threadSource,threadSourceTextSha256";
+  if (keys !== "source,threadSource" && !measured) return undefined;
   const { source, threadSource } = value as Record<string, unknown>;
   if (reason === "unsupported_source" && ["exec", "unknown", "other"].includes(source as string) &&
-      threadSource === "not_evaluated") {
+      threadSource === "not_evaluated" && !measured) {
     return { source: source as CodexClassificationInput["source"], threadSource: "not_evaluated" };
   }
   if (reason === "unsupported_thread_source" && ["cli", "vscode"].includes(source as string) &&
       ["memory_consolidation", "other"].includes(threadSource as string)) {
-    return { source: source as "cli" | "vscode", threadSource: threadSource as "memory_consolidation" | "other" };
+    const labels = { source: source as "cli" | "vscode", threadSource: threadSource as "memory_consolidation" | "other" };
+    if (!measured) return labels;
+    const { threadSourceTextSha256 } = value as Record<string, unknown>;
+    if (typeof threadSourceTextSha256 !== "string" || threadSourceTextSha256.length !== 64 ||
+        !/^[a-f0-9]{64}$/.test(threadSourceTextSha256)) return undefined;
+    return { ...labels, threadSourceTextSha256 };
   }
   return undefined;
 }
@@ -72,11 +80,16 @@ function classifyThread(row: Record<string, unknown>, sourceRoot: string): Codex
     }
     return unknown("unsupported_source", { source: row.source === "exec" ? "exec" : row.source === "unknown" ? "unknown" : "other", threadSource: "not_evaluated" });
   }
-  if (["subagent", "guardian_review"].includes(String(row.thread_source))) {
+  const threadSource = row.thread_source;
+  if (["subagent", "guardian_review"].includes(String(threadSource))) {
     return { sessionId, status: "excluded", reason: "internal_thread_source" };
   }
-  if (row.thread_source !== null && !["user", "agent_created_thread", "agent_forked_thread"].includes(String(row.thread_source))) {
-    return unknown("unsupported_thread_source", { source: row.source, threadSource: row.thread_source === "memory_consolidation" ? "memory_consolidation" : "other" });
+  if (threadSource !== null && !["user", "agent_created_thread", "agent_forked_thread"].includes(String(threadSource))) {
+    // Only this branch evaluated the subtype. The index supplies no field-change clock.
+    const measured = typeof threadSource === "string" && Buffer.byteLength(threadSource, "utf8") <= 4096;
+    return unknown("unsupported_thread_source", { source: row.source,
+      threadSource: threadSource === "memory_consolidation" ? "memory_consolidation" : "other",
+      ...(measured ? { threadSourceTextSha256: metadataAuditDigest(["codex-index-thread-source-v1", sessionId, row.source, ["string", threadSource]]) } : {}) });
   }
   if (!timestamp(row.created_at_ms) || !timestamp(row.updated_at_ms) || row.updated_at_ms < row.created_at_ms ||
       ![0, 1].includes(row.archived as number)) return unknown("invalid_thread_metadata");
@@ -85,7 +98,7 @@ function classifyThread(row: Record<string, unknown>, sourceRoot: string): Codex
   try { sourcePath = codexSourceRelativePath(sourceRoot, row.rollout_path); cwd = canonicalCodexCwd(row.cwd); }
   catch { return unknown("invalid_thread_path"); }
   return { status: "candidate", sessionId, sourcePath, cwd, source: row.source,
-    threadSource: row.thread_source as string | null, createdAt: new Date(row.created_at_ms).toISOString(),
+    threadSource: threadSource as string | null, createdAt: new Date(row.created_at_ms).toISOString(),
     updatedAt: new Date(row.updated_at_ms).toISOString(), archived: row.archived === 1,
     ...([0, 1].includes(row.has_conversation_evidence as number) ? { hasConversationEvidence: row.has_conversation_evidence === 1 } : {}) };
 }

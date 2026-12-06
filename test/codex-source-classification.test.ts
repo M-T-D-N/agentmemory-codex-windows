@@ -3,6 +3,7 @@ import { lstat, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 import { KV } from "../src/state/schema.js";
 import { readCodexThreadIndex, lookupCodexSourceIndex, projectCodexClassificationInput } from "../src/functions/codex-source-index.js";
@@ -28,7 +29,7 @@ afterEach(async () => {
 });
 async function fixture(rows: Array<{
     source: string;
-    thread_source: string | null;
+    thread_source: string | null | Uint8Array;
 }>) {
     const parent = await realpath(tmpdir()), root = await mkdtemp(join(parent, "classification-"));
     ownedRoots.push({ root, parent });
@@ -70,7 +71,12 @@ describe("closed native classification diagnostics", () => {
             failures: unknown[];
         };
         expect(discovery).toMatchObject({ unknown: 4, created: 0, initialized: 0, excluded: 0, reconcileRequired: 0, cycleComplete: true });
-        const expected = [{ source: "exec", threadSource: "not_evaluated" }, { source: "cli", threadSource: "memory_consolidation" }, { source: "other", threadSource: "not_evaluated" }, { source: "vscode", threadSource: "other" }];
+        const fingerprint = (id: string, source: string, subtype: string) => createHash("sha256")
+            .update(JSON.stringify(["codex-index-thread-source-v1", id, source, ["string", subtype]])).digest("hex");
+        const expected = [{ source: "exec", threadSource: "not_evaluated" },
+            { source: "cli", threadSource: "memory_consolidation", threadSourceTextSha256: fingerprint("s1", "cli", "memory_consolidation") },
+            { source: "other", threadSource: "not_evaluated" },
+            { source: "vscode", threadSource: "other", threadSourceTextSha256: fingerprint("s3", "vscode", secret) }];
         expect(discovery.failures.map((r: any) => r.classificationInput)).toEqual(expected);
         const scheduler = await throughScheduler(discovery), report = attachCodexCaptureBatch(await readCodexSourceStatus(kv as never, "mine"), scheduler);
         expect(report.pipeline).toMatchObject({ discoveryIssues: 4, discoveryIssueCount: 4, discoveryTargetCount: 4, discoveryDetailsComplete: true });
@@ -88,12 +94,37 @@ describe("closed native classification diagnostics", () => {
         expect(page.entries.map(r => r.status)).toEqual(["candidate", "candidate", "excluded", "excluded"]);
         expect(page.entries.every(r => !("classificationInput" in r))).toBe(true);
     });
+    it("fingerprints the complete evaluated SQLite text and keeps unmeasured subtypes unknown", async () => {
+        const longest = "한".repeat(1365) + "x";
+        const read = async (value: string | Uint8Array | null) => {
+            const f = await fixture([{ source: "vscode", thread_source: value }]);
+            const { entries: [row] } = await readCodexThreadIndex(f.root, { metadataOnly: true });
+            if (value === null) {
+                expect(row).toMatchObject({ status: "candidate", threadSource: null });
+                return;
+            }
+            expect(row).toMatchObject({ status: "unknown", reason: "unsupported_thread_source" });
+            return row?.status === "unknown" ? row.classificationInput?.threadSourceTextSha256 : undefined;
+        };
+        const original = await read(longest);
+        expect(original).toMatch(/^[0-9a-f]{64}$/);
+        expect(await read(longest)).toBe(original);
+        const other = await read(longest.slice(0, -1) + "y");
+        expect(other).toMatch(/^[0-9a-f]{64}$/);
+        expect(other).not.toBe(original);
+        expect(await read(longest + "y")).toBeUndefined();
+        expect(await read("null")).toMatch(/^[0-9a-f]{64}$/);
+        expect(await read(null)).toBeUndefined();
+        expect(await read(Buffer.from("null"))).toBeUndefined();
+    });
     it.each([
         ["unsupported_source", { source: secret, threadSource: "not_evaluated" }],
         ["unsupported_thread_source", { source: "cli", threadSource: secret }],
         ["unsupported_thread_source", { source: "exec", threadSource: "memory_consolidation" }],
         ["native_source_missing", { source: "exec", threadSource: "not_evaluated" }],
         ["unsupported_source", { source: "exec", threadSource: "not_evaluated", raw: secret }],
+        ["unsupported_source", { source: "exec", threadSource: "not_evaluated", threadSourceTextSha256: "a".repeat(64) }],
+        ["unsupported_thread_source", { source: "vscode", threadSource: "other", threadSourceTextSha256: secret }],
     ])("drops injected diagnostic fields without hiding %s", async (reason, value) => {
         expect(projectCodexClassificationInput(value, reason)).toBeUndefined();
         const scheduler = await throughScheduler({ unknown: 1, reconcileRequired: 0, cycleComplete: true, failures: [{ sessionId: "safe", error: reason, classificationInput: value, raw: secret }] });
