@@ -232,7 +232,8 @@ export async function withReadOnlyCodexPhysicalSource<T>(
       const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, end)).replace(/^\uFEFF/, ""));
       const source = parseCodexSourceIdentity(parsed, sessionId, segments.join("/"));
       if (source.fork && parsed.payload.thread_source === "user") logical.desktopUserForkParentId = source.fork.parentSessionId;
-      return read(source, logical, end + 1, { dev: identity.dev.toString(), ino: identity.ino.toString() });
+      return read(source, { ...logical, sourceTransports: { current: compressed ? "zstd" : "plain" } },
+        end + 1, { dev: identity.dev.toString(), ino: identity.ino.toString() });
     };
     const physical = budget.physical(file);
     const result = compressed ? await withCodexCompressedFile(physical, path, inspect, budget) : await inspect(physical);

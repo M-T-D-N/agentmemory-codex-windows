@@ -29,7 +29,30 @@ export type CodexThreadIndexEntry = CodexThreadCandidate | {
   sessionId: string;
   status: "excluded" | "unknown";
   reason: string;
+  classificationInput?: CodexClassificationInput;
 };
+
+export interface CodexClassificationInput {
+  source: "cli" | "vscode" | "exec" | "unknown" | "other";
+  threadSource: "not_evaluated" | "memory_consolidation" | "other";
+}
+
+// Diagnostic labels describe only the inputs evaluated by these two branches.
+// They neither authorize capture/exclusion nor identify an original or its age.
+export function projectCodexClassificationInput(value: unknown, reason: unknown): CodexClassificationInput | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).sort().join(",") !== "source,threadSource") return undefined;
+  const { source, threadSource } = value as Record<string, unknown>;
+  if (reason === "unsupported_source" && ["exec", "unknown", "other"].includes(source as string) &&
+      threadSource === "not_evaluated") {
+    return { source: source as CodexClassificationInput["source"], threadSource: "not_evaluated" };
+  }
+  if (reason === "unsupported_thread_source" && ["cli", "vscode"].includes(source as string) &&
+      ["memory_consolidation", "other"].includes(threadSource as string)) {
+    return { source: source as "cli" | "vscode", threadSource: threadSource as "memory_consolidation" | "other" };
+  }
+  return undefined;
+}
 
 const identifier = (value: unknown): value is string => typeof value === "string" &&
   value.length > 0 && value.length <= 512 && value.trim() === value && value !== "*" && !/[\x00-\x1f]/.test(value);
@@ -39,20 +62,21 @@ const timestamp = (value: unknown): value is number => typeof value === "number"
 function classifyThread(row: Record<string, unknown>, sourceRoot: string): CodexThreadIndexEntry {
   if (!identifier(row.id)) throw Error("Codex thread index contains an invalid session identifier");
   const sessionId = row.id;
-  const unknown = (reason: string): CodexThreadIndexEntry => ({ sessionId, status: "unknown", reason });
+  const unknown = (reason: string, classificationInput?: CodexClassificationInput): CodexThreadIndexEntry =>
+    ({ sessionId, status: "unknown", reason, ...(classificationInput ? { classificationInput } : {}) });
   if (row.source !== "cli" && row.source !== "vscode") {
     let source: unknown;
     try { source = typeof row.source === "string" ? JSON.parse(row.source) : null; } catch { /* Unknown host source. */ }
     if (source && typeof source === "object" && !Array.isArray(source) && Object.hasOwn(source, "subagent")) {
       return { sessionId, status: "excluded", reason: "subagent_source" };
     }
-    return unknown("unsupported_source");
+    return unknown("unsupported_source", { source: row.source === "exec" ? "exec" : row.source === "unknown" ? "unknown" : "other", threadSource: "not_evaluated" });
   }
   if (["subagent", "guardian_review"].includes(String(row.thread_source))) {
     return { sessionId, status: "excluded", reason: "internal_thread_source" };
   }
   if (row.thread_source !== null && !["user", "agent_created_thread", "agent_forked_thread"].includes(String(row.thread_source))) {
-    return unknown("unsupported_thread_source");
+    return unknown("unsupported_thread_source", { source: row.source, threadSource: row.thread_source === "memory_consolidation" ? "memory_consolidation" : "other" });
   }
   if (!timestamp(row.created_at_ms) || !timestamp(row.updated_at_ms) || row.updated_at_ms < row.created_at_ms ||
       ![0, 1].includes(row.archived as number)) return unknown("invalid_thread_metadata");

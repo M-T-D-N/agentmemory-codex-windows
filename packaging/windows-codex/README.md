@@ -979,6 +979,13 @@ Known internal host notifications use the same exclusion rules as native parsing
 legacy rows with canonical source or deletion/recovery metadata remain checked.
 Automatic native capture and graph recovery are not enabled by this inspection.
 
+For a continuation, set `includeTransports: true` and give the exact current
+indexed `sourcePath` to inspect the formats of the two opened files. The
+response reports `sourceTransports.current` and `.prior` as `plain` or `zstd`.
+The values describe the files at read time. If a plain current segment moved
+to the archive with a compressed prior segment, automatic relocation preserves
+the cursor and reports `archived_continuation_transport_requires_reconciliation`.
+
 `action: "initialize-source"` on the same endpoint previews the initial native
 correspondence with `dryRun: true`. Applying requires the returned `expectedVersion`,
 `dryRun: false`, and a non-empty `reason`; the source root remains server-owned.
@@ -1226,6 +1233,13 @@ excluded, unsupported metadata remains unknown, and missing/newer index versions
 incompatible schemas or read failures are errors rather than empty coverage.
 Candidates still require original-header, project, inherited-history and existing
 observation checks before registration or capture; listing alone authorizes no writes.
+
+For the two unsupported-source reasons, the authenticated status response can
+include `classificationInput`. Its labels describe which source and thread-source
+categories the classifier evaluated. `not_evaluated` means the earlier source
+check ended classification. Unrecognized values appear as `other`. These labels
+carry no message text, paths or commands. Status records may include a session
+ID. Both reasons continue to report an unknown source.
 
 The source-index lookup candidate adds authenticated `POST /agentmemory/session/start`
 with `{ "action": "locate-source", "project": "exact-project", "sessionId": "exact-session" }`.

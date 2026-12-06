@@ -1470,11 +1470,14 @@ function registerApiRoutes(
             return { status_code: 200, body: result };
           }
           if (body.action === "inspect-source") {
-            if (body.sourcePath === undefined && Object.keys(body).some(key => !["action", "project", "sessionId", "sourcePath", "limit"].includes(key))) {
+            if (body.includeTransports !== undefined && (typeof body.includeTransports !== "boolean" ||
+                body.includeTransports && typeof body.sourcePath !== "string")) return { status_code: 400, body: { error: "Transport inspection requires a boolean option and explicit logical sourcePath" } };
+            if ((body.sourcePath === undefined || body.includeTransports !== undefined) && Object.keys(body).some(key => !["action", "project", "sessionId", "sourcePath", "limit", "includeTransports"].includes(key))) {
               return { status_code: 400, body: { error: "Source inspection accepts only exact scope, optional logical sourcePath and limit" } };
             }
             const result = await sdk.trigger({ function_id: "mem::codex-source-inspect", payload: {
               project: body.project, sessionId: body.sessionId, sourcePath: body.sourcePath, limit: body.limit,
+              ...(body.includeTransports !== undefined ? { includeTransports: body.includeTransports } : {}),
             } });
             return { status_code: 200, body: result };
           }

@@ -7,6 +7,7 @@ import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
 import { validateCodexSourceHolds } from "../replay/codex-source-hold.js";
 import { unresolvedCodexCapture } from "../replay/codex-unresolved-capture.js";
 import { localQwenBackgroundDeferral } from "../providers/local-qwen-lifecycle.js";
+import { projectCodexClassificationInput, type CodexClassificationInput } from "./codex-source-index.js";
 
 export const sourceUnavailable = (session: Session) => session.codexNativeCapture?.status === "unknown" &&
   session.codexNativeCapture.issue === "native_source_missing";
@@ -39,7 +40,7 @@ export const codexDiscoveryCursorReasons = Object.freeze({
 const discoveryReasons = new Set<string>(["unsupported_source", "unsupported_thread_source", "invalid_thread_metadata", "invalid_thread_path",
     "existing_source_requires_reconciliation", "relocated_source_identity_changed", "returned_source_identity_changed", "returned_source_requires_reconciliation", "source_identity_changed", "native_source_missing",
     "indexed_source_identity_changed", "project_directory_unavailable", "existing_project_does_not_match_source",
-    "prior_source_lifecycle_exists", "message_without_turn_context",
+    "prior_source_lifecycle_exists", "message_without_turn_context", "archived_continuation_transport_requires_reconciliation",
     "native_source_read_failed", "source_not_created", "native_source_read_budget_exceeded", "native_source_inventory_incomplete",
     "native_source_correspondence_unverified", "native_source_metadata_finalization_pending", "native_source_metadata_outcome_unknown", "native_source_hold_changed", "native_source_scope_mismatch", "native_source_discovery_failed", ...Object.values(codexDiscoveryCursorReasons)]);
 export const isCodexDiscoveryReason = (value: unknown): value is string => typeof value === "string" && discoveryReasons.has(value);
@@ -70,7 +71,7 @@ export interface NativeCaptureReport {
     failureSessions: number | null; heldTransportHistorySessions: number | null; deferredSessions: number | null };
   pipeline?: { scope: "server_discovery_and_graph"; discoveryIssues: number; schedulerFailures: number; graphFailures: number;
     observedAt: string | null; discoveryCycleCompletedAt: string | null; discoveryIssueCount: number; discoveryTargetCount: number;
-    discoveryDetailsComplete: boolean; discoveryRecords: Array<{ sessionId: string | null; category: string; reason: string; observedAt: string }>;
+    discoveryDetailsComplete: boolean; discoveryRecords: Array<{ sessionId: string | null; category: string; reason: string; observedAt: string; classificationInput?: CodexClassificationInput }>;
     nextOffset: number | null };
 
   batch?: { workerStartedAt?: string | null; lastCycleCompletedAt?: string | null; observedAt: string | null; cycleComplete: boolean | null; freshness: string;
@@ -235,10 +236,13 @@ export function attachCodexCaptureBatch(report: NativeCaptureReport, scheduler: 
       discoveryIssueCount: rawPipeline.discoveryIssueCount, discoveryTargetCount: rawPipeline.discoveryTargetCount,
       discoveryDetailsComplete: rawPipeline.discoveryDetailsComplete === true && rawPipeline.discoveryRecords.every(row =>
         isCodexDiscoveryReason(row.reason) && row.reason !== "native_source_discovery_failed"),
-      discoveryRecords: rawPipeline.discoveryRecords.map(row => ({ sessionId: publicId(row.sessionId),
-        category: ["discovery_unknown", "discovery_reconciliation"].includes(row.category) ? row.category : "discovery_unknown",
-        reason: isCodexDiscoveryReason(row.reason) ? row.reason : "discovery_issue_unclassified",
-        observedAt: typeof row.observedAt === "string" && Number.isFinite(Date.parse(row.observedAt)) ? row.observedAt : "unknown" })),
+      discoveryRecords: rawPipeline.discoveryRecords.map(row => {
+        const classificationInput = projectCodexClassificationInput(row.classificationInput, row.reason);
+        return { sessionId: publicId(row.sessionId), ...(classificationInput ? { classificationInput } : {}),
+          category: ["discovery_unknown", "discovery_reconciliation"].includes(row.category) ? row.category : "discovery_unknown",
+          reason: isCodexDiscoveryReason(row.reason) ? row.reason : "discovery_issue_unclassified",
+          observedAt: typeof row.observedAt === "string" && Number.isFinite(Date.parse(row.observedAt)) ? row.observedAt : "unknown" };
+      }),
       nextOffset: Number.isSafeInteger(rawPipeline.nextOffset) && Number(rawPipeline.nextOffset) >= 0 ? rawPipeline.nextOffset : null,
     };
   }

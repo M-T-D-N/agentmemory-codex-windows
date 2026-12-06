@@ -9,7 +9,7 @@ import { sessionLifecycleLockKey } from "./session-lifecycle.js";
 import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
 import { logger } from "../logger.js";
 import { localQwenBackgroundDeferral } from "../providers/local-qwen-lifecycle.js";
-import { iterateCodexThreadIndex, lookupCodexSourceIndex, readCodexThreadIndex } from "./codex-source-index.js";
+import { iterateCodexThreadIndex, lookupCodexSourceIndex, readCodexThreadIndex, projectCodexClassificationInput, type CodexClassificationInput } from "./codex-source-index.js";
 import { discoverCodexSession, existingCodexDiscoveryStatus } from "./codex-source-discovery.js";
 import { projectFor, readProjectRegistry } from "../../packaging/windows-codex/hooks/codex-project.mjs";
 import { readArchiveVisibility } from "./archive.js";
@@ -79,7 +79,7 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     const projectForCwd = (cwd: string) => projectFor(cwd, registry ??= readProjectRegistry(registryPath, workspaceRoot));
     const result = { scanned: 0, created: 0, initialized: 0, relocated: 0, managed: 0, excluded: 0, pending: 0, reconcileRequired: 0, unknown: 0,
       cycleComplete: false, readySessionIds: [] as string[], reconciliation: [] as Array<{ sessionId: string; reason: string }>,
-      failures: [] as Array<{ sessionId: string; error: string }> };
+      failures: [] as Array<{ sessionId: string; error: string; classificationInput?: CodexClassificationInput }> };
     let inspected = 0;
     let hasMore = false;
     for await (const next of entries) {
@@ -88,7 +88,8 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
       result.scanned++;
       try {
         if (entry.status === "excluded") result.excluded++;
-        else if (entry.status === "unknown") { result.unknown++; result.failures.push({ sessionId: entry.sessionId, error: entry.reason }); }
+        else if (entry.status === "unknown") { result.unknown++; result.failures.push({ sessionId: entry.sessionId, error: entry.reason,
+          ...(entry.classificationInput ? { classificationInput: entry.classificationInput } : {}) }); }
         else if (entry.status === "candidate") {
           const existing = sessions.get(entry.sessionId);
           const status = existing ? existingCodexDiscoveryStatus(existing, entry, owner) : "inspect";
@@ -278,16 +279,18 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
   let captureCycleComplete: boolean | null = null;
   let consecutiveFailures = 0, disabled = false;
   let discoveryIssues = 0, completedDiscoveryIssues = 0, captureIssues = 0, sourceUnavailableCount = 0, archivedUnavailableCount = 0, graphFailures = 0, unresolvedCaptures = 0, sourceHolds = 0;
-  const discoveryRecords = new Map<string, { sessionId: string | null; category: string; reason: string; observedAt: string }>();
-  let completedDiscoveryRecords: Array<{ sessionId: string | null; category: string; reason: string; observedAt: string }> = [];
+  const discoveryRecords = new Map<string, { sessionId: string | null; category: string; reason: string; observedAt: string; classificationInput?: CodexClassificationInput }>();
+  let completedDiscoveryRecords: Array<{ sessionId: string | null; category: string; reason: string; observedAt: string; classificationInput?: CodexClassificationInput }> = [];
 
   const recordDiscovery = (rows: unknown[] | undefined, category: string) => {
     for (const raw of rows ?? []) {
-      const row = raw as { sessionId?: unknown; reason?: unknown; error?: unknown } | null;
+      const row = raw as { sessionId?: unknown; reason?: unknown; error?: unknown; classificationInput?: unknown } | null;
       const sessionId = typeof row?.sessionId === "string" && /^[\w.-]{1,512}$/.test(row.sessionId) ? row.sessionId : null;
       const candidate = row?.reason ?? row?.error;
       const reason = isCodexDiscoveryReason(candidate) ? candidate : "discovery_issue_unclassified";
-      discoveryRecords.set(JSON.stringify([sessionId, category, reason]), { sessionId, category, reason, observedAt: new Date().toISOString() });
+      const classificationInput = projectCodexClassificationInput(row?.classificationInput, reason);
+      discoveryRecords.set(JSON.stringify([sessionId, category, reason]), { sessionId, category, reason, observedAt: new Date().toISOString(),
+        ...(classificationInput ? { classificationInput } : {}) });
     }
   };
   const status = (page: { limit?: number; offset?: number } = {}) => {

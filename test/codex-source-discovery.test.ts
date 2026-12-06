@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFile, appendFile, copyFile, mkdir, mkdtemp, realpath, rename, rm, rmdir, stat, utimes, writeFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { zstdCompressSync } from "node:zlib";
+import { zstdCompressSync, constants as zstdConstants } from "node:zlib";
 import { join, resolve, sep } from "node:path";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 import { discoverCodexSession } from "../src/functions/codex-source-discovery.js";
@@ -11,10 +11,13 @@ import { codexDiscoveryFailureReason, registerCodexSourceBacklog } from "../src/
 import { canonicalCodexCwd } from "../src/functions/codex-source-identity.js";
 import { readCodexThreadIndex, type CodexThreadCandidate } from "../src/functions/codex-source-index.js";
 import { changeArchiveState, readArchiveVisibility } from "../src/functions/archive.js";
-import { readCodexSourceStatus } from "../src/functions/codex-source-status.js";
+import { readCodexSourceStatus, isCodexDiscoveryReason } from "../src/functions/codex-source-status.js";
 import * as codexWindows from "../src/replay/codex-window.js";
 import { CodexCursorValidationError } from "../src/replay/codex-window.js";
 import { CodexMetadataOnlyError } from "../src/functions/codex-source-metadata.js";
+import { inspectCodexSource } from "../src/functions/codex-source-inspect.js";
+import { readCodexWindow } from "../src/replay/codex-window.js";
+import { registerApiTriggers } from "../src/triggers/api.js";
 import { KV } from "../src/state/schema.js";
 import type { Session } from "../src/types.js";
 
@@ -583,7 +586,7 @@ describe("source discovery without a prior Codex hook", () => {
     expect(await captureCodexSourceWindow(kv as never, scope, managed())).toMatchObject({ inserted: 0, status: "caught_up" });
     for (const row of rows) expect(await kv.get(KV.observations(candidate.sessionId), row.id)).toEqual(row);
   });
-  async function archivedContinuationFixture(privacy = false, currentOnly = false, pairs = 1, currentPairs = 0) {
+  async function archivedContinuationFixture(privacy = false, currentOnly = false, pairs = 1, currentPairs = 0, priorCompressed = false) {
     const basePath = "sessions/rollout-new-task-base.jsonl";
     if (pairs > 1) await writeSource([header(), ...Array.from({ length: pairs }, (_, i) => [
       { type: "event_msg", payload: { type: "task_started", turn_id: "large-turn-" + i } },
@@ -595,7 +598,11 @@ describe("source discovery without a prior Codex hook", () => {
       user, { ...assistant, payload: { ...assistant.payload, content: [{ type: "output_text", text: "identifier_sk-" + "a".repeat(32) }] } }]);
     const base = await readFile(join(root, candidate.sourcePath));
     await rename(join(root, candidate.sourcePath), join(root, basePath));
-    await utimes(join(root, basePath), new Date(stamp), new Date(stamp));
+    if (priorCompressed) {
+      await writeFile(join(root, basePath + ".zst"), zstdCompressSync(base));
+      await rename(join(root, basePath), join(root, "held-prior-before-compression.jsonl"));
+    }
+    await utimes(join(root, basePath + (priorCompressed ? ".zst" : "")), new Date(stamp), new Date(stamp));
     await writeSource([{ ...header(), payload: { ...header().payload, session_id: candidate.sessionId,
       timestamp: "2026-09-13T02:00:00Z", history_mode: "paginated",
         history_base: { thread_id: candidate.sessionId, end_ordinal_exclusive: base.toString().split("\n").length - 1, end_byte_offset: base.length } } },
@@ -630,15 +637,149 @@ describe("source discovery without a prior Codex hook", () => {
     const initial = structuredClone(preserved);
     const rows = structuredClone(await kv.list(KV.observations(candidate.sessionId)));
     await mkdir(join(root, "archived_sessions"));
-    if (!currentOnly) await rename(join(root, basePath), join(root, "archived_sessions", "rollout-new-task-base.jsonl"));
+    if (!currentOnly) await rename(join(root, basePath + (priorCompressed ? ".zst" : "")),
+      join(root, "archived_sessions", "rollout-new-task-base.jsonl" + (priorCompressed ? ".zst" : "")));
     await rename(join(root, candidate.sourcePath), join(root, "archived_sessions", "rollout-new.jsonl"));
     const oldCandidate = candidate;
     candidate = { ...candidate, sourcePath: "archived_sessions/rollout-new.jsonl", archived: true };
     vi.mocked(readCodexThreadIndex).mockResolvedValue({ entries: [candidate] } as never);
     const tail = JSON.stringify({ type: "event_msg", payload: { type: "token_count", padding: "" } });
     await appendFile(join(root, candidate.sourcePath), tail.slice(0, -3) + "x".repeat(4399 - Buffer.byteLength(tail) - 1) + tail.slice(-3) + "\n");
-    return { scope, initial: initial!, rows, oldCandidate, basePath };
+    return { scope, initial: initial!, rows, oldCandidate, basePath, baseBytes: base };
   }
+  async function transport46Fixture(priorWasZstd = false) {
+    const fixture = await archivedContinuationFixture(false, false, 4, 0, priorWasZstd);
+    const base = join(root, "archived_sessions", "rollout-new-task-base.jsonl");
+    if (!priorWasZstd) {
+      await writeFile(base + ".zst", zstdCompressSync(await readFile(base)), {flag:"wx"});
+      await rename(base, join(root,"held-plain-prior.jsonl"));
+    }
+    const session = (await kv.get<Session>(KV.sessions,candidate.sessionId))!;
+    session.codexNativeCapture!.status="unknown";session.codexNativeCapture!.issue="native_source_missing";
+    const {DatabaseSync}=await import("node:sqlite");
+    const db=new DatabaseSync(join(root,"state_5.sqlite"));
+    try {
+      db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, source TEXT, thread_source TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, archived INTEGER, has_user_event INTEGER, tokens_used INTEGER, first_user_message TEXT)");
+      db.prepare("INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(candidate.sessionId,join(root,candidate.sourcePath),cwd,"vscode","user",Date.parse(candidate.createdAt),Date.parse(candidate.updatedAt),1,1,1,"SYNTHETIC PRIVATE INPUT");
+    }finally{db.close();}
+    const actualIndex=await vi.importActual<typeof import("../src/functions/codex-source-index.js")>("../src/functions/codex-source-index.js");
+    vi.mocked(readCodexThreadIndex).mockImplementation(actualIndex.readCodexThreadIndex);
+    candidate=(await actualIndex.readCodexThreadIndex(root,{sessionId:candidate.sessionId,limit:1})).entries[0] as CodexThreadCandidate;
+    return {...fixture,base,index:actualIndex.readCodexThreadIndex};
+  }
+  it.each([false,true])("transport46: reads real indexed opened mixed transport and preserves reconciliation (original-zstd=%s)",async originalZstd=>{
+    const {scope,rows}=await transport46Fixture(originalZstd),before=structuredClone(kv.store),set=vi.spyOn(kv,"set");
+    const result=await discoverCodexSession(kv as never,candidate,managed());
+    expect(result).toEqual({status:"reconcile_required",reason:"archived_continuation_transport_requires_reconciliation"});
+    expect(isCodexDiscoveryReason(result.reason)).toBe(true);
+    const inspected=await inspectCodexSource(kv as never,{...scope,sourcePath:candidate.sourcePath,includeTransports:true},managed());
+    expect(inspected).toMatchObject({status:"ready",sourceTransports:{current:"plain",prior:"zstd"},transportEvidence:"opened_current_and_prior"});
+    expect(Object.keys((inspected as any).sourceTransports).sort()).toEqual(["current","prior"]);
+    expect(JSON.stringify((inspected as any).sourceTransports)).not.toContain(root);
+    expect(set).not.toHaveBeenCalled();expect(kv.store).toEqual(before);expect(await kv.list(KV.observations(candidate.sessionId))).toEqual(rows);
+    const {inspectCodexSource:inspect}=await import("../src/functions/codex-source-inspect.js");
+    await expect(inspect(kv as never,scope,managed())).rejects.toThrow("Indexed source inspection unavailable");
+  });
+  it.each(["owner","project","index-id","index-source","index-path","index-cwd","index-read","index-race","prior-read","source-metadata","current-replaced-during-read"])(
+    "transport46: no diagnostic success when binding/read fails: %s",async kind=>{
+      const {scope,base,index}=await transport46Fixture();
+      let input={...scope,sourcePath:candidate.sourcePath,includeTransports:true};let reads=0;
+      const indexReader:typeof readCodexThreadIndex=async(...args)=>{
+        reads++;if(kind==="index-read")throw Error("PRIVATE_DIAGNOSTIC_SENTINEL");
+        const value=await index(...args);
+        if(kind==="index-race"&&reads===2)return {...value,entries:[{...candidate,sourcePath:"archived_sessions/rollout-other.jsonl"}]};
+        return value;
+      };
+      if(kind==="owner")(await kv.get<Session>(KV.sessions,candidate.sessionId))!.agentId="other";
+      if(kind==="project")input={...input,project:"different"};
+      if(kind.startsWith("index-")&&!["index-read","index-race"].includes(kind)){
+        const {DatabaseSync}=await import("node:sqlite"),db=new DatabaseSync(join(root,"state_5.sqlite"));
+        try{if(kind==="index-id")db.exec("UPDATE threads SET id='other-synthetic-id'");if(kind==="index-source")db.exec("UPDATE threads SET source='exec'");
+          if(kind==="index-path")db.exec("UPDATE threads SET rollout_path='C:/outside/rollout-other.jsonl'");
+          if(kind==="index-cwd")db.exec("UPDATE threads SET cwd='C:/other'");}finally{db.close();}
+      }
+      if(kind==="prior-read")await writeFile(base+".zst",Buffer.from("invalid compressed synthetic file"));
+      if(kind==="source-metadata")await writeFile(join(root,candidate.sourcePath),(await readFile(join(root,candidate.sourcePath),"utf8")).replace('"source":"vscode"','"source":"cli"'));
+      if(kind==="current-replaced-during-read"){
+        const list=kv.list;let replaced=false;
+        kv.list=async<T>(scope:string,...args:any[])=>{
+          if(!replaced&&scope===KV.observations(candidate.sessionId)){
+            replaced=true;const path=join(root,candidate.sourcePath),prior=await stat(path);
+            await rename(path,path+".held-original");await copyFile(path+".held-original",path);await utimes(path,prior.atime,prior.mtime);
+            expect((await stat(path)).ino).not.toBe(prior.ino);
+          }
+          return (list as any)(scope,...args) as Promise<T[]>;
+        };
+      }
+      const before=structuredClone(kv.store),set=vi.spyOn(kv,"set");
+      await expect(inspectCodexSource(kv as never,input,managed(),undefined,indexReader)).rejects.toThrow("Continuation transport inspection unavailable, changed or scope denied");
+      if(kind==="owner"||kind==="project")expect(reads).toBe(0);
+      expect(set).not.toHaveBeenCalled();expect(kv.store).toEqual(before);
+    });
+  it("rejects invalid indexed inspection inputs before reading state or opening the source", async () => {
+    const get = vi.spyOn(kv, "get");
+    const readIndex = vi.fn<typeof readCodexThreadIndex>();
+    const scope = { project: "registered-project", sessionId: candidate.sessionId };
+    for (const options of [{}, { includeTransports: true, sourcePath: candidate.sourcePath }]) {
+      const input = { ...scope, ...options };
+      for (const limit of [0, -1, 201, 1.5, "1", null]) {
+        await expect(inspectCodexSource(kv as never, { ...input, limit: limit as number }, managed(), undefined, readIndex))
+          .rejects.toThrow("scope denied");
+      }
+      await expect(inspectCodexSource(kv as never, input, { ...managed(), sourceRoot: "" }, undefined, readIndex))
+        .rejects.toThrow("scope denied");
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(readIndex).not.toHaveBeenCalled();
+  });
+
+  it("transport46: exposes the bounded diagnostic through the authenticated existing REST action",async()=>{
+    const {scope}=await transport46Fixture();
+    const before=structuredClone(kv.store),sdk=mockSdk();
+    vi.stubEnv("AGENTMEMORY_CODEX_SOURCE_ROOT",root);vi.stubEnv("AGENT_ID","codex-main");vi.stubEnv("AGENTMEMORY_AGENT_SCOPE","isolated");
+    registerApiTriggers(sdk as never,kv as never,async()=>{throw Error("NO_PROVIDER_CALL");},"synthetic-key-46");
+    const call=(extra:Record<string,unknown>={},authorization="Bearer synthetic-key-46")=>sdk.trigger("api::session::start",{
+      headers:{authorization},body:{action:"inspect-source",...scope,sourcePath:candidate.sourcePath,includeTransports:true,...extra}}) as Promise<any>;
+    expect(await call({},"")).toMatchObject({status_code:401});
+    for(const body of [{includeTransports:"true"},{sourcePath:undefined},{sourceRoot:"untrusted"},{expectedVersion:"x"}])expect(await call(body)).toMatchObject({status_code:400});
+    const response=await call();expect(response).toMatchObject({status_code:200,body:{sourceTransports:{current:"plain",prior:"zstd"},privateDetailsOmitted:true}});
+    for(const forbidden of [root,candidate.sourcePath,"SYNTHETIC PRIVATE INPUT","synthetic-key-46"])expect(JSON.stringify(response)).not.toContain(forbidden);
+    expect(response.body).not.toHaveProperty("source");expect(response.body).not.toHaveProperty("expectedVersion");expect(kv.store).toEqual(before);
+  });
+  it("transport46: does not accept injected transport fields as opened evidence",async()=>{
+    const {scope}=await transport46Fixture();
+    const fake:typeof readCodexWindow=async options=>({...await readCodexWindow(options),sourceTransports:{current:"plain",prior:"plain"}});
+    const result=await inspectCodexSource(kv as never,{...scope,sourcePath:candidate.sourcePath},managed(),fake);
+    expect(result).not.toHaveProperty("sourceTransports");expect(result).not.toHaveProperty("transportEvidence");
+    await expect(inspectCodexSource(kv as never,{...scope,sourcePath:candidate.sourcePath,includeTransports:true},managed(),fake)).rejects.toThrow("original reader");
+  });
+  it("transport46: keeps a zstd current outside the plain-current automatic classification",async()=>{
+    await transport46Fixture(true);
+    const current=join(root,candidate.sourcePath);
+    await writeFile(current+".zst",zstdCompressSync(await readFile(current)),{flag:"wx"});
+    await rename(current,join(root,"held-current-before-compression.jsonl"));
+    const before=structuredClone(kv.store),set=vi.spyOn(kv,"set");
+    expect(await discoverCodexSession(kv as never,candidate,managed())).toEqual({status:"reconcile_required",reason:"source_identity_changed"});
+    expect(set).not.toHaveBeenCalled();expect(kv.store).toEqual(before);
+  });
+  it("transport46: a same-inode recompression with restored mtime cannot prove historic compressed bytes",async()=>{
+    const {base,basePath,baseBytes,initial}=await transport46Fixture(true),current=join(root,candidate.sourcePath);
+    const oldPhysical=await stat(base+".zst"),oldBytes=await readFile(base+".zst");
+    let rewritten=zstdCompressSync(baseBytes,{params:{[zstdConstants.ZSTD_c_compressionLevel]:1}});
+    if(rewritten.equals(oldBytes))rewritten=zstdCompressSync(baseBytes,{params:{[zstdConstants.ZSTD_c_compressionLevel]:19}});
+    expect(rewritten.equals(oldBytes)).toBe(false);
+    await writeFile(base+".zst",rewritten);await utimes(base+".zst",oldPhysical.atime,oldPhysical.mtime);
+    const changed=await stat(base+".zst"),currentStat=await stat(current),head=await readFile(current);
+    expect([changed.dev,changed.ino,changed.mtimeMs]).toEqual([oldPhysical.dev,oldPhysical.ino,oldPhysical.mtimeMs]);
+    const metadata=JSON.parse(head.subarray(0,head.indexOf(10)).toString()),saved=initial.codexNativeCapture!;
+    const continuation={endOrdinalExclusive:saved.source.continuation!.endOrdinalExclusive,endByteOffset:saved.source.continuation!.endByteOffset};
+    const inferred=createHash("sha256").update(JSON.stringify([[basePath,changed.dev,changed.ino,baseBytes.length,changed.mtimeMs],
+      currentStat.dev,currentStat.ino,head.indexOf(10)+1,metadata.payload.timestamp,continuation])).digest("hex");
+    expect(inferred).toBe(saved.cursor!.fileIdentity);
+    const before=structuredClone(kv.store);
+    expect(await discoverCodexSession(kv as never,candidate,managed())).toEqual({status:"reconcile_required",reason:"archived_continuation_transport_requires_reconciliation"});
+    expect(kv.store).toEqual(before);
+  });
   it.each([false, true])("preserves a plain archived continuation origin and metadata-only +4399 tail (privacy=%s)", async privacy => {
     const { scope, initial, rows } = await archivedContinuationFixture(privacy);
     const beforeArchive = structuredClone(await kv.list(KV.archiveStates));

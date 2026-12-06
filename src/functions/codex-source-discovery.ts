@@ -86,6 +86,12 @@ async function relocateArchivedContinuation(kv: StateKV, session: Session, candi
     if (!newBase || !archivedMove(oldBase, newBase) || source.fork || !file.continuationIdentityAt || !file.continuationContentDigest ||
         !isDeepStrictEqual(source, { ...state.source, relativePath: candidate.sourcePath,
           continuation: { ...state.source.continuation!, sourcePath: newBase } })) reject();
+    if (file.sourceTransports?.current !== "plain") {
+      return { status: "reconcile_required" as const, reason: "relocated_source_identity_changed" };
+    }
+    if (file.sourceTransports.prior === "zstd") {
+      return { status: "reconcile_required" as const, reason: "archived_continuation_transport_requires_reconciliation" };
+    }
     const snapshot = await file.stat();
     const physicalPaths = await Promise.all([source.relativePath, newBase!].map(async path => ({
       path, stat: await lstat(join(managed.sourceRoot, path)),

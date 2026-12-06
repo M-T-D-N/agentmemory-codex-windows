@@ -6,6 +6,7 @@ import type { CodexSourceIdentity } from "./codex-source-identity.js";
 import type { CodexReadBudget } from "../replay/codex-read-budget.js";
 
 export interface CodexSourceFile {
+  sourceTransports?: Readonly<{ current: "plain" | "zstd"; prior?: "plain" | "zstd" }>;
   desktopUserForkParentId?: string;
   /** Recompute the origin using the same open physical files, never a supplied identity. */
   continuationIdentityAt?: (basePath: string) => Promise<string>;
@@ -118,6 +119,9 @@ export async function withCodexSourceSegments<T>(root: string, path: string, ses
       const baseSnapshot = await base.stat();
       const baseKey = [basePath, baseSnapshot.dev, baseSnapshot.ino, baseSnapshot.size, baseSnapshot.mtimeMs];
       const logical: CodexSourceFile = {
+        ...(current.sourceTransports && base.sourceTransports ? { sourceTransports: {
+          current: current.sourceTransports.current, prior: base.sourceTransports.current,
+        } } : {}),
         async continuationContentDigest() {
           return fingerprint([await plainContentDigest(base, budget), await plainContentDigest(current, budget)]);
         },
