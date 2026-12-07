@@ -181,7 +181,7 @@ export async function readNativeRecallProof(input: NativeRecallProofInput, signa
         if (previous[0] !== 10) { cursor = bytes.indexOf(10) + 1; check(cursor > 0, "incomplete_window"); }
       }
       let active = false, userSeen = false, hookSeen = false, boundarySeen = false, uiMirrorSeen = false;
-      let agentMirror: { id: string; text: string } | undefined;
+      let pendingMirror: { type: "commentary"; id: string; text: string } | { type: "reasoning"; id: string } | undefined;
       let wireOrdinal = 1;
       let querySha256 = "", hookRecordSha256 = "";
       while (cursor < bytes.length) {
@@ -203,15 +203,19 @@ export async function readNativeRecallProof(input: NativeRecallProofInput, signa
         if (row!.type === "compacted" || row!.type === "response_item" && payload?.type === "compaction" ||
           payload?.type === "context_compacted" || payload?.type === "compaction" || record(payload?.item)?.type === "ContextCompaction") fail("compaction");
         if (row!.type === "event_msg" && payload?.type === "task_complete") fail("incomplete_window");
-        if (agentMirror) {
-          // A desktop display item is not a model wire boundary. Only the
-          // adjacent, exact completed commentary wire can discharge this item.
+        if (pendingMirror) {
+          // Only the immediately matching wire completes a desktop display item.
           if (payload?.role === "user" || payload?.type === "user_message" || record(payload?.item)?.type === "UserMessage") fail("intervening_user");
           if (payload && Object.hasOwn(payload, "turn_id") && payload.turn_id !== pin.turnId) fail("turn_mismatch");
-          const parts = Array.isArray(payload?.content) ? payload.content.map(record) : [];
-          check(row!.type === "response_item" && payload &&
-            payload!.type === "message" && payload!.role === "assistant" && payload!.id === agentMirror.id && payload!.phase === "commentary" && payload!.status === "completed" &&
-            parts.length === 1 && parts[0]?.type === "output_text" && parts[0].text === agentMirror.text, "invalid_record");
+          check(row!.type === "response_item" && payload?.id === pendingMirror.id, "invalid_record");
+          if (pendingMirror.type === "reasoning") {
+            check(payload!.type === "reasoning" && Object.keys(payload!).every(key =>
+              ["type", "id", "turn_id", "summary", "encrypted_content", "internal_chat_message_metadata_passthrough"].includes(key)), "invalid_record");
+          } else {
+            const parts = Array.isArray(payload?.content) ? payload.content.map(record) : [];
+            check(payload!.type === "message" && payload!.role === "assistant" && payload!.phase === "commentary" && payload!.status === "completed" &&
+              parts.length === 1 && parts[0]?.type === "output_text" && parts[0].text === pendingMirror.text, "invalid_record");
+          }
           boundarySeen = true;
           break;
         }
@@ -221,13 +225,21 @@ export async function readNativeRecallProof(input: NativeRecallProofInput, signa
         }
         if (row!.type === "event_msg" && payload?.type === "item_completed") {
           const item = record(payload.item);
+          if (item?.type === "Reasoning") {
+            check(userSeen && hookSeen, "missing_hook");
+            check(payload.turn_id === pin.turnId, "turn_mismatch");
+            check(exact(item.id) && item.id !== wireId && item.id !== pin.uiItemId && Object.keys(item).every(key =>
+              ["type", "id", "summary_text", "raw_content"].includes(key)), "invalid_record");
+            pendingMirror = { type: "reasoning", id: item.id as string };
+            continue;
+          }
           const parts = Array.isArray(item?.content) ? item.content.map(record) : [];
           if (item?.type === "AgentMessage") {
             check(userSeen && hookSeen, "missing_hook");
             check(payload.turn_id === pin.turnId, "turn_mismatch");
             check(exact(item.id) && item.id !== wireId && item.id !== pin.uiItemId && item.phase === "commentary" && parts.length === 1 &&
               parts[0]?.type === "Text" && typeof parts[0].text === "string" && !!parts[0].text.length, "invalid_record");
-            agentMirror = { id: item.id as string, text: parts[0]!.text as string };
+            pendingMirror = { type: "commentary", id: item.id as string, text: parts[0]!.text as string };
             continue;
           }
           check(userSeen && !uiMirrorSeen && payload.turn_id === pin.turnId && item?.type === "UserMessage" &&

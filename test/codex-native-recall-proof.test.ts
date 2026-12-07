@@ -128,6 +128,44 @@ describe("bounded actual-source recall proof", () => {
     effects.afterRead = async () => { await rename(f.path, f.path + ".preserved"); await writeFile(f.path, lines([metadata, ...f.rows]).join(""), { flag: "wx" }); };
     await expect(readNativeRecallFilePin(input)).rejects.toMatchObject({ reason: "source_boundary" });
   });
+  const reasoningId = "reasoning-display";
+  const reasoningDisplay = (id: string | undefined = reasoningId, turn = turnId) => ({
+    type: "event_msg", payload: { type: "item_completed", turn_id: turn, item: { type: "Reasoning", id, summary_text: [], raw_content: [] } },
+  });
+  const reasoningWire = (id: string | undefined = reasoningId, turn?: string) => ({
+    type: "response_item", payload: { type: "reasoning", id, ...(turn ? { turn_id: turn } : {}), summary: [], encrypted_content: null, internal_chat_message_metadata_passthrough: {} },
+  });
+  it.each([undefined, turnId])("issues bounded proof for an adjacent same-item Reasoning pair (wire turn %s)", async turn => {
+    const f = await fixture([start, user(), appUser(), developer(), reasoningDisplay(), reasoningWire(reasoningId, turn)]);
+    f.input.userPin.uiItemId = "app-user-id";
+    const proof = await readNativeRecallProof(f.input);
+    expect(isNativeRecallProof(proof)).toBe(true);
+    expect(proof).toMatchObject({ wholeTurnVerified: false, retrievalExecutionVerified: false, semanticVerification: false, rawBodyExported: false });
+  });
+  it.each([
+    ["display missing wire", [developer(), reasoningDisplay()], "incomplete_window"],
+    ["different wire ID", [developer(), reasoningDisplay(), reasoningWire("other-id")], "invalid_record"],
+    ["absent wire ID", [developer(), reasoningDisplay(), model], "invalid_record"],
+    ["absent display ID", [developer(), { type: "event_msg", payload: { type: "item_completed", turn_id: turnId, item: { type: "Reasoning" } } }, reasoningWire()], "invalid_record"],
+    ["reused user ID", [developer(), reasoningDisplay(nativeMessageId), reasoningWire(nativeMessageId)], "invalid_record"],
+    ["reused user display ID", [developer(), reasoningDisplay("app-user-id"), reasoningWire("app-user-id")], "invalid_record"],
+    ["different display turn", [developer(), reasoningDisplay(reasoningId, "other-turn"), reasoningWire()], "turn_mismatch"],
+    ["different wire turn", [developer(), reasoningDisplay(), reasoningWire(reasoningId, "other-turn")], "turn_mismatch"],
+    ["intervening metadata", [developer(), reasoningDisplay(), { type: "world_state", payload: { full: true, state: {} } }, reasoningWire()], "invalid_record"],
+    ["second display", [developer(), reasoningDisplay(), reasoningDisplay(), reasoningWire()], "invalid_record"],
+    ["other model event", [developer(), reasoningDisplay(), agentWire(), reasoningWire()], "invalid_record"],
+    ["compaction", [developer(), reasoningDisplay(), { type: "compacted", payload: {} }, reasoningWire()], "compaction"],
+    ["another user", [developer(), reasoningDisplay(), user("other", "other-user"), reasoningWire()], "intervening_user"],
+    ["no hook", [reasoningDisplay(), reasoningWire()], "missing_hook"],
+    ["invalid hook", [developer(marker({ complete: false })), reasoningDisplay(), reasoningWire()], "hook_mismatch"],
+    ["unknown wire field", [developer(), reasoningDisplay(), { type: "response_item", payload: { ...reasoningWire().payload, phase: "final_answer" } }], "invalid_record"],
+    ["unrecognized display", [developer(), { type: "event_msg", payload: { type: "item_completed", turn_id: turnId, item: { type: "Unknown", id: reasoningId } } }, reasoningWire()], "intervening_user"],
+    ["unknown display field", [developer(), { type: "event_msg", payload: { type: "item_completed", turn_id: turnId, item: { type: "Reasoning", id: reasoningId, role: "assistant" } } }, reasoningWire()], "invalid_record"],
+  ] as Array<[string, unknown[], string]>)("rejects incomplete or mismatched reasoning mirror: %s", async (_name, tail, reason) => {
+    const f = await fixture([start, user(), appUser(), ...tail]);
+    f.input.userPin.uiItemId = "app-user-id";
+    await rejected(f.input, reason);
+  });
   it("accepts a commentary AgentMessage followed by its exact wire boundary", async () => {
     const f = await fixture([start, user(), appUser(), developer(), agentMirror(), agentWire()]);
     f.input.userPin.uiItemId = "app-user-id";
