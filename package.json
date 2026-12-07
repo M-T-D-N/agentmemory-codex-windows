@@ -96,33 +96,33 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.133.0",
-    "@clack/prompts": "^1.8.1",
-    "@iii-dev/helpers": "0.25.1",
-    "dotenv": "^18.0.3",
+    "@clack/prompts": "^1.9.0",
+    "@iii-dev/helpers": "0.27.1",
+    "dotenv": "^18.0.10",
     "iii-sdk": "0.25.1",
     "json5": "^2.2.3",
     "picocolors": "^1.1.1",
-    "yaml": "^2.8.1",
-    "zod": "^4.6.5"
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
   },
   "optionalDependencies": {
-    "@huggingface/transformers": "^4.3.1",
+    "@huggingface/transformers": "^4.3.2",
     "@node-rs/jieba": "^2.0.4",
     "tiny-segmenter": "^0.2.0"
   },
   "devDependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.296",
+    "@anthropic-ai/claude-agent-sdk": "0.3.336",
     "@types/node": "^24.19.2",
     "sigstore": "4.1.1",
-    "tsdown": "^0.21.10",
+    "tsdown": "^0.23.8",
     "tsx": "^4.23.15",
     "typebox": "^1.4.3",
     "typescript": "^6.0.3",
-    "vitest": "^5.0.3",
-    "ws": "8.22.0"
+    "vitest": "^5.1.2",
+    "ws": "8.23.1"
   },
   "peerDependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.296"
+    "@anthropic-ai/claude-agent-sdk": "0.3.336"
   },
   "peerDependenciesMeta": {
     "@anthropic-ai/claude-agent-sdk": {
