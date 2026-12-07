@@ -248,6 +248,12 @@ export async function readNativeRecallProof(input: NativeRecallProofInput, signa
           uiMirrorSeen = true;
           continue;
         }
+        if (row!.type === "event_msg" && payload?.type === "thread_settings_applied") {
+          // Codex can record the thread's settings before the ordinary user input.
+          check(!userSeen && position < offset && payload.thread_id === scope.sessionId && record(payload.thread_settings) &&
+            Object.keys(payload).every(key => ["type", "thread_id", "thread_settings"].includes(key)), "invalid_record");
+          continue;
+        }
         if (row!.type !== "response_item") {
           check(row!.type === "turn_context" && payload?.turn_id === pin.turnId ||
             row!.type === "event_msg" && ["token_count", "thread_goal_updated", "user_message"].includes(String(payload?.type)), "invalid_record");

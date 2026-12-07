@@ -254,6 +254,30 @@ describe("bounded actual-source recall proof", () => {
       expect(proof.userMessageIdSha256).toBe(sha(nativeMessageId));
     } else await rejected(f.input, ["invalid world", "other context"].includes(variant) ? "invalid_record" : "intervening_user");
   });
+  const settingsEvent = { type: "event_msg", payload: { type: "thread_settings_applied", thread_id: sessionId, thread_settings: { model: "synthetic" } } };
+  it("reads the settings snapshot before a desktop user and its recall hook", async () => {
+    const context = { type: "turn_context", payload: { turn_id: turnId } };
+    const f = await fixture([start, context, settingsEvent, { type: "event_msg", payload: { type: "thread_goal_updated" } },
+      user(), appUser(), developer(), reasoningDisplay(), reasoningWire()]);
+    f.input.userPin.uiItemId = "app-user-id";
+    expect(isNativeRecallProof(await readNativeRecallProof(f.input))).toBe(true);
+  });
+
+  it.each([
+    { ...settingsEvent.payload, thread_id: "another-session" },
+    { ...settingsEvent.payload, thread_settings: [] },
+    { ...settingsEvent.payload, message: "synthetic extra content" },
+    { ...settingsEvent.payload, type: "unrecognized_settings_event" },
+  ])("rejects a foreign, malformed or unknown settings snapshot", async payload => {
+    const f = await fixture([start, { type: "event_msg", payload }, user(), developer(), model]);
+    await rejected(f.input, "invalid_record");
+  });
+
+  it("rejects a settings snapshot after the pinned user", async () => {
+    const f = await fixture([start, user(), settingsEvent, developer(), model]);
+    await rejected(f.input, "invalid_record");
+  });
+
   it.each([false, true])("reads actual physical boundary; developer before user=%s", async before => {
     const f = await fixture(before ? [start, developer(), user(), model] : undefined);
     const proof = await readNativeRecallProof(f.input);
