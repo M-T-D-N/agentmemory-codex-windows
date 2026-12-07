@@ -3,6 +3,21 @@ import { randomUUID, createHash } from "node:crypto";
 
 const integer = value => Number.isSafeInteger(value) && value >= 0;
 export const TARGET_WITH_PRETRANSITION_HOLDS = "native-target-with-pretransition-holds-v1";
+export function verifyNaturalCycleProof(proof, { kind, worker, startedAt, completedAt, clean = true }) {
+  const hex = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+  const time = value => typeof value === "string" && Number.isFinite(Date.parse(value));
+  assert(proof?.version === 1 && proof.kind === kind && proof.workerStartedAt === worker &&
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(proof.runId), "Natural cycle identity unverified");
+  assert(Number.isSafeInteger(proof.sequence) && proof.sequence > 0 &&
+    [proof.pages, proof.visited, proof.inventory?.count, proof.failureCount].every(integer) &&
+    [proof.inventory?.digest, proof.inventory?.scope, proof.visitedSha256, proof.boundarySha256, proof.failureSha256].every(hex), "Natural cycle coverage missing");
+  assert(time(proof.startedAt) && time(proof.completedAt) && Date.parse(startedAt) <= Date.parse(proof.startedAt) &&
+    Date.parse(proof.startedAt) <= Date.parse(proof.completedAt) && Date.parse(proof.completedAt) <= Date.parse(completedAt), "Natural cycle outside execution window");
+  assert(proof.result && typeof proof.result === "object", "Natural cycle aggregate missing");
+  if (clean) assert(proof.pages > 0 && proof.scopeStable === true && proof.coverageComplete === true && proof.inventory.count === proof.visited &&
+    proof.inventory.digest === proof.visitedSha256 && proof.failureCount === 0, "Natural cycle incomplete or failed");
+  return proof;
+}
 export async function runNativeCaptureE2e({ target, identity, trigger, request, save, verifyAdditional, profile, expectedWorkerStartedAt, deadlineMs = 120000, executionId = randomUUID() }) {
   const scoped = profile === TARGET_WITH_PRETRANSITION_HOLDS;
   assert(profile === undefined || profile === "full" || scoped, "Unsupported native verification profile");
@@ -36,6 +51,7 @@ export async function runNativeCaptureE2e({ target, identity, trigger, request, 
     const result = await bounded(work, operationDeadline, name); record.stages[name] = { ...record.stages[name], status: "passed", completedAt: new Date().toISOString(), result }; return result;
   };
   let workerIdentity;
+  let initialNaturalCycles;
   const checkWorker = response => {
     assert.equal(response.status, 200);
     const worker = response.body?.nativeCapture?.batch?.workerStartedAt;
@@ -43,7 +59,10 @@ export async function runNativeCaptureE2e({ target, identity, trigger, request, 
     if (expectedWorkerStartedAt !== undefined) assert.equal(worker, expectedWorkerStartedAt, "Worker restarted since the native preflight");
     if (workerIdentity === undefined) { workerIdentity = worker; record.workerIdentity = worker; }
     else assert.equal(worker, workerIdentity, "Worker restarted during this execution");
-    record.workerChecks ??= []; record.workerChecks.push({ at: new Date().toISOString(), worker });
+    record.workerChecks ??= [];
+    const check = { at: new Date().toISOString(), worker };
+    if (record.workerChecks.length < 64) record.workerChecks.push(check); else record.workerChecks[63] = check;
+    if (scoped && initialNaturalCycles === undefined) initialNaturalCycles = structuredClone(response.body?.nativeCapture?.naturalCycles);
     return response;
   };
   const observeWorker = async () => checkWorker(await bounded(() => request("status?nativeLimit=100", undefined, { signal: controller.signal }), operationDeadline, "worker status"));
@@ -91,6 +110,30 @@ export async function runNativeCaptureE2e({ target, identity, trigger, request, 
     assert(value && typeof value === "object" && value.disabled !== true, "disabled/missing pipeline");
     assert.equal(value.unknown, 0); assert.deepEqual(value.failures, []);
   };
+  const observeNaturalCycle = async kind => {
+    assert(initialNaturalCycles?.version === 1 && initialNaturalCycles.workerStartedAt === workerIdentity &&
+      integer(initialNaturalCycles.sequence?.[kind]), "Natural cycle observer unavailable");
+    let observed = initialNaturalCycles.sequence[kind];
+    for (;;) {
+      const response = await observeWorker(), state = response.body?.nativeCapture?.naturalCycles;
+      assert(state?.version === 1 && state.workerStartedAt === workerIdentity && Array.isArray(state.proofs) && state.proofs.length <= 16 &&
+        integer(state.sequence?.[kind]) && state.sequence[kind] >= observed, "Natural cycle observer changed");
+      const proofs = state.proofs.filter(proof => proof.kind === kind && proof.sequence >= observed).sort((a, b) => a.sequence - b.sequence);
+      assert(new Set(proofs.map(proof => proof.sequence)).size === proofs.length &&
+        new Set(proofs.map(proof => proof.runId)).size === proofs.length, "Duplicate natural cycle history");
+      const eligible = proofs.filter(proof => Date.parse(proof.startedAt) >= Date.parse(record.startedAt));
+      if (eligible.length) {
+        const proof = eligible[0];
+        assert(proof.sequence <= observed + 1, "Natural cycle history gap");
+        verifyNaturalCycleProof(proof, { kind, worker: workerIdentity, startedAt: record.startedAt, completedAt: new Date().toISOString(), clean: false });
+        return { ...structuredClone(proof.result), naturalCycleProof: structuredClone(proof) };
+      }
+      if (state.sequence[kind] > observed + 1) throw Error("Natural cycle history gap");
+      for (const proof of proofs) if (Date.parse(proof.startedAt) < Date.parse(record.startedAt)) observed = Math.max(observed, proof.sequence);
+      assert(Date.now() < operationDeadline, "Natural cycle observation deadline exceeded");
+      await new Promise(resolve => setTimeout(resolve, Math.min(5000, Math.max(1, operationDeadline - Date.now()))));
+    }
+  };
   try {
     await step("worker-start", observeWorker);
     await step("capture", async () => {
@@ -107,10 +150,12 @@ export async function runNativeCaptureE2e({ target, identity, trigger, request, 
       if (value.discovery.failures !== undefined) assert.deepEqual(value.discovery.failures, []);
     };
     if (scoped) {
-      await scopedGlobalStep("discovery", () => trigger("mem::codex-source-discover", {}, { signal: controller.signal }), value => {
+      await scopedGlobalStep("discovery", () => observeNaturalCycle("discovery"), value => {
+        verifyNaturalCycleProof(value.naturalCycleProof, { kind: "discovery", worker: workerIdentity, startedAt: record.startedAt, completedAt: new Date().toISOString() });
         checkDiscovery(value); assert.equal(value.cycleComplete, true, "Global discovery cycle incomplete");
       });
-      await scopedGlobalStep("drain", () => trigger("mem::codex-source-drain", {}, { signal: controller.signal }), value => {
+      await scopedGlobalStep("drain", () => observeNaturalCycle("capture"), value => {
+        verifyNaturalCycleProof(value.naturalCycleProof, { kind: "capture", worker: workerIdentity, startedAt: record.startedAt, completedAt: new Date().toISOString() });
         checkDrain(value); assert.equal(value.captureCycleComplete, true, "Global capture cycle incomplete");
       });
     } else {

@@ -8,6 +8,7 @@ import { validateCodexSourceHolds } from "../replay/codex-source-hold.js";
 import { unresolvedCodexCapture } from "../replay/codex-unresolved-capture.js";
 import { localQwenBackgroundDeferral } from "../providers/local-qwen-lifecycle.js";
 import { projectCodexClassificationInput, type CodexClassificationInput } from "./codex-source-index.js";
+import type { NaturalCycleTracker } from "./codex-natural-cycle.js";
 
 export const sourceUnavailable = (session: Session) => session.codexNativeCapture?.status === "unknown" &&
   session.codexNativeCapture.issue === "native_source_missing";
@@ -61,6 +62,7 @@ export interface NativeCaptureIssue {
   reason: string; observedAt: string | null; record?: { ordinal: number; byteOffset: number; recordType?: string; payloadType?: string; itemType?: string }; action?: "update_adapter_and_retry_saved_cursor";
 }
 export interface NativeCaptureReport {
+  naturalCycles?: ReturnType<NaturalCycleTracker["snapshot"]>;
   readOnly: true; readAt: string; status: "checking" | "attention" | "unavailable" | "disabled";
   complete: boolean; components: { unknownSessions: number; reconciliationSessions: number; failureSessions: number } | null;
   uniqueSessionCount: number | null; uniqueEventCount: number | null; issueCount: number | null;
@@ -216,6 +218,7 @@ export async function readCodexSourceStatus(kv: StateKV, owner: string, options:
 }
 
 export function attachCodexCaptureBatch(report: NativeCaptureReport, scheduler: unknown): NativeCaptureReport {
+  const naturalCycles = (scheduler as { naturalCycles?: ReturnType<NaturalCycleTracker["snapshot"]> } | null)?.naturalCycles;
   const snapshot = (scheduler as { captureSnapshot?: Record<string, unknown> } | null)?.captureSnapshot;
   const raw = snapshot?.components as Record<string, unknown> | undefined;
   const components = raw && [raw.unknownSessions, raw.reconciliationSessions, raw.batchFailureEvents]
@@ -254,7 +257,7 @@ export function attachCodexCaptureBatch(report: NativeCaptureReport, scheduler: 
       nextOffset: Number.isSafeInteger(rawPipeline.nextOffset) && Number(rawPipeline.nextOffset) >= 0 ? rawPipeline.nextOffset : null,
     };
   }
-  return { ...report, ...(pipeline ? { pipeline } : {}), batch: {
+  return { ...report, ...(naturalCycles ? { naturalCycles: structuredClone(naturalCycles) } : {}), ...(pipeline ? { pipeline } : {}), batch: {
     observedAt: typeof snapshot?.observedAt === "string" && Number.isFinite(Date.parse(snapshot.observedAt)) ? snapshot.observedAt : null,
     workerStartedAt: typeof snapshot?.workerStartedAt === "string" && Number.isFinite(Date.parse(snapshot.workerStartedAt)) ? snapshot.workerStartedAt : null,
     lastCycleCompletedAt: typeof snapshot?.lastCycleCompletedAt === "string" && Number.isFinite(Date.parse(snapshot.lastCycleCompletedAt)) ? snapshot.lastCycleCompletedAt : null,

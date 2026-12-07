@@ -1,6 +1,6 @@
 # AgentMemory for Codex on Windows
 
-**Windows candidate: preview.21 / r305** (`0.1.0-preview.21`), for upstream AgentMemory 0.9.34 and data contract 5. The versioned Release will identify source, CI and matching assets after publication. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [English overview](../../README.md) · [한국어](../../READMEs/README.ko-KR.md) · [日本語](../../READMEs/README.ja-JP.md)
+**Windows candidate: preview.21 / r306** (`0.1.0-preview.21`), for upstream AgentMemory 0.9.34 and data contract 5. The versioned Release will identify source, CI and matching assets after publication. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [English overview](../../README.md) · [한국어](../../READMEs/README.ko-KR.md) · [日本語](../../READMEs/README.ja-JP.md)
 
 **For a published installer**, preview.19 / r269 is the latest published Windows preview. Its upstream compatibility is 0.9.30. Use the ZIP, launcher TGZ, descriptor and checksums attached to its fixed Release and the instructions at that tag. Its source, CI and qualification are recorded separately from follow-up documentation. [Published Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [Tagged launcher guide](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md) · [r269 validation and limitations](../../docs/PREVIEW_19.md)
 
@@ -377,7 +377,7 @@ The current [upstream source identity](../../upstream-source.json) is AgentMemor
 
 ## Preview scope
 
-The preview.21 candidate uses downstream version `0.1.0-preview.21`, upstream compatibility `0.9.34`, data contract 5 and runtime revision `r305`. The builder names the output with the downstream version and identifies the runtime separately by compatibility version and revision. Use `-ReleaseRevision r305` for this candidate. The preceding public release is preview.19 / r269. Private preview.20 / r293 identifies the managed predecessor.
+The preview.21 candidate uses downstream version `0.1.0-preview.21`, upstream compatibility `0.9.34`, data contract 5 and runtime revision `r306`. The builder names the output with the downstream version and identifies the runtime separately by compatibility version and revision. Use `-ReleaseRevision r306` for this candidate. The preceding public release is preview.19 / r269. Private preview.20 / r293 identifies the managed predecessor.
 - Native Windows and Codex are the supported downstream host profile.
 - Existing versioned runtime directories are preserved. Build changed contents
   with a fresh internal revision before cutover; the installer refuses a
@@ -3543,6 +3543,8 @@ and the actual wrapper `process_outcome`. It does not accept caller-provided
 Windows tokens, normalized issue arrays or a target PASS label.
 Search text stays in the native input; a legacy explicit configuration query
 must still match the authenticated event and search digests.
+
+During scoped verification, r306 waits for the scheduler to finish a discovery cycle and a capture cycle that both started during the verification window. The worker records page continuity, a digest of the ordered session IDs visited, and failures across the cycle. If an earlier page failed, the failure remains visible when the final page succeeds. A missing page or a worker change also prevents that cycle from qualifying the release. The checks on the selected conversation, its recall hook and its graph links remain separate.
 
 Current producers can close this profile only when the complete current capture
 and discovery scopes have no issues and the server-wide managed-session

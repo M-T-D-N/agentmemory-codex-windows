@@ -6,11 +6,15 @@ import {join} from 'node:path';
 import {powershellEnvironment} from '../npm/cli.mjs';
 import {make} from './fixtures/scoped-native-synthetic.mjs';
 import {verifyKnownHoldNativeScopeFiles,KnownHoldEvidenceHold} from '../verification/distribution-qualification.mjs';
+import {naturalProof} from './fixtures/natural-cycle-synthetic.mjs';
 const moduleURL=new URL('../verification/distribution-qualification.mjs',import.meta.url);
 function clearCurrent(x){
   for(const name of ['discovery','drain','status']){x.native.stages[name].status='passed';delete x.native.stages[name].error;}
   x.native.stages.discovery.result={unknown:0,failures:[],reconcileRequired:0,reconciliation:[],cycleComplete:true};
   x.native.stages.drain.result={unknown:0,failures:[],captureUnknown:0,requiresReconciliation:0,graphFailures:0,discovery:{unknown:0,reconcileRequired:0},captureCycleComplete:true};
+  for (const [kind,stage] of [['discovery',x.native.stages.discovery],['capture',x.native.stages.drain]]) {
+    stage.result.naturalCycleProof=naturalProof(kind,stage.result,{worker:x.native.workerIdentity,startedAt:stage.startedAt,completedAt:stage.completedAt});
+  }
   x.native.stages.status.result={problems:[],nativeCapture:{readOnly:true,readAt:x.native.stages.status.startedAt,complete:true,issueCount:0,issues:[],nextOffset:null,uniqueSessionCount:0,uniqueEventCount:0,
     components:{unknownSessions:0,reconciliationSessions:0,failureSessions:0},
     currentGraph:{scope:'current_canonical_managed_sessions',project:null,complete:true,sessionCount:8,failureSessions:0,heldTransportHistorySessions:2,deferredSessions:3},
@@ -30,9 +34,14 @@ for(const [name,change,code]of[
   ['drain snapshot observed after status completed',x=>{x.native.stages.status.result.nativeCapture.batch.observedAt='2099-01-01T00:00:00Z';},'KNOWN_HOLD_COLLECTION_CYCLE_UNVERIFIED'],
   ['capture cycle ended after status completed',x=>{x.native.stages.status.result.nativeCapture.batch.lastCycleCompletedAt='2099-01-01T00:00:00Z';},'KNOWN_HOLD_COLLECTION_CYCLE_UNVERIFIED'],
   ['unreported historical drain failure',x=>{x.native.stages.status.result.nativeCapture.pipeline.graphFailures=1;},'KNOWN_HOLD_UNMAPPED_CURRENT_DIAGNOSTIC'],
+  ['missing natural coverage',x=>{delete x.native.stages.discovery.result.naturalCycleProof;},'KNOWN_HOLD_NATURAL_CYCLE_UNVERIFIED'],
+  ['natural earlier page failure',x=>{x.native.stages.discovery.result.naturalCycleProof.failureCount=1;},'KNOWN_HOLD_NATURAL_CYCLE_UNVERIFIED'],
+  ['natural missing page',x=>{x.native.stages.drain.result.naturalCycleProof.visited--;},'KNOWN_HOLD_NATURAL_CYCLE_UNVERIFIED'],
+  ['natural old cycle',x=>{x.native.stages.discovery.result.naturalCycleProof.startedAt='2026-01-01T00:00:00Z';},'KNOWN_HOLD_NATURAL_CYCLE_UNVERIFIED'],
+  ['natural other worker',x=>{x.native.stages.drain.result.naturalCycleProof.workerStartedAt='2026-01-01T00:00:00Z';},'KNOWN_HOLD_NATURAL_CYCLE_UNVERIFIED'],
 ])test('rejects '+name,async t=>{const x=await make(t,x=>{clearCurrent(x);change(x);});await assert.rejects(verifyKnownHoldNativeScopeFiles(x.input),e=>e instanceof KnownHoldEvidenceHold&&e.code===code);});
 test('public scope selects fields instead of serializing private graph/result extras',async t=>{
-  const x=await make(t,x=>{clearCurrent(x);x.native.stages.status.result.nativeCapture.currentGraph.privatePath='PRIVATE_PATH_SENTINEL';x.native.stages.discovery.result.privateDiagnostic='PRIVATE_DIAGNOSTIC_SENTINEL';});
+  const x=await make(t,x=>{clearCurrent(x);x.native.stages.status.result.nativeCapture.currentGraph.privatePath='PRIVATE_PATH_SENTINEL';x.native.stages.discovery.result.privateDiagnostic='PRIVATE_DIAGNOSTIC_SENTINEL';x.native.stages.discovery.result.naturalCycleProof.result.privateDiagnostic='PRIVATE_DIAGNOSTIC_SENTINEL';});
   const checked=await verifyKnownHoldNativeScopeFiles(x.input);assert(!JSON.stringify(checked).includes('PRIVATE_'));
   assert.deepEqual(Object.keys(checked.current_graph).sort(),['scope','project','complete','sessionCount','failureSessions','heldTransportHistorySessions','deferredSessions'].sort());
   for(const stage of checked.global_stages)assert(Object.keys(stage).every(key=>['stage','status','resultSha256','errorSha256'].includes(key)));

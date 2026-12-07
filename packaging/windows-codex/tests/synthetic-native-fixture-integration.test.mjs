@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { runNativeOperatingE2e, runSyntheticNativeOperatingE2e } from "../verification/native-operating-e2e.mjs";
 import { createNativeFixtureStateReader } from "../verification/native-fixture-state.mjs";
+import { naturalProof } from "./fixtures/natural-cycle-synthetic.mjs";
 const hash = value => createHash("sha256").update(value).digest("hex");
 const clone = value => structuredClone(value);
 function assertNoAuthFingerprints(value) {
@@ -214,7 +215,7 @@ test("scoped operating entry checks the natural original and the matching local 
   for (const fault of ["wrong app user", "other user text", "wrong recall root", "different recall reader", "unissued recall", null, "matching configured query", "different configured query", "missing execution", "empty execution", "remote engine", "remote API", "remote baseline", "different local engine", "different local REST", "different selection", "different baseline", "later baseline", "protected archive changed", "graph pending", "missing analyzer", "partial coverage", "last excerpt", "wrong provider", "array model", "wrong fingerprint", "different observation", "late audit", "different extraction", "changed worker", "replaced extraction"]) {
     await t.test(fault ?? "matching event", async t => {
       const firstRun = "00000000-0000-4000-8000-000000000011", otherRun = "00000000-0000-4000-8000-000000000012";
-      let dispatched = false, statusCalls = 0;
+      let dispatched = false, statusCalls = 0, naturalStartedAt;
       const s = scenario({ ambient: true, resultRow(result) {
         result.extractionRunId = fault === "replaced extraction" && dispatched ? otherRun : firstRun;
         if (fault === "partial coverage") result.coverage.nextOffset--;
@@ -289,6 +290,16 @@ test("scoped operating entry checks the natural original and the matching local 
         const path = new URL(url).pathname;
         if (path.endsWith("/status") && ++statusCalls === 1 && fault === "changed worker") {
           return Response.json({ nativeCapture: { batch: { workerStartedAt: "2025-12-31T23:59:59Z" } } });
+        }
+        if (path.endsWith("/status")) {
+          const response=await fetchFixture(String(url),init), body=await response.json();
+          if(dispatched) naturalStartedAt??=new Date().toISOString();
+          const discovery={unknown:0,failures:[],reconcileRequired:0,reconciliation:[],cycleComplete:true};
+          const capture={unknown:0,failures:[],captureUnknown:0,requiresReconciliation:0,graphFailures:0,discovery:{unknown:0,reconcileRequired:0,failures:[]},captureCycleComplete:true};
+          body.nativeCapture.naturalCycles={version:1,workerStartedAt:body.nativeCapture.batch.workerStartedAt,
+            sequence:{discovery:dispatched?1:0,capture:dispatched?1:0},proofs:dispatched?[
+              naturalProof("discovery",discovery,{startedAt:naturalStartedAt}),naturalProof("capture",capture,{startedAt:naturalStartedAt})]:[]};
+          return Response.json(body);
         }
         if (path.endsWith("/sessions")) return Response.json({ total: 1, sessions: [{ id: config.sessionId, project: config.project, agentId }] });
         if (path.endsWith("/observations")) return Response.json({ observations: [fresh] });

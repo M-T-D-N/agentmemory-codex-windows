@@ -3,7 +3,8 @@ import test from "node:test";
 import { createHash } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
 import { createNativeDispatchBudget, validateNativeFixture, NativeDispatchBudgetError } from "../verification/native-dispatch-budget.mjs";
-import { runNativeCaptureE2e } from "../verification/native-capture-e2e.mjs";
+import { runNativeCaptureE2e, verifyNaturalCycleProof } from "../verification/native-capture-e2e.mjs";
+import { naturalProof } from "./fixtures/natural-cycle-synthetic.mjs";
 
 const limits = { capture: 9, discover: 10, drain: 10, status: 64, graph: 8, search: 1 };
 function config() {
@@ -170,7 +171,7 @@ test("stopped instance has no reset and never dispatches", async () => {
 function nativeScenario(options = {}) {
   const cfg = config(); cfg.deadlineMs = 10000;
   const narrative = "Synthetic native fixture text", target = { project: cfg.fixture.project, sessionId: cfg.fixture.sessionId, observationId: "obs_synthetic", sourceKey: "source_synthetic", query: cfg.fixture.query, narrativeDigest: createHash("sha256").update(JSON.stringify(narrative)).digest("hex") };
-  let statusCalls = 0; const saved = [];
+  let statusCalls = 0, naturalStartedAt; const saved = [];
   const h = harness({ config: cfg, trigger(id) {
     if (options.hang && id.endsWith("capture")) return new Promise(() => {});
     if (id.endsWith("capture")) return { sessionId: options.badCapture ? "wrong" : target.sessionId, status: "caught_up", bytesReadThrough: 10, snapshotBytes: 10, issue: null, sourceHoldCount: 0, unresolvedCaptureCount: 0, indexPending: false, inserted: 0, captured: 0 };
@@ -181,7 +182,16 @@ function nativeScenario(options = {}) {
     }
     return options.drain ?? { unknown: 0, failures: [], captureUnknown: 0, requiresReconciliation: 0, graphFailures: 0, discovery: { disabled: false, unknown: 0, reconcileRequired: 0, failures: [] }, captureCycleComplete: true };
   }, request(route) {
-    if (route.startsWith("status")) { statusCalls++; return { status: 200, body: { problems: options.problems ?? [], nativeCapture: { issueCount: options.issueCount ?? 0, batch: { workerStartedAt: options.workerChange && statusCalls > 1 || options.workerChangeAt && statusCalls >= options.workerChangeAt ? "2099-01-01T00:00:00Z" : "2026-01-01T00:00:00Z", freshness: "current", cycleComplete: true, observedAt: new Date(Date.now() + 1000).toISOString() } } } }; }
+    if (route.startsWith("status")) {
+      statusCalls++; naturalStartedAt ??= new Date().toISOString();
+      if (options.profile && statusCalls >= 3 && options.discoveryThrows) throw Error("synthetic discovery transport failure");
+      if (options.profile && statusCalls >= 3 && options.hangDiscovery) return new Promise(() => {});
+      const discovery = options.discovery ?? { unknown: 0, failures: [], reconcileRequired: 0, reconciliation: [], cycleComplete: true };
+      const drain = options.drain ?? { unknown: 0, failures: [], captureUnknown: 0, requiresReconciliation: 0, graphFailures: 0, discovery: { unknown: 0, reconcileRequired: 0, failures: [] }, captureCycleComplete: true };
+      const naturalCycles = { version: 1, workerStartedAt: "2026-01-01T00:00:00Z", sequence: { discovery: statusCalls > 1 ? 1 : 0, capture: statusCalls > 1 ? 1 : 0 }, proofs: statusCalls > 1 ? [naturalProof("discovery", discovery, { startedAt: naturalStartedAt }), naturalProof("capture", drain, { startedAt: naturalStartedAt })] : [] };
+      options.editNaturalCycles?.(naturalCycles,statusCalls);
+      return { status: 200, body: { problems: options.problems ?? [], nativeCapture: { naturalCycles, issueCount: options.issueCount ?? 0, batch: { workerStartedAt: options.workerChange && statusCalls > 1 || options.workerChangeAt && statusCalls >= options.workerChangeAt ? "2099-01-01T00:00:00Z" : "2026-01-01T00:00:00Z", freshness: "current", cycleComplete: true, observedAt: new Date(Date.now() + 1000).toISOString() } } } };
+    }
     if (route === "search") return { status: 200, body: { results: options.badSearch ? [] : [{ project: target.project, sessionId: target.sessionId, observation: { id: target.observationId, project: target.project, sessionId: target.sessionId, codexSource: { key: options.badSourceKey ? "wrong-source" : target.sourceKey }, narrative: options.badNarrative ? "changed text" : narrative } }] } };
     return { status: 200, body: { nodes: [{ id: "node_synthetic" }] } };
   } });
@@ -242,12 +252,12 @@ test("explicit scoped execution preserves failed global outputs while actually v
   assert.equal(result.targetVerified, true);
   for (const name of ["worker-start", "capture", "search", "qualification"]) assert.equal(result.stages[name].status, "passed");
   for (const name of ["discovery", "drain", "status"]) assert.equal(result.stages[name].status, "failed");
-  assert.deepEqual(result.stages.discovery.result, discovery); assert.deepEqual(result.stages.drain.result, drain);
+  assert.deepEqual(result.stages.discovery.result.naturalCycleProof.result, discovery); assert.deepEqual(result.stages.drain.result.naturalCycleProof.result, drain);
   assert.deepEqual(result.stages.status.result.problems, problems); assert.equal(result.stages.status.result.nativeCapture.issueCount, 1);
-  assert.equal(s.h.boundary.snapshot().counts.discover, 1); assert.equal(s.h.boundary.snapshot().counts.drain, 1);
+  assert.equal(s.h.boundary.snapshot().counts.discover, 0); assert.equal(s.h.boundary.snapshot().counts.drain, 0);
   assert.equal(s.h.boundary.snapshot().counts.search, 1); assert.equal(s.h.boundary.snapshot().counts.graph, 1);
   assert.equal(s.saved.length, 1); assert.equal(s.saved[0].success, false); assert.equal(s.saved[0].verificationPassed, true);
-  assert.deepEqual(s.saved[0].stages.discovery.result, discovery);
+  assert.deepEqual(s.saved[0].stages.discovery.result.naturalCycleProof.result, discovery);
 });
 
 for (const profile of [undefined, "full"]) test("default/full discovery failure still stops before search and qualification: " + profile, async () => {
@@ -261,7 +271,7 @@ test("an incomplete scoped global cycle stays failed and is not repeated or rela
   const s = scopedScenario({ discovery: { unknown: 0, failures: [], reconcileRequired: 0, reconciliation: [], cycleComplete: false } });
   const result = await s.run();
   assert.equal(result.stages.discovery.status, "failed"); assert.equal(result.stages.discovery.result.cycleComplete, false);
-  assert.equal(s.h.boundary.snapshot().counts.discover, 1); assert.equal(result.targetVerified, true);
+  assert.equal(s.h.boundary.snapshot().counts.discover, 0); assert.equal(s.h.boundary.snapshot().counts.drain, 0); assert.equal(result.targetVerified, true);
 });
 
 for (const [option, stage] of [["badCapture", "capture"], ["badSearch", "search"], ["badSourceKey", "search"],
@@ -307,4 +317,34 @@ for (const options of [{ noQualification: true }, { emptyTarget: true }, { ident
 test("scoped target proof still requires execution-bound storage acknowledgment", async () => {
   const s = scopedScenario({ badAcknowledgment: true });
   await assert.rejects(s.run(), error => error.result.success === false && error.result.targetVerified === true && error.result.storageState === "unconfirmed");
+});
+
+for (const [name,edit] of [
+  ["missing coverage",p=>{p.visited--;}], ["duplicate coverage",p=>{p.visited++;}],
+  ["intermediate failure",p=>{p.failureCount=1;}], ["restart",p=>{p.workerStartedAt="2026-01-02T00:00:00Z";}],
+  ["outside execution",p=>{p.startedAt="2025-12-31T00:00:00Z";}],
+]) test("natural proof refuses " + name,()=>{
+  const proof=naturalProof("discovery",{}), now=new Date().toISOString(); edit(proof);
+  assert.throws(()=>verifyNaturalCycleProof(proof,{kind:"discovery",worker:"2026-01-01T00:00:00Z",startedAt:"2026-01-01T00:00:00Z",completedAt:now}));
+});
+
+test("scoped observation retains the first failed natural cycle and never selects a later success",async()=>{
+  const s=scopedScenario({editNaturalCycles(state,n){
+    if(n<2)return;
+    const first=state.proofs[0]; first.failureCount=1;
+    const later=structuredClone(first);later.failureCount=0;later.sequence=2;later.runId="33333333-3333-4333-8333-333333333333";
+    state.proofs.push(later);state.sequence.discovery=2;
+  }});
+  const record=await s.run();
+  assert.equal(record.stages.discovery.status,"failed");assert.equal(record.stages.discovery.result.naturalCycleProof.sequence,1);
+  assert.equal(record.stages.discovery.result.naturalCycleProof.failureCount,1);
+  assert.equal(s.h.boundary.snapshot().counts.discover,0);assert.equal(s.h.boundary.snapshot().counts.drain,0);
+});
+for(const mode of ["gap","duplicate"])test("scoped observation refuses natural history "+mode,async()=>{
+  const s=scopedScenario({editNaturalCycles(state,n){if(n<2)return;
+    if(mode==="gap"){state.proofs[0].sequence=2;state.sequence.discovery=2;}
+    else state.proofs.push(structuredClone(state.proofs[0]));
+  }});
+  await assert.rejects(s.run(),error=>error.result.failedStage==="discovery"&&/history/.test(error.result.error));
+  assert.equal(s.h.boundary.snapshot().counts.discover,0);assert.equal(s.h.boundary.snapshot().counts.drain,0);
 });

@@ -6,6 +6,7 @@ import { resolve, relative, isAbsolute, join, sep, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { consumeNativeEvidence } from './native-evidence-store.mjs';
 import { verifyNativeSourceEvidenceFiles } from './native-source-evidence.mjs';
+import { verifyNaturalCycleProof } from './native-capture-e2e.mjs';
 import {createPreStartCopyFailureInstaller,fixedCopyFailure,verifyFixedCopyFailureOutcome} from './windows-fixed-copy-failure.mjs';
 
 export const hash = value => createHash('sha256').update(value).digest('hex');
@@ -848,6 +849,13 @@ export async function verifyKnownHoldNativeScopeFiles(input) {
   if (!batch || batch.scope !== 'latest_drain' || batch.freshness !== 'current' || batch.workerStartedAt !== native.workerIdentity ||
       !measuredDuringRun(batch.observedAt) || !measuredDuringRun(batch.lastCycleCompletedAt)) knownHold('KNOWN_HOLD_COLLECTION_CYCLE_UNVERIFIED');
   const discovery = native.stages.discovery.result, drain = native.stages.drain.result;
+  try {
+    for (const [kind, stage] of [['discovery', native.stages.discovery], ['capture', native.stages.drain]]) {
+      verifyNaturalCycleProof(stage.result?.naturalCycleProof, { kind, worker: native.workerIdentity, startedAt: native.startedAt, completedAt: stage.completedAt });
+      const aggregate = { ...stage.result }; delete aggregate.naturalCycleProof;
+      assert.deepEqual(aggregate, stage.result.naturalCycleProof.result, 'Natural cycle aggregate changed');
+    }
+  } catch { knownHold('KNOWN_HOLD_NATURAL_CYCLE_UNVERIFIED'); }
   const clean = value => value && value.disabled !== true && knownZero(value.unknown) && Array.isArray(value.failures) && value.failures.length === 0;
   if (!clean(discovery) || !knownZero(discovery.reconcileRequired) || !Array.isArray(discovery.reconciliation) || discovery.reconciliation.length !== 0 || discovery.cycleComplete !== true)
     knownHold('KNOWN_HOLD_DISCOVERY_EXECUTION_NOT_CLOSED');

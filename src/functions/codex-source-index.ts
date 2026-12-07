@@ -5,6 +5,7 @@ import { lstat, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
+import { cycleDigest, type CycleInventory } from "./codex-natural-cycle.js";
 import type { Session } from "../types.js";
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
@@ -140,7 +141,7 @@ async function classifyIndexedThread(row: Record<string, unknown>, root: string,
   } catch (error) { throwIfNativeSourceStopping(signal); return classified; }
 }
 
-type CodexThreadIndexInput = { afterId?: string; sessionId?: string; limit?: number; signal?: AbortSignal; metadataOnly?: boolean; collectionScope?: boolean };
+type CodexThreadIndexInput = { afterId?: string; sessionId?: string; limit?: number; signal?: AbortSignal; metadataOnly?: boolean; collectionScope?: boolean; idsOnly?: boolean };
 
 async function readCodexThreadIndexRows(sourceRoot: string, input: CodexThreadIndexInput) {
   throwIfNativeSourceStopping(input.signal);
@@ -188,10 +189,11 @@ async function readCodexThreadIndexRows(sourceRoot: string, input: CodexThreadIn
         columns.some(column => column.name !== "id" && column.pk !== 0)) throw Error("Unsupported Codex thread index identity schema");
     const hasEvidenceColumns = !input.metadataOnly && ["has_user_event", "tokens_used", "first_user_message"].every(name => columns.some(column => column.name === name));
     const evidence = hasEvidenceColumns ? ", CASE WHEN has_user_event = 0 AND tokens_used = 0 AND first_user_message = '' THEN 0 WHEN has_user_event = 1 OR tokens_used > 0 OR length(first_user_message) > 0 THEN 1 ELSE NULL END AS has_conversation_evidence" : "";
+    const projection = input.idsOnly ? "id" : "id, rollout_path, cwd, source, thread_source, created_at_ms, updated_at_ms, archived" + evidence;
     rows = input.sessionId !== undefined
-      ? db.prepare("SELECT id, rollout_path, cwd, source, thread_source, created_at_ms, updated_at_ms, archived" + evidence +
+      ? db.prepare("SELECT " + projection +
           " FROM threads WHERE id = ? ORDER BY id LIMIT ?").all(input.sessionId, limit + 1)
-      : db.prepare(`SELECT id, rollout_path, cwd, source, thread_source, created_at_ms, updated_at_ms, archived${evidence}
+      : db.prepare(`SELECT ${projection}
       FROM threads WHERE (? IS NULL OR id > ?) ORDER BY id LIMIT ?`)
       .all(input.afterId ?? null, input.afterId ?? null, limit + 1);
   } finally { db.close(); }
@@ -246,6 +248,18 @@ export async function readCodexThreadIndex(sourceRoot: string, input: CodexThrea
   }
   return { version: 5 as const, checkedAt: new Date().toISOString(), entries,
     nextAfterId: hasMore ? entries.at(-1)!.sessionId : null };
+}
+
+export async function readCodexThreadIndexInventory(sourceRoot: string, scope: string, signal?: AbortSignal): Promise<CycleInventory> {
+  const hash = createHash("sha256"); let count = 0, afterId: string | undefined;
+  for (;;) {
+    const { rows, limit } = await readCodexThreadIndexRows(sourceRoot, { afterId, limit: 500, metadataOnly: true, idsOnly: true, signal });
+    for (const row of rows.slice(0, limit)) {
+      if (!identifier(row.id) || afterId !== undefined && row.id <= afterId) throw Error("Invalid natural cycle index order");
+      afterId = row.id; hash.update(JSON.stringify(row.id) + "\n"); count++;
+    }
+    if (rows.length <= limit) return { count, digest: hash.digest("hex"), scope: cycleDigest(scope) };
+  }
 }
 
 export const SOURCE_INDEX_CWD_MISMATCH_REASON = "native_source_index_cwd_mismatch";

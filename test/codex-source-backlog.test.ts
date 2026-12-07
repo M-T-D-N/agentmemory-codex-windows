@@ -406,7 +406,7 @@ describe("bounded native source backlog", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(scheduler.requestPromptCapture({ project: "p", sessionId: "s", promptTurnId: "turn" })).toBe(true);
       await vi.advanceTimersByTimeAsync(100);
-      expect(sdk.trigger).toHaveBeenCalledWith({ function_id: "mem::codex-source-drain", payload: { continueCapture: true } });
+      expect(sdk.trigger).toHaveBeenCalledWith({ function_id: "mem::codex-source-drain", payload: { continueCapture: true, naturalCycleToken: expect.any(String) } });
       expect(scheduler.status().pendingPromptCaptures).toBe(1);
       sdk.trigger.mockResolvedValueOnce({ promptCaptured: true, status: "caught_up" });
       await vi.advanceTimersByTimeAsync(150);

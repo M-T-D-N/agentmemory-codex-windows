@@ -9,7 +9,8 @@ import { sessionLifecycleLockKey } from "./session-lifecycle.js";
 import { isExcludedCodexAmbientSession } from "./observation-visibility.js";
 import { logger } from "../logger.js";
 import { localQwenBackgroundDeferral } from "../providers/local-qwen-lifecycle.js";
-import { iterateCodexThreadIndex, lookupCodexSourceIndex, readCodexThreadIndex, projectCodexClassificationInput, isCodexNonTextScope, type CodexClassificationInput } from "./codex-source-index.js";
+import { iterateCodexThreadIndex, lookupCodexSourceIndex, readCodexThreadIndex, readCodexThreadIndexInventory, projectCodexClassificationInput, isCodexNonTextScope, type CodexClassificationInput } from "./codex-source-index.js";
+import { cycleInventory, naturalCycleTracker } from "./codex-natural-cycle.js";
 import { discoverCodexSession, existingCodexDiscoveryStatus } from "./codex-source-discovery.js";
 import { projectFor, readProjectRegistry } from "../../packaging/windows-codex/hooks/codex-project.mjs";
 import { readArchiveVisibility } from "./archive.js";
@@ -39,7 +40,26 @@ export function codexDiscoveryFailureReason(error: unknown): string {
 }
 
 export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId: () => string, lifecycle = new NativeSourceLifecycle()) {
+  const cycles = naturalCycleTracker(sdk);
+  const eligibleCapture = (sessions: Session[]) => sessions.filter(session => session.codexNativeCapture?.metadataIntent === undefined &&
+    typeof session.id === "string" && session.id.trim() === session.id && session.id !== "*" && session.id.length > 0 && session.id.length <= 512 &&
+    typeof session.project === "string" && session.project.trim() === session.project && session.project !== "*" && session.project.length > 0 && session.project.length <= 512 &&
+    session.codexNativeCapture !== undefined && [1, 2].includes(session.codexNativeCapture.version) && session.codexNativeCapture.cursor &&
+    ["pending", "caught_up", "caught_up_with_holds", "unknown"].includes(session.codexNativeCapture.status) &&
+    (session.codexNativeCapture.checkedAt === undefined || typeof session.codexNativeCapture.checkedAt === "string" && Number.isFinite(Date.parse(session.codexNativeCapture.checkedAt))))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const captureInventory = (sessions: Session[], configuration: string) => cycleInventory(sessions.map(session => session.id),
+    JSON.stringify([configuration, sessions.map(session => [session.id, session.project, session.codexNativeCapture?.source])]));
   const checkStopping = () => throwIfNativeSourceStopping(lifecycle.signal);
+  const readCycleInventory = async (kind: "discovery" | "capture", read: () => Promise<ReturnType<typeof cycleInventory>>) => {
+    try { return await read(); }
+    catch {
+      checkStopping();
+      if (!cycles.has(kind)) cycles.start(kind, cycleInventory([], "unverified_inventory"));
+      cycles.abort(kind);
+      return undefined;
+    }
+  };
   sdk.registerFunction("mem::codex-source-status", (input: Parameters<typeof readCodexSourceStatus>[2]) => readCodexSourceStatus(kv, agentId(), input));
   let discoveryAfterId: string | undefined;
   let discoveryConfiguration = "";
@@ -65,12 +85,19 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     }
     return lifecycle.run(() => readCodexThreadIndex(process.env.AGENTMEMORY_CODEX_SOURCE_ROOT!, { afterId: input.afterId, limit: input.limit, signal: lifecycle.signal }));
   });
-  sdk.registerFunction("mem::codex-source-discover", () => lifecycle.run(() => withKeyedLock("codex-source-discover", async () => {
+  sdk.registerFunction("mem::codex-source-discover", (input?: { naturalCycleToken?: string }) => lifecycle.run(() => withKeyedLock("codex-source-discover", async () => {
+    const natural = cycles.authorized(input?.naturalCycleToken);
+    if (!natural) cycles.interfere();
     const sourceRoot = process.env.AGENTMEMORY_CODEX_SOURCE_ROOT, workspaceRoot = process.env.AGENTMEMORY_WORKSPACE_ROOT;
     const registryPath = process.env.AGENTMEMORY_PROJECT_REGISTRY, owner = agentId();
     if (!sourceRoot || !workspaceRoot || !registryPath || !owner) return { disabled: true };
     const configuration = JSON.stringify([sourceRoot, workspaceRoot, registryPath, owner]);
     if (configuration !== discoveryConfiguration) { discoveryAfterId = undefined; discoveryConfiguration = configuration; }
+    const before = discoveryAfterId ?? null, visited: string[] = [];
+    if (natural && before === null) {
+      const inventory = await readCycleInventory("discovery", () => readCodexThreadIndexInventory(sourceRoot, configuration, lifecycle.signal));
+      if (inventory) cycles.start("discovery", inventory);
+    }
     const startedAt = Date.now();
     const entries = iterateCodexThreadIndex(sourceRoot, { afterId: discoveryAfterId, limit: 500, signal: lifecycle.signal });
     const sessions = new Map((await kv.list<Session>(KV.sessions)).map(session => [session.id, session]));
@@ -86,6 +113,7 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     let hasMore = false;
     for await (const next of entries) {
       const entry = next.entry; hasMore = next.hasMore;
+      visited.push(entry.sessionId);
       checkStopping();
       result.scanned++;
       try {
@@ -124,9 +152,13 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     if (!hasMore) {
       discoveryAfterId = undefined; result.cycleComplete = true;
     }
+    if (natural) cycles.page("discovery", { before, after: discoveryAfterId ?? null, ids: visited, complete: result.cycleComplete, result,
+      ...(result.cycleComplete ? { finalInventory: await readCycleInventory("discovery", () => readCodexThreadIndexInventory(sourceRoot, configuration, lifecycle.signal)) } : {}) });
     return result;
-  })));
-  sdk.registerFunction("mem::codex-source-drain", (input?: { continueCapture?: boolean }) => lifecycle.run(() => withKeyedLock("codex-source-drain", async () => {
+  })).catch(error => { cycles.abort("discovery"); throw error; }));
+  sdk.registerFunction("mem::codex-source-drain", (input?: { continueCapture?: boolean; naturalCycleToken?: string }) => lifecycle.run(() => withKeyedLock("codex-source-drain", async () => {
+    const natural = cycles.authorized(input?.naturalCycleToken);
+    if (!natural) cycles.interfere();
     checkStopping();
     const owner = process.env.AGENTMEMORY_CODEX_SOURCE_ROOT && agentId();
     if (!owner) return { disabled: true };
@@ -140,7 +172,7 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     if (Date.now() >= nextDiscoveryAt) discoveryRoundDone = false;
     const ranDiscovery = !discoveryRoundDone;
     const discovery = !ranDiscovery ? { unknown: 0, reconcileRequired: 0 } :
-      await sdk.trigger({ function_id: "mem::codex-source-discover", payload: {} }).catch(error => {
+      await sdk.trigger({ function_id: "mem::codex-source-discover", payload: natural ? { naturalCycleToken: input!.naturalCycleToken } : {} }).catch(error => {
         checkStopping();
         return { unknown: 1, failures: [{ error: codexDiscoveryFailureReason(error) }] };
       }) as { unknown?: number; failures?: unknown[]; reconcileRequired?: number; cycleComplete?: boolean; readySessionIds?: string[] };
@@ -156,15 +188,13 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     const retiredIds = new Set(archivedUnavailable.map(session => session.id));
     const sessions = ownedSessions.filter(session => !retiredIds.has(session.id));
     const captureSessions = sessions.filter(session => session.codexNativeCapture?.metadataIntent === undefined);
-    const eligible = captureSessions.filter(session => typeof session.id === "string" && session.id.trim() === session.id && session.id !== "*" && session.id.length > 0 && session.id.length <= 512 &&
-      typeof session.project === "string" && session.project.trim() === session.project && session.project !== "*" && session.project.length > 0 && session.project.length <= 512 &&
-      session.codexNativeCapture !== undefined && [1, 2].includes(session.codexNativeCapture.version) && session.codexNativeCapture.cursor &&
-      ["pending", "caught_up", "caught_up_with_holds", "unknown"].includes(session.codexNativeCapture.status) &&
-      (session.codexNativeCapture.checkedAt === undefined || typeof session.codexNativeCapture.checkedAt === "string" && Number.isFinite(Date.parse(session.codexNativeCapture.checkedAt))))
-      .sort((a, b) => a.id.localeCompare(b.id));
+    const eligible = eligibleCapture(captureSessions);
     const eligibleIds = new Set(eligible.map(session => session.id));
     for (const id of settledCaptures.keys()) if (!eligibleIds.has(id)) settledCaptures.delete(id);
     const readyIds = new Set(discovery.readySessionIds ?? []);
+    const before = captureAfterId ?? null, visited: string[] = [];
+    if (natural && input?.continueCapture !== true && before === null && readyIds.size === 0 && !cycles.has("capture"))
+      cycles.start("capture", captureInventory(eligible, configuration));
     const remaining = eligible.filter(session => (readyIds.has(session.id) ||
       settledCaptures.get(session.id) !== captureSignature(session, session.codexNativeCapture?.status,
         session.codexNativeCapture?.cursor?.byteOffset, session.codexNativeCapture?.issue)) &&
@@ -183,6 +213,7 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     for (const session of [...ready, ...ordinary]) {
       checkStopping();
       const priority = readyIds.has(session.id);
+      visited.push(session.id);
       result.scannedSessions++;
       let priorOffset = session.codexNativeCapture!.cursor!.byteOffset;
       let progressingTail = false;
@@ -260,13 +291,26 @@ export function registerCodexSourceBacklog(sdk: IIIClient, kv: StateKV, agentId:
     if (result.captureCycleComplete) {
       captureAfterId = undefined; captureRoundPending = false;
     }
+    if (natural) {
+      let finalInventory;
+      if (result.captureCycleComplete) {
+        finalInventory = await readCycleInventory("capture", async () => {
+          const finalArchived = await readArchiveVisibility(kv);
+          const finalSessions = (await kv.list<Session>(KV.sessions)).filter(session => session.agentId === owner && session.codexNativeCapture !== undefined &&
+            !isExcludedCodexAmbientSession(session) && !archivedUnavailableCodexSource(session, finalArchived));
+          return captureInventory(eligibleCapture(finalSessions), configuration);
+        });
+      }
+      cycles.page("capture", { before, after: captureAfterId ?? null, ids: visited, complete: result.captureCycleComplete, result, finalInventory });
+    }
     return result;
-  })));
+  })).catch(error => { cycles.abort("capture"); throw error; }));
 }
 
 export interface NativePromptCaptureRequest { sessionId: string; project: string; promptTurnId: string; promptTextDigest?: string }
 
 export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?: boolean } = {}) {
+  const cycles = naturalCycleTracker(sdk);
   let stopped = false;
   let started = false;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -279,7 +323,7 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
   // turn via the canonical capture function; regular fair draining still runs.
   const promptRetryDelays = [250, 1000, 3000, 10000];
   const pendingPrompts = new Map<string, NativePromptCaptureRequest & { dueAt: number; attempt: number }>();
-  const startedAt = Date.now();
+  const startedAt = Date.parse(cycles.workerStartedAt);
   let lastAttemptAt: number | undefined, lastCompletedAt: number | undefined, lastDiscoveryCompletedAt: number | undefined;
   let lastCaptureCycleCompletedAt: number | undefined;
   let captureComponents = { unknownSessions: 0, reconciliationSessions: 0, batchFailureEvents: 0 };
@@ -340,6 +384,7 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
       nextOffset: offset + limit < all.length ? offset + limit : null,
     },
     pendingPromptCaptures: pendingPrompts.size,
+    naturalCycles: cycles.snapshot(),
     consecutiveFailures, discoveryIssues: Math.max(discoveryIssues, completedDiscoveryIssues), captureIssues, sourceUnavailable: sourceUnavailableCount, archivedSourceUnavailable: archivedUnavailableCount, graphFailures, unresolvedCaptures, sourceHolds,
   });
   };
@@ -384,7 +429,8 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
         else request.dueAt = Date.now() + promptRetryDelays[request.attempt]!;
       }
       if (stopped) return;
-      const result = await sdk.trigger({ function_id: "mem::codex-source-drain", payload: fastDrain ? { continueCapture: true } : {} }) as {
+      const naturalCycleToken = cycles.beginOperation();
+      const result = await sdk.trigger({ function_id: "mem::codex-source-drain", payload: { ...(fastDrain ? { continueCapture: true } : {}), naturalCycleToken } }) as {
         disabled?: boolean; unknown?: number; failures?: unknown[]; captureUnknown?: number; sourceUnavailable?: number; archivedSourceUnavailable?: number; requiresReconciliation?: number; graphFailures?: number; unresolvedCaptures?: number; sourceHolds?: number;
         captureCycleComplete?: boolean; moreCaptureWork?: boolean;
         discovery?: { notCollected?: { voice: number; exec: number }; disabled?: boolean; unknown?: number; reconcileRequired?: number; cycleComplete?: boolean; failures?: unknown[]; reconciliation?: unknown[] };
@@ -429,11 +475,13 @@ export function startCodexSourceScheduler(sdk: IIIClient, options: { deferStart?
         sourceUnavailable: sourceUnavailableCount,
       });
     }).catch(error => {
+      cycles.abortAll();
       if (stopped && isNativeSourceShutdown(error)) return;
       consecutiveFailures++;
       logger.warn("Native Codex source reconciliation failed", { reason: error instanceof Error && error.message === "Invalid native source drain response" ? "invalid_native_drain_response" : "native_drain_failed" });
     })
       .finally(() => {
+        cycles.endOperation();
         running = undefined;
         runningFast = false;
         schedule(normalDrainRequested ? 0 : moreCaptureWork ? 100 : undefined);
