@@ -4,7 +4,7 @@
 
 현재 공개된 최신 Windows 시험판은 **preview.19 / r269**이며 AgentMemory 0.9.30을 포함합니다. 설치하려면 같은 Release의 런처, ZIP, 설명 파일과 체크섬을 함께 사용하세요. [preview.19 다운로드](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [해당 버전 설치 안내](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md)
 
-**배포 후보는 preview.21 / r303**(`0.1.0-preview.21`)입니다. 기준은 업스트림 AgentMemory 0.9.34와 데이터 계약 버전 5입니다. 직접 갱신 대상은 AgentMemory 0.9.30 기반의 비공개 관리 설치 preview.20 / r293입니다. 공개 시 preview.21 Release에서 배포물의 소스 커밋, 해당 CI 실행과 다운로드 파일의 해시를 확인할 수 있습니다. [공개 후 preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [업스트림 소스](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [변경 이력](../CHANGELOG.md)
+**배포 후보는 preview.21 / r304**(`0.1.0-preview.21`)입니다. 기준은 업스트림 AgentMemory 0.9.34와 데이터 계약 버전 5입니다. 직접 갱신 대상은 AgentMemory 0.9.30 기반의 비공개 관리 설치 preview.20 / r293입니다. 공개 시 preview.21 Release에서 배포물의 소스 커밋, 해당 CI 실행과 다운로드 파일의 해시를 확인할 수 있습니다. [공개 후 preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [업스트림 소스](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [변경 이력](../CHANGELOG.md)
 
 기존 설치의 상태 확인에서 HTTP 503과 `shutdown_failed`가 표시되면 현재 저장소와 종료 로그를 보존한 뒤 복구 절차를 확인하세요. [Windows 복구 안내](../packaging/windows-codex/README.md#recovering-a-session-with-a-pending-metadata-update)
 

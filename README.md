@@ -4,7 +4,7 @@
 
 The latest published Windows preview is **preview.19 / r269**, built for AgentMemory 0.9.30. To install it, use the launcher, ZIP, descriptor and checksums from the same Release. The tagged instructions apply to those artifacts. [Download preview.19](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [Pinned installation guide](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md)
 
-**Candidate: preview.21 / r303** (`0.1.0-preview.21`). It targets upstream AgentMemory 0.9.34 and data contract 5. The direct update target is the privately managed preview.20 / r293 installation on AgentMemory 0.9.30. The preview.21 Release will identify the payload source, CI run and downloadable asset hashes once published. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [Upstream source](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [Changes](CHANGELOG.md)
+**Candidate: preview.21 / r304** (`0.1.0-preview.21`). It targets upstream AgentMemory 0.9.34 and data contract 5. The direct update target is the privately managed preview.20 / r293 installation on AgentMemory 0.9.30. The preview.21 Release will identify the payload source, CI run and downloadable asset hashes once published. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [Upstream source](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [Changes](CHANGELOG.md)
 
 If an existing installation reports HTTP 503 with `shutdown_failed`, preserve the current store and shutdown logs before attempting recovery. [Windows recovery guide](packaging/windows-codex/README.md#recovering-a-session-with-a-pending-metadata-update)
 
@@ -26,6 +26,8 @@ Windows 11 x64, Windows PowerShell 5.1 and Node.js 24+ are the reference environ
 ## What 0.9.34 changes
 
 The portable backend adds a stateless MCP endpoint at `POST /agentmemory/mcp` and includes `memory_lesson_recall` among its nine core tools. The managed Codex connection uses its own authenticated loopback `/mcp` endpoint. The source defines 58 MCP tools, 6 resources, 3 prompts and 17 skills. The HTTP trigger inventory contains 153 REST endpoints counted by method and path. The nine HTTP routes for MCP are listed separately in the [API reference](plugin/skills/agentmemory-rest-api/REFERENCE.md). Four managed Windows hooks connect sessions, user prompts and final responses to the original observations. Project and agent scope still govern access. Keyword, stored-graph and optional vector retrieval have independent readiness. A returned observation can be opened through its source reference.
+
+The Windows adapter collects ordinary text chats. It reports Codex `exec` runs and `realtime_voice` chats separately and skips their recall and capture. Existing records keep their original project. Sessions with an unknown source remain pending.
 
 With the local capture queue enabled, the bundled hook clients and the Pi, OMP and DSH connectors save a privacy-filtered event before its first send. If the client stops before the response arrives, the next client can replay the same event ID. The running worker retries pending local events even if no more hooks arrive. It can release a queued copy when the managed file store confirms the observation or confirms that native capture owns that event. The store issues a handoff receipt when the original event and the current registration identify the same capture source. Older queued events without that source identity stay in the queue and count toward its size limit. Use `/agentmemory-status` to check a full queue or a rejected event.
 
@@ -51,9 +53,7 @@ only canonical stores.
 
 - Captures normal main-agent user prompts and final assistant responses through
   four managed Codex hooks: `SessionStart`, `UserPromptSubmit`, `Stop`, and
-  `SessionEnd`. Collection is limited to text chats: exact Codex `exec` runs and
-  `realtime_voice` chats bypass recall and capture and are counted separately in
-  status. Existing stored records remain intact; unknown sources still require review.
+  `SessionEnd`.
 - Excludes ambient UI, title/fork traffic, known internal host prompts, and
   subagent traffic from durable capture.
 - Keeps writes, deletion, curation, and provenance exact-project scoped.
