@@ -219,7 +219,10 @@ for(const name of ['source','adapter','packaging']){
 }
 test('reject packaging skip even with reason',()=>{const x=fixture();Object.assign(x.qualification.suites.packaging,{skipped:1,total:2,skip_reason:'synthetic'});assert.throws(()=>verifyPreviewRecordContract(x));});
 test('unchanged full verifier still rejects this incomplete full qualification',()=>{assert.throws(()=>verifyQualificationRecordContract(fixture()));});
-test('formal verifier baseline stays exact after only Git CRLF-to-LF normalization',async()=>{const b=await readFile(join(ROOT,'../verification/distribution-qualification.mjs'));assert.equal(hash(Buffer.from(b.toString('utf8').replaceAll('\r\n','\n'))),'695b800cf2201e263677ad42d1a7b9fee0d8f91f4aaf82e667da515af93bac99');});
+test('formal verifier baseline includes the reviewed scoped natural collection checks', async () => {
+ const script = await readFile(join(ROOT, '../verification/distribution-qualification.mjs'), 'utf8');
+ assert.equal(hash(Buffer.from(script.replaceAll('\r\n', '\n'))), '5ba0856fb3b1a89ff992e90ebbf7d4a9253ba71dcedffd89873ab7c32898b01e');
+});
 test('packager default/full validation guards remain literal, preview is explicit and separately labelled',async()=>{
  const candidate=(await readFile(join(ROOT,'../Build-NpmDistribution.ps1'),'utf8')).replaceAll('\r\n','\n');
  const start=candidate.indexOf('$sourceRoot ='),end=candidate.indexOf('$node =');
