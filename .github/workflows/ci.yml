@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      source_commit:
+        description: 'Exact source commit to test. Leave blank to test the workflow ref.'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -20,10 +25,21 @@ jobs:
     timeout-minutes: 45
     env:
       pnpm_config_verify_deps_before_run: error
+      AGENTMEMORY_CI_SOURCE_COMMIT: ${{ inputs.source_commit || github.sha }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_commit || '' }}
+      - name: Verify exact tested source
+        shell: pwsh
+        run: |
+          $expected = $env:AGENTMEMORY_CI_SOURCE_COMMIT
+          if ($expected -cnotmatch '^[a-f0-9]{40}$') { throw "Expected a full lower-case commit SHA." }
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) { throw "Checkout does not match the selected commit." }
+          Write-Output "tested_source_sha=$actual"
+          Write-Output "workflow_source_sha=$env:GITHUB_WORKFLOW_SHA"
       - uses: pnpm/setup@fbda4c85fc2e1e08721cd8763afea8f48d60f024 # v2.0.0
         with:
           version: 11.25.0
@@ -40,7 +56,18 @@ jobs:
       - run: pnpm run typecheck:hooks
       - run: pnpm exec tsc --noEmit --project tsconfig.eval.json
       - run: pnpm run build
-      - run: pnpm test
+      - name: Source tests and isolated Qwen coordination
+        shell: pwsh
+        env:
+          AGENTMEMORY_SYNTHETIC_TEST_ROOT: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          pnpm test --exclude test/local-qwen-provider.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec vitest run test/local-qwen-provider.test.ts --maxWorkers=1
+          exit $LASTEXITCODE
       - name: Codex adapter synthetic regressions (Windows PowerShell 5.1)
         shell: powershell
         env:
