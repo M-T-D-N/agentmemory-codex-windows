@@ -2,9 +2,9 @@
 
 [English](../README.md) · [한국어](README.ko-KR.md) · [インストール・更新手順](../INSTALL_FOR_AGENTS.md)
 
-最新の公開 Windows プレビューは **preview.19 / r269** で、AgentMemory 0.9.30 を収録しています。インストールには同じ Release のランチャー、ZIP、記述ファイル、チェックサムを組み合わせてください。[preview.19 のダウンロード](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [この版のインストールガイド](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md)
+最新の公開 Windows 技術プレビューは **preview.21 / r306**（`0.1.0-preview.21`）です。同じ Release の ZIP、ランチャー、記述ファイル、検証範囲ファイル、チェックサムを使用してください。[preview.21 のダウンロード](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [この版のインストールガイド](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.21/packaging/windows-codex/npm/README.md#preview-new-installation-or-managed-update)
 
-**配布候補は preview.21 / r306**（`0.1.0-preview.21`）です。アップストリームの AgentMemory 0.9.34 とデータ契約バージョン 5 に対応します。直接更新の対象は AgentMemory 0.9.30 系の非公開の管理環境 preview.20 / r293 です。公開時には preview.21 の Release で配布物のソースコミット、対応する CI 実行、各ファイルのハッシュを確認できます。[公開後の preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [アップストリームのソース](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [変更履歴](../CHANGELOG.md)
+アップストリームの AgentMemory 0.9.34 とデータ契約バージョン 5 に対応します。隔離環境で r293 から r306 への直接更新を検証しました。実運用では r305 から r306 に更新しました。実運用の検証範囲は、指定データの保全と、完了した Codex ターン 1 件の自動想起フック、手動検索、ローカル Qwen グラフの原文リンクに限られます。[アップストリームのソース](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [変更履歴](../CHANGELOG.md) · [配布ソースの Windows CI](https://github.com/M-T-D-N/agentmemory-codex-windows/actions/runs/48727063051)
 
 既存の環境でヘルスチェックが HTTP 503 と `shutdown_failed` を返した場合は、現在のストアと終了ログを保存してから復旧手順を確認してください。[Windows の復旧手順](../packaging/windows-codex/README.md#recovering-a-session-with-a-pending-metadata-update)
 
@@ -12,13 +12,13 @@
 
 ## インストール経路の選択
 
-公開版の利用には上記の固定ガイドを参照してください。以下は 0.9.34 のインストーラーが扱う経路です。
+preview.21 のインストールには上記の固定ガイドを参照してください。以下は公開された 0.9.34 インストーラーの経路です。
 
 | 現在の状態 | 対象と処理 |
 |---|---|
 | 新規 | 空のインストール先とプロジェクトレジストリを指定します。通常の実行では準備・有効化・サービス確認まで行います。分けて実施する場合は `-Fresh` で準備し、`-ActivatePrepared` で有効化します。 |
-| Windows の管理下にある既存環境（r293 を含む） | **既存のインストール先**を指定し、通常の更新をプレビューします。所有者、直前の版、データ契約、ハッシュを確認し、データ・認証・タスクの所有関係を維持してランタイムを更新する経路です。r293 → 0.9.34 の実運用更新には最終候補での検証が必要です。 |
-| アップストリームの既存環境 | 0.9.29 から候補の互換バージョン（ここでは 0.9.34）までの正規パッケージを対象に、元のホーム・ランタイム・ファイルストアと、新しい空の管理先を個別に指定します。書き込み元の停止、構成、`state_store.db` **ディレクトリ**を確認してからコピーします。対応するローカル native・Compose 構成に限ります。Redis、Docker、所有者を特定できない構成には別の移行手順が必要です。 |
+| Windows の管理下にある既存環境（r293 を含む） | **既存のインストール先**を指定し、通常の更新をプレビューします。所有者、直前の版、データ契約、ハッシュを確認してからランタイムを更新します。隔離試験で r293 から r306 への直接更新と指定データの保全を確認しました。実運用で検証したのは r305 から r306 への更新です。 |
+| アップストリームの既存環境 | 0.9.29 からこのリリースの互換バージョン（0.9.34）までの正規パッケージを対象に、元のホーム・ランタイム・ファイルストアと、新しい空の管理先を個別に指定します。書き込み元の停止、構成、`state_store.db` **ディレクトリ**を確認してからコピーします。対応するローカル native・Compose 構成に限ります。Redis、Docker、所有者を特定できない構成には別の移行手順が必要です。 |
 | standalone MCP または npm パッケージのみ | パッケージや `standalone.json` 一つだけでは元のストア全体を特定できません。原本を保持してください。worker に接続していない standalone セッションから完全なポータブルバックアップは作成できません。 |
 
 基準環境は Windows 11 x64、Windows PowerShell 5.1、Node.js 24+ です。新規構成の既定では REST・stream・viewer・Windows MCP がループバックの **3111–3114**、エンジンが **49134** を使用します。インストーラーは実際のポートとパスを検査します。Daemon・Watchdog のタスクおよびローカル DPAPI 認証は現在のユーザーが所有します。ローカル Qwen は任意で、グラフ抽出に使用します。 Codex Desktop と Codex CLI は同じ管理フックとループバック MCP 登録を利用します。 [インストールオプションと復旧の範囲](../INSTALL_FOR_AGENTS.md) · [運用ガイド](../packaging/windows-codex/README.md)

@@ -2,9 +2,9 @@
 
 [English](../README.md) · [日本語](README.ja-JP.md) · [설치·갱신 절차](../INSTALL_FOR_AGENTS.md)
 
-현재 공개된 최신 Windows 시험판은 **preview.19 / r269**이며 AgentMemory 0.9.30을 포함합니다. 설치하려면 같은 Release의 런처, ZIP, 설명 파일과 체크섬을 함께 사용하세요. [preview.19 다운로드](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [해당 버전 설치 안내](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md)
+현재 공개된 최신 Windows 기술 시험판은 **preview.21 / r306**(`0.1.0-preview.21`)입니다. 같은 Release의 ZIP·런처·설명 파일·검증 범위 파일·체크섬을 사용하세요. [preview.21 다운로드](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [해당 버전 설치 안내](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.21/packaging/windows-codex/npm/README.md#preview-new-installation-or-managed-update)
 
-**배포 후보는 preview.21 / r306**(`0.1.0-preview.21`)입니다. 기준은 업스트림 AgentMemory 0.9.34와 데이터 계약 버전 5입니다. 직접 갱신 대상은 AgentMemory 0.9.30 기반의 비공개 관리 설치 preview.20 / r293입니다. 공개 시 preview.21 Release에서 배포물의 소스 커밋, 해당 CI 실행과 다운로드 파일의 해시를 확인할 수 있습니다. [공개 후 preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [업스트림 소스](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [변경 이력](../CHANGELOG.md)
+업스트림 AgentMemory 0.9.34와 데이터 계약 버전 5를 사용합니다. 격리 환경에서 관리 설치 r293 → r306 직접 갱신을 검증했습니다. 실제 운영에서는 r305 → r306으로 갱신했으며, 검증 범위는 지정 데이터 보존과 완료된 Codex 턴 한 건의 자동 회상 훅·수동 검색·로컬 Qwen 그래프 원문 연결로 한정됩니다. [업스트림 소스](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751) · [변경 이력](../CHANGELOG.md) · [배포 소스 Windows CI](https://github.com/M-T-D-N/agentmemory-codex-windows/actions/runs/48727063051)
 
 기존 설치의 상태 확인에서 HTTP 503과 `shutdown_failed`가 표시되면 현재 저장소와 종료 로그를 보존한 뒤 복구 절차를 확인하세요. [Windows 복구 안내](../packaging/windows-codex/README.md#recovering-a-session-with-a-pending-metadata-update)
 
@@ -12,13 +12,13 @@
 
 ## 설치 형태 선택
 
-공개판을 설치하려면 위의 고정 설치 안내를 따르세요. 아래는 0.9.34 설치 소스에서 확인할 수 있는 진입점입니다.
+preview.21 설치에는 위의 고정 설치 안내를 따르세요. 아래는 공개된 0.9.34 설치기의 진입점입니다.
 
 | 현재 상태 | 대상과 처리 방식 |
 |---|---|
 | 새 설치 | 빈 설치 경로와 프로젝트 레지스트리를 지정합니다. 기본 실행은 준비·활성화·서비스 확인까지 수행합니다. 단계를 나누려면 `-Fresh`로 준비한 다음 `-ActivatePrepared`로 활성화합니다. |
-| 기존 Windows 관리 설치(r293 포함) | **기존 설치 경로**에서 일반 갱신을 먼저 미리 봅니다. 설치 신원, 직전 버전, 데이터 계약과 해시를 대조한 뒤 같은 설치가 소유한 데이터·인증·예약 작업을 유지하면서 런타임을 갱신하는 경로입니다. r293 → 0.9.34 운영 갱신은 최종 후보로 별도 확인해야 합니다. |
-| 업스트림 원본 설치 | 0.9.29부터 후보 호환 버전(현재 0.9.34)까지의 정식 패키지와 원래 홈·런타임·파일 저장소를 **별도 빈 설치 경로**와 구분합니다. 원본 작성 프로세스가 종료됐는지 증명하고 구성과 `state_store.db` **디렉터리**를 확인한 뒤 복사합니다. 지원하는 로컬 native·Compose 형태만 해당하며 Redis·Docker·소유 불명 자료에는 별도 이관이 필요합니다. |
+| 기존 Windows 관리 설치(r293 포함) | **기존 설치 경로**에서 일반 갱신을 먼저 미리 봅니다. 설치 신원·직전 버전·데이터 계약·해시를 대조해 같은 설치의 데이터·인증·예약 작업을 보존하며 런타임을 갱신합니다. 격리 시험에서 r293 → r306 직접 갱신과 지정 데이터 보존을 확인했습니다. 운영 검증은 r305 → r306 갱신에 해당합니다. |
+| 업스트림 원본 설치 | 0.9.29부터 이 배포판의 호환 버전(0.9.34)까지의 정식 패키지와 원래 홈·런타임·파일 저장소를 **별도 빈 설치 경로**와 구분합니다. 원본 작성 프로세스가 종료됐는지 증명하고 구성과 `state_store.db` **디렉터리**를 확인한 뒤 복사합니다. 지원하는 로컬 native·Compose 형태만 해당하며 Redis·Docker·소유 불명 자료에는 별도 이관이 필요합니다. |
 | standalone MCP나 npm 패키지만 있음 | 패키지나 `standalone.json` 한 개로 기존 전체 저장소를 식별할 수 없습니다. 원본을 보존하세요. worker에 연결되지 않은 standalone 세션에서는 완전한 이식용 백업을 만들 수 없습니다. |
 
 기준 환경은 Windows 11 x64, Windows PowerShell 5.1, Node.js 24+입니다. 신규 설치 기본값에서 REST·stream·viewer·Windows MCP는 루프백 **3111–3114**, 엔진은 **49134**를 씁니다. 설치기가 실제 포트와 경로를 대조합니다. Daemon·Watchdog 예약 작업과 로컬 DPAPI 인증은 현재 사용자 소유입니다. 로컬 Qwen은 선택 기능으로 그래프 추출에 사용합니다. Codex Desktop과 Codex CLI는 같은 관리 훅과 루프백 MCP 등록을 사용합니다. [설치 옵션과 복구 범위](../INSTALL_FOR_AGENTS.md) · [운영 안내](../packaging/windows-codex/README.md)

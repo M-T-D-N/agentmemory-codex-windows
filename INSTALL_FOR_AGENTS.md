@@ -1,6 +1,6 @@
 # Installing AgentMemory for Codex on Windows
 
-**Candidate preview.21 / r306** (`0.1.0-preview.21`) targets upstream AgentMemory 0.9.34 and data contract 5. Its designated predecessor is the privately managed preview.20 / r293 on AgentMemory 0.9.30. Until preview.21 is published, the downloadable Windows build is preview.19 / r269. Use the assets and guide for the version you install. The planned preview.21 distribution includes a PREVIEW-SCOPE.json file describing its verification coverage. [preview.21 Release after publication](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [Published Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.19) · [Install the published build](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.19/packaging/windows-codex/npm/README.md) · [Upstream 0.9.34](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751)
+**Published technical preview.21 / r306** (`0.1.0-preview.21`) uses AgentMemory 0.9.34 and data contract 5. The managed predecessor tested for direct update is private preview.20 / r293. Use the release files for the version you install and read `PREVIEW-SCOPE.json` for the verified coverage. [preview.21 Release](https://github.com/M-T-D-N/agentmemory-codex-windows/releases/tag/v0.1.0-preview.21) · [Tagged installation guide](https://github.com/M-T-D-N/agentmemory-codex-windows/blob/v0.1.0-preview.21/packaging/windows-codex/npm/README.md#preview-new-installation-or-managed-update) · [Upstream 0.9.34](https://github.com/rohitg00/agentmemory/tree/edc8b497cbe5ff33bb6d411af77f0ee90d243751)
 
 For an existing installation reporting HTTP 503 and `shutdown_failed`, preserve the active store and the logs for that run. Confirm the shutdown failure stage and the state of pending writes before attempting a managed update. [Windows recovery guide](packaging/windows-codex/README.md#recovering-a-session-with-a-pending-metadata-update)
 
@@ -11,19 +11,19 @@ Use Windows 11 x64, Windows PowerShell 5.1 and Node.js 24+ under the account tha
 | Input you have | Entry point |
 |---|---|
 | Empty directory | A new managed install uses an empty, independently owned installation root with a workspace and project registry. The default execute path prepares, activates and verifies. `-Fresh` stages only; activate later with `-ActivatePrepared`. |
-| Existing managed preview.20 / r293 | Select the existing `-InstallRoot` for the ordinary **direct managed update** to preview.21 / r306. Reuse its account, registry and instance identity. Inspect both data contracts and the installer plan. The final candidate requires an exact-payload receipt for this path. |
-| Original file-backed upstream installation | Select an empty destination and pass `-UpstreamPackageRoot` and `-UpstreamDataDir`. Supply `-UpstreamHome` and `-UpstreamRuntimeDir` when the original home or runtime metadata lives elsewhere. The installer reads the released package metadata, selected engine configuration and physical file-backed store. It accepts upstream 0.9.29 through the candidate’s compatibility version. |
+| Existing managed preview.20 / r293 | Select the existing `-InstallRoot` for the ordinary **direct managed update** to preview.21 / r306. Reuse its account, registry and instance identity. Inspect both data contracts and the installer plan. An isolated direct update passed on the released payload. The verified live cutover used r305 → r306 and covers selected preserved data and one completed Codex turn. |
+| Original file-backed upstream installation | Select an empty destination and pass `-UpstreamPackageRoot` and `-UpstreamDataDir`. Supply `-UpstreamHome` and `-UpstreamRuntimeDir` when the original home or runtime metadata lives elsewhere. The installer reads the released package metadata, selected engine configuration and physical file-backed store. It accepts upstream 0.9.29 through the selected release’s compatibility version. |
 | Standalone MCP state only | Preserve any `standalone.json`. A standalone client or npm package alone cannot identify a complete worker store; the portable backup operation requires the worker. |
 
-Original-upstream adoption verifies the original `state_store.db` **directory**, source quiescence and the absence of overlapping paths or reparse entries. For a Compose source, the installer resolves its project, namespace, worker configuration, authentication and spool location. It copies eligible canonical state and associated source files into the new managed store while keeping the original installation separate. A live or ambiguously owned source, unsupported storage, Redis, Docker or a source newer than the candidate cannot enter this route. Preserve the source if checks fail. [Adoption implementation](packaging/windows-codex/Adopt-WindowsCodex.ps1)
+Original-upstream adoption verifies the original `state_store.db` **directory**, source quiescence and the absence of overlapping paths or reparse entries. For a Compose source, the installer resolves its project, namespace, worker configuration, authentication and spool location. It copies eligible canonical state and associated source files into the new managed store while keeping the original installation separate. A live or ambiguously owned source, unsupported storage, Redis, Docker or a source newer than the selected release cannot enter this route. Preserve the source if checks fail. [Adoption implementation](packaging/windows-codex/Adopt-WindowsCodex.ps1)
 
 Default fresh loopback listeners are REST 3111, stream 3112, viewer 3113, Windows MCP 3114 and iii engine 49134. For a different fresh REST choice, check the selected port and offsets +1, +2, +3 and +46023. An adopted installation's verified configuration can supply existing ports. Current-user Daemon and Watchdog tasks own the service lifecycle. The Watchdog runs at sign-in. Protected credentials use Windows CurrentUser DPAPI. Keep the same owner and preserve existing originals, registry, secrets and canonical data. The registry identifies projects; a wildcard read does not authorize a wildcard write.
 
 ## 2. Verify the source checkout
 
-Start from the candidate's identified source checkout. Record `git rev-parse HEAD` and `git status --short`. A packaged distribution needs the clean source commit specified by its manifest. Published preview.19 used payload source `7e66cd75` and tag `0d9ec592`. The upstream 0.9.34 tag identifies upstream code, not this downstream build.
+Use the source commit recorded by the selected release manifest and check `git rev-parse HEAD` and `git status --short`. preview.21 was built and tagged at `8de2ed9d`. Its [Windows CI](https://github.com/M-T-D-N/agentmemory-codex-windows/actions/runs/48727063051) checked out that payload source using the repaired workflow at `8beb4bf`. The current main branch carries follow-up workflow and documentation changes. [Original CI #125](https://github.com/M-T-D-N/agentmemory-codex-windows/actions/runs/48723989879) failed before the corrected #127 run.
 
-Run the independent checks from the repository root using a project-owned synthetic directory. Each command must succeed before accepting its result. If working offline, use a populated project cache and `pnpm install --offline --frozen-lockfile`. Substitute an actual absolute synthetic directory for `$TestRoot`.
+Run the independent checks from the repository root using a project-owned synthetic directory. Each command must succeed before accepting its result. If working offline, use a populated project cache and `pnpm install --offline --frozen-lockfile`. Substitute an actual absolute synthetic directory for `$TestRoot`. The Qwen coordination suite runs by itself to avoid loading its real Windows child processes alongside the full test suite.
 
 ```powershell
 $env:AGENTMEMORY_INTEGRATION = '0'
@@ -38,8 +38,22 @@ pnpm run typecheck
 if ($LASTEXITCODE) { throw 'Typecheck failed' }
 pnpm run build
 if ($LASTEXITCODE) { throw 'Build failed' }
-pnpm test
-if ($LASTEXITCODE) { throw 'Source tests failed' }
+$sourceTemp = Join-Path $TestRoot 'source-tests'
+New-Item -ItemType Directory -Force -Path $sourceTemp | Out-Null
+$priorTemp, $priorTmp, $priorTmpDir = $env:TEMP, $env:TMP, $env:TMPDIR
+try {
+    $env:TEMP = $sourceTemp
+    $env:TMP = $sourceTemp
+    $env:TMPDIR = $sourceTemp
+    pnpm test --exclude test/local-qwen-provider.test.ts
+    if ($LASTEXITCODE) { throw 'Source tests failed' }
+    pnpm exec vitest run test/local-qwen-provider.test.ts --maxWorkers=1
+    if ($LASTEXITCODE) { throw 'Isolated Qwen coordination tests failed' }
+} finally {
+    $env:TEMP = $priorTemp
+    $env:TMP = $priorTmp
+    $env:TMPDIR = $priorTmpDir
+}
 $suites = Get-Content -Raw packaging/windows-codex/test-suites.json | ConvertFrom-Json
 $adapter = @($suites.adapter)
 $packaging = @($suites.packaging)
